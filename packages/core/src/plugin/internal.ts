@@ -51,6 +51,7 @@ import { InstructionDiscovery } from "../instruction-discovery.js"
 import { Integration } from "../integration.js"
 import { Job } from "../job.js"
 import { KV } from "../kv.js"
+import { Workloop } from "../workloop.js"
 import { Location } from "../location.js"
 import { Machines } from "../machine/machines.js"
 import { ModelsDev } from "../models-dev.js"
@@ -120,6 +121,7 @@ import { ForkNoticePlugin } from "./fork-notice.js"
 import { HomeMemoryPlugin } from "./home-memory.js"
 import { PlanPlugin } from "./plan.js"
 import { GoalPlugin } from "./goal.js"
+import { WorkloopPlugin } from "./workloop.js"
 import { ModelsDevPlugin } from "./models-dev.js"
 import { McpCodeModeDefaultsPlugin } from "./mcp-codemode-defaults.js"
 import { ProviderPlugins } from "./provider.js"
@@ -173,6 +175,7 @@ const nodes = [
   Integration.node,
   Job.node,
   KV.node,
+  Workloop.node,
   aiClient,
   Location.node,
   Machines.node,
@@ -228,6 +231,7 @@ const pre = [
   PlanPlugin.Plugin,
   CommandPlugin.Plugin,
   GoalPlugin.Plugin,
+  WorkloopPlugin.Plugin,
   SkillPlugin.Plugin,
   VcsHgPlugin.Plugin,
   ModelsDevPlugin,
