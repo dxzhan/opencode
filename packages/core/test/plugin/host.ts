@@ -187,6 +187,9 @@ export function host(overrides: Overrides = {}): Plugin.Context {
       transform: () => Effect.die("unused websearch.transform"),
       reload: () => Effect.die("unused websearch.reload"),
     },
+    workloop: overrides.workloop ?? {
+      register: () => Effect.die("unused workloop.register"),
+    },
     session: {
       hook: overrides.session?.hook ?? (() => Effect.die("unused session.hook")),
       list: overrides.session?.list ?? (() => Effect.die("unused session.list")),

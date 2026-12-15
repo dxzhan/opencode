@@ -2,35 +2,15 @@ export * as Workloop from "./workloop.js"
 
 import { Context, Effect, Layer, Ref } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
-import type { Agent } from "@opencode/schema/agent"
-import type { Model } from "@opencode/schema/model"
-import type { SessionSchema } from "./session/schema.js"
+import { Workloop as WorkloopSchema } from "@opencode/schema/workloop"
+
+/** The item and result shapes are shared with plugins: one definition in Schema, no adapter fields. */
+export type Item = WorkloopSchema.Item
+export type Result = WorkloopSchema.Result
 
 /**
- * One unit of work a Source hands the loop. The Source owns what an item means; the loop only
- * runs it in a session and hands the result back.
- */
-export interface Item {
-  readonly id: string
-  readonly title: string
-  /** What the worker is told. The Source owns the wording; the loop adds nothing. */
-  readonly brief: string
-  readonly agent?: Agent.ID
-  readonly model?: Model.Ref
-}
-
-export interface Result {
-  readonly item: Item
-  readonly sessionID: SessionSchema.ID
-  /** The worker's final text, for the Source to weigh. Never evidence on its own. */
-  readonly text: string
-  /** Why the worker ended badly, when it did. The Source decides what that means. */
-  readonly error?: string
-}
-
-/**
- * The work a loop draws from. Implemented by a plugin that knows where the pool lives
- * (a project database, a ledger, an issue tracker).
+ * The work a plugin feeds the loop, in Effect terms. The Source owns where the pool lives and
+ * how evidence is judged; the loop only runs one item at a time and hands the result back.
  */
 export interface Source {
   /** The next item to run, or undefined when the pool is empty right now. */

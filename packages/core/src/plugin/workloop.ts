@@ -2,8 +2,11 @@ export * as WorkloopPlugin from "./workloop.js"
 
 import { define } from "@opencode/plugin/effect/plugin"
 import { Duration, Effect, Option, Ref, Schema, Stream } from "effect"
+import { Agent } from "@opencode/schema/agent"
+import { Model } from "@opencode/schema/model"
+import { Workloop as WorkloopSchema } from "@opencode/schema/workloop"
 import { SessionSchema } from "../session/schema.js"
-import { Workloop, type Item } from "../workloop.js"
+import { Workloop } from "../workloop.js"
 
 /**
  * Drives a Source one item at a time: take the next item, run it in its own Session, hand the
@@ -20,7 +23,7 @@ const PENDING = "workloop.pending"
 // Only what settling needs: the Source can look the rest of its item up by id.
 const Pending = Schema.Struct({
   sessionID: Schema.String,
-  item: Schema.Struct({ id: Schema.String, title: Schema.String, brief: Schema.String }),
+  item: WorkloopSchema.Item,
 })
 type Pending = typeof Pending.Type
 const decodePending = Schema.decodeUnknownOption(Schema.fromJsonString(Pending))
@@ -59,8 +62,8 @@ export const Plugin = define({
         )
         yield* source
           .settle({
-            item: pending.item as Item,
-            sessionID: SessionSchema.ID.make(pending.sessionID),
+            item: pending.item,
+            sessionID: pending.sessionID,
             text,
             ...(error === undefined ? {} : { error }),
           })
@@ -95,14 +98,11 @@ export const Plugin = define({
         yield* Ref.set(lastEmpty, undefined)
         const session = yield* ctx.session.create({
           title: item.title,
-          ...(item.agent === undefined ? {} : { agent: item.agent }),
-          ...(item.model === undefined ? {} : { model: item.model }),
+          ...(item.agent === undefined ? {} : { agent: Agent.ID.make(item.agent) }),
+          ...(item.model === undefined ? {} : { model: Model.Ref.parse(item.model) }),
         })
         // Written before the prompt: a worker that finishes instantly must still find its record.
-        const pending: Pending = {
-          sessionID: session.id,
-          item: { id: item.id, title: item.title, brief: item.brief },
-        }
+        const pending: Pending = { sessionID: session.id, item }
         yield* ctx.storage.set(PENDING, JSON.stringify(pending))
         yield* ctx.session.prompt({ sessionID: session.id, text: item.brief })
       }).pipe(Effect.ensuring(Ref.set(busy, false)))

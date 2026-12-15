@@ -55,6 +55,7 @@ import { Tool } from "@opencode/core/tool"
 import { Vcs } from "@opencode/core/vcs"
 import { VideoGeneration } from "@opencode/core/video-generation"
 import { WebSearch } from "@opencode/core/websearch"
+import { Workloop } from "@opencode/core/workloop"
 import { Worktree } from "@opencode/core/worktree"
 import { WorktreeStrategies } from "@opencode/core/worktree/strategies"
 import { Effect, Layer } from "effect"
@@ -172,6 +173,7 @@ export const makePluginTestLayer = (
       VideoGeneration.node,
       Watcher.node,
       WebSearch.node,
+      Workloop.node,
       Worktree.node,
       WorktreeStrategies.node,
     ]),

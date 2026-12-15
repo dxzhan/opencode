@@ -598,6 +598,9 @@ export function fromPromise(plugin: Plugin) {
             remove: (key) => run(host.storage.remove(key)),
             scan: (options) => run(host.storage.scan(options)),
           },
+          workloop: {
+            register: (source) => run(host.workloop.register(source)),
+          },
           tool: {
             reload: () => run(host.tool.reload()),
             list: () =>

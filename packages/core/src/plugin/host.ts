@@ -37,6 +37,7 @@ import { Tool } from "../tool.js"
 import { Workspace } from "../workspace.js"
 import { Vcs } from "../vcs.js"
 import { WebSearch } from "../websearch.js"
+import { Workloop } from "../workloop.js"
 import { Worktree } from "../worktree.js"
 import { WorktreeStrategies } from "../worktree/strategies.js"
 import { Generate } from "../generate.js"
@@ -77,6 +78,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
   const tools = yield* Tool.Service
   const vcs = yield* Vcs.Service
   const websearch = yield* WebSearch.Service
+  const workloop = yield* Workloop.Service
   const generate = yield* Generate.Service
   const generateText = (input: Generate.TextInput) => generate.text(input).pipe(Effect.map((text) => ({ text })))
   const permission = yield* Permission.Service
@@ -558,9 +560,16 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
       transform: vcs.transform,
       reload: vcs.reload,
     },
+    workloop: {
+      register: (source) =>
+        workloop.register(location.directory, {
+          next: Effect.promise(() => source.next()),
+          settle: (result) => Effect.promise(() => source.settle(result)),
+          ...(source.replenish === undefined ? {} : { replenish: Effect.promise(() => source.replenish!()) }),
+        }),
+    },
     websearch: {
-      providers: () => response(websearch.providers()),
-      query: (input) =>
+      providers: () => response(websearch.providers()),      query: (input) =>
         response(
           websearch.query({
             query: input.query,
@@ -752,6 +761,7 @@ export const requirements = LayerNode.group([
   Tool.node,
   Vcs.node,
   WebSearch.node,
+  Workloop.node,
   Worktree.node,
   WorktreeStrategies.node,
   Generate.node,
