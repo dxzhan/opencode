@@ -86,12 +86,30 @@ export SUPERAGENT_PLUGIN_MARKER="$MARKER"
 export MOCK_API_KEY=dummy
 export MOCK_LOG="$RUN/mock.jsonl"
 
+# 不用 pkill/curl（node 官方 slim 无 procps/curl）：扫 /proc 按 cmdline 匹配并 SIGTERM。
+# 只匹配本沙箱路径前缀，不碰宿主。
+kill_pattern() {
+  node -e '
+    const fs = require("fs")
+    const pat = process.argv[1]
+    const me = process.pid
+    for (const d of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(d)) continue
+      const pid = Number(d)
+      if (pid === me) continue
+      let cmd = ""
+      try { cmd = fs.readFileSync(`/proc/${d}/cmdline`, "utf8").replace(/\0/g, " ").trim() } catch { continue }
+      if (!cmd.includes(pat)) continue
+      try { process.kill(pid, "SIGTERM") } catch {}
+    }
+  ' "$1" 2>/dev/null || true
+}
+
 # 容器内单例：服务端口固定（49375），残留进程会让本次起服务失败。
-# 只动本沙箱进程（路径前缀匹配），不碰宿主。
-pkill -f '/src/packages/cli/dist-local/' >/dev/null 2>&1 || true
-pkill -f '/opt/sandbox/mock-provider.mjs' >/dev/null 2>&1 || true
+kill_pattern '/src/packages/cli/dist-local/'
+kill_pattern '/opt/sandbox/mock-provider.mjs'
 sleep 0.5
-trap '( cd "$ROOT" && "$BIN" service stop ) >/dev/null 2>&1; pkill -f "/opt/sandbox/mock-provider.mjs" >/dev/null 2>&1' EXIT
+trap '( cd "$ROOT" && "$BIN" service stop ) >/dev/null 2>&1; kill_pattern "/opt/sandbox/mock-provider.mjs"' EXIT
 
 step "复制 consumer 的 .opencode / .ai 到 $ROOT（插件 dist 在副本内现编译）"
 mkdir -p "$ROOT"
@@ -191,8 +209,12 @@ ok "E2E-OK 已入池"
 step "起 mock provider"
 MOCK_PORT=$MOCK_PORT node /opt/sandbox/mock-provider.mjs >"$RUN/mock.log" 2>&1 &
 MOCK_PID=$!
-for _ in $(seq 1 20); do curl -fsS "http://127.0.0.1:$MOCK_PORT/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
-curl -fsS "http://127.0.0.1:$MOCK_PORT/healthz" >/dev/null || die "mock provider 未就绪"
+MOCK_URL="http://127.0.0.1:$MOCK_PORT/healthz"
+healthz() {
+  node -e 'require("http").get(process.argv[1], (r) => { process.exit(r.statusCode === 200 ? 0 : 1) }).on("error", () => process.exit(1))' "$MOCK_URL" >/dev/null 2>&1
+}
+for _ in $(seq 1 20); do healthz && break; sleep 0.2; done
+healthz || die "mock provider 未就绪"
 ok "mock provider :$MOCK_PORT"
 
 step "起服务（自建二进制）"

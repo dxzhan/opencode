@@ -11,12 +11,13 @@ ASSETS="$SELF/assets"
 LOCAL_BIN="$REPO/packages/cli/dist-local/cli-linux-x64/bin/opencode"
 
 BASE_TAG="opencode-sandbox-base:local"
+# 底座只认 node 官方镜像（避免引入第三方镜像的额外依赖）。
+# 基础镜像由 Dockerfile 在其上只加 git；运行时不依赖 curl 等额外工具。
+NODE_BASE="${OC_SANDBOX_NODE_BASE:-node:26-bookworm-slim}"
 IMAGE_CANDIDATES=(
   "${OC_SANDBOX_IMAGE:-}"
   "$BASE_TAG"
-  "node:24-bookworm-slim"
-  "node:22-bookworm-slim"
-  "mcr.microsoft.com/playwright:v1.64.1-noble"
+  "$NODE_BASE"
 )
 
 # 容器底座的要求：node ≥ 22（node:sqlite）、git、bash。
@@ -89,9 +90,16 @@ cmd_image_build() {
     image_local "$img" && { base=$img; break; }
   done
   [ -n "$base" ] || die "没有可用的底座镜像（先 image --pull 或 OC_SANDBOX_IMAGE 指定）"
-  log "build       $BASE_TAG ← $base"
-  docker build -t "$BASE_TAG" --build-arg "BASE=$base" -f "$SELF/Dockerfile" "$SELF" >/dev/null 2>&1 \
-    || { docker build -t "$BASE_TAG" --build-arg "BASE=$base" -f "$SELF/Dockerfile" "$SELF" 2>&1 | tail -20; die "基础镜像构建失败"; }
+  local bun ctx
+  bun=$(resolve_bun) || die "未找到 bun（OC_SANDBOX_BUN 指定），无法装入基础镜像"
+  ctx=$(mktemp -d)
+  cp "$SELF/Dockerfile" "$ctx/Dockerfile"
+  cp "$(readlink -f "$bun")" "$ctx/bun"
+  log "build       $BASE_TAG ← $base（+ git、bun $( "$bun" -v 2>/dev/null )）"
+  if ! docker build -t "$BASE_TAG" --build-arg "BASE=$base" -f "$ctx/Dockerfile" "$ctx" >/dev/null 2>"$ctx/build.err"; then
+    tail -20 "$ctx/build.err" >&2; rm -rf "$ctx"; die "基础镜像构建失败"
+  fi
+  rm -rf "$ctx"
   log "              ok（$(docker image inspect -f '{{.Size}}' "$BASE_TAG" | awk '{printf "%.1fG", $1/1e9}')，复用本机底座层，不重复拉取）"
 }
 
@@ -138,13 +146,15 @@ cmd_preflight() {
   fi
 
   if bun=$(resolve_bun); then
-    log "  bun         ✔ $bun ($("$bun" -v 2>/dev/null))"
-    if [ -n "${chosen:-}" ]; then
-      out=$(docker run --rm -v "$bun:/opt/bun:ro" --entrypoint sh "$chosen" -c '/opt/bun -v' 2>&1) \
-        && log "  bun-in-img  ✔ $out" || { log "  bun-in-img  ✘ $out"; fail=1; }
-    fi
+    log "  bun-host    ✔ $bun ($("$bun" -v 2>/dev/null))（仅构建基础镜像时拷入）"
   else
-    log "  bun         ✘ 未找到（OC_SANDBOX_BUN=/path/to/bun 指定）"; fail=1
+    log "  bun-host    ✘ 未找到（OC_SANDBOX_BUN=/path/to/bun 指定）"; fail=1
+  fi
+  if [ -n "${chosen:-}" ] && image_local "$BASE_TAG"; then
+    out=$(docker run --rm --entrypoint bun "$BASE_TAG" -v 2>&1) \
+      && log "  bun-in-img  ✔ $out" || { log "  bun-in-img  ✘ $out"; fail=1; }
+  elif [ -n "${chosen:-}" ]; then
+    log "  bun-in-img  · 基础镜像未构建（up 时会自动 image build）"
   fi
 
   [ -f "$REPO/package.json" ] && [ -d "$REPO/packages/core" ] \
@@ -173,9 +183,8 @@ cmd_up() {
   done
   need_docker
   image_local "$BASE_TAG" || cmd_image_build "" >/dev/null
-  local chosen bun
+  local chosen
   chosen=$(resolve_image) || die "无可用镜像（先 image 看候选）"
-  bun=$(resolve_bun) || die "未找到 bun（OC_SANDBOX_BUN 指定）"
 
   mkdir -p "$STATE"/{home,work,assets,state}
   cp -a "$ASSETS/." "$STATE/assets/"
@@ -189,8 +198,8 @@ cmd_up() {
   else
     local args=(
       --name "$CONTAINER" --label ai.sandbox=opencode-dev --init
+      --user "$(id -u):$(id -g)"
       -e HOME=/home/sandbox
-      -e PATH=/opt/host/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
       -e BUN_INSTALL=/home/sandbox/.bun
       -e XDG_CONFIG_HOME=/home/sandbox/.config
       -e XDG_DATA_HOME=/home/sandbox/.local/share
@@ -201,7 +210,6 @@ cmd_up() {
       -v "$STATE/home:/home/sandbox"
       -v "$STATE/work:/work"
       -v "$STATE/assets:/opt/sandbox:ro"
-      -v "$bun:/opt/host/bin/bun:ro"
     )
     if [ -n "$consumer" ]; then
       consumer=$(cd "$consumer" && pwd -P) || die "consumer 路径不存在：$consumer"
@@ -211,14 +219,17 @@ cmd_up() {
     log "container   ✔ 已创建：$CONTAINER ($chosen)"
   fi
 
+  # 早期现场可能是 root 建的；一次性把沙箱目录归还宿主用户，否则容器内无法自清理。
+  if ! docker exec -u 0 "$CONTAINER" chown -R "$(id -u):$(id -g)" /home/sandbox /work >/dev/null 2>&1; then
+    log "warn        归属修复失败（/home/sandbox 或 /work 只读？）"
+  fi
+
   cat > "$STATE/state/sandbox.env" <<EOF
 REPO=$REPO
 IMAGE=$chosen
 IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$chosen")
 CONTAINER=$CONTAINER
-BUN=$bun
-BUN_VERSION=$("$bun" -v)
-BUN_SHA256=$(sha256sum "$(readlink -f "$bun")" | cut -d' ' -f1)
+BUN_VERSION=$(docker run --rm --entrypoint bun "$chosen" -v 2>/dev/null || echo unknown)
 HEAD=$(cd "$REPO" && git rev-parse HEAD 2>/dev/null || echo none)
 CREATED_AT=$(date -Is)
 EOF
