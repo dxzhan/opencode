@@ -109,6 +109,42 @@ ensure_running() {
   docker start "$CONTAINER" >/dev/null || die "容器启动失败"
 }
 
+sandbox_state_ready() {
+  container_exists || return 1
+  [ -f "$STATE/state/sandbox.env" ] || return 1
+  [ -d "$SNAPSHOT_AI" ] || return 1
+  local pm name
+  pm=$(manifest_val PROJECT_MOUNT)
+  [ -n "$pm" ] || return 1
+  name=${pm#/projects/}
+  [ -d "$STATE/snapshots/$name" ] || return 1
+  return 0
+}
+
+# 任何子命令都可独立运行：容器或状态目录缺失时自动 up（/tmp 清理或重启后也能直接 build/pack/e2e）。
+ensure_sandbox() {
+  if ! sandbox_state_ready; then
+    log "bootstrap   · 沙箱容器/状态不完整，自动执行 sandbox.sh up"
+    cmd_up || die "自动 up 失败"
+  fi
+  ensure_running
+}
+
+artifact_current() {
+  [ -f "$ARTIFACT_ENV" ] && [ -x "$LOCAL_BIN" ] || return 1
+  local bsha tfile pfile tsha psha
+  bsha=$(sha256sum "$LOCAL_BIN" | cut -d' ' -f1)
+  [ "$(env_val "$ARTIFACT_ENV" BINARY_SHA256)" = "$bsha" ] || return 1
+  tfile=$(env_val "$ARTIFACT_ENV" TARBALL)
+  pfile=$(env_val "$ARTIFACT_ENV" PLATFORM_TARBALL)
+  [ -n "$tfile" ] && [ -f "$tfile" ] && [ -n "$pfile" ] && [ -f "$pfile" ] || return 1
+  tsha=$(sha256sum "$tfile" | cut -d' ' -f1)
+  psha=$(sha256sum "$pfile" | cut -d' ' -f1)
+  [ "$(env_val "$ARTIFACT_ENV" TARBALL_SHA256)" = "$tsha" ] || return 1
+  [ "$(env_val "$ARTIFACT_ENV" PLATFORM_SHA256)" = "$psha" ] || return 1
+  return 0
+}
+
 exec_in() { # <cwd> <cmd...>
   local wd=$1
   shift
@@ -397,18 +433,18 @@ cmd_status() {
 }
 
 cmd_shell() {
-  ensure_running
+  ensure_sandbox
   docker exec -it -w /src "$CONTAINER" bash
 }
 
 cmd_run() {
   [ $# -gt 0 ] || die "用法：run <cmd...>"
-  ensure_running
+  ensure_sandbox
   exec_in /src "$*"
 }
 
 cmd_test() {
-  ensure_running
+  ensure_sandbox
   # 根 bunfig.toml 把 test root 指向不存在的目录：必须在包目录里跑。
   local pkg=core path=""
   if [ $# -gt 0 ] && [ -d "$REPO/packages/$1" ]; then
@@ -420,12 +456,12 @@ cmd_test() {
 }
 
 cmd_typecheck() {
-  ensure_running
+  ensure_sandbox
   exec_in /src "bun turbo typecheck --concurrency=3"
 }
 
 cmd_build() {
-  ensure_running
+  ensure_sandbox
   # 本地交付构建与官方同通道（latest），只以 +local.<时间戳> 标记本地包；--skip-install 防止重拉跨平台包。
   # OPENCODE_SOURCE_PATH 记录宿主源码仓库路径（编进本地包，供官方更新自动化从该目录触发）。
   exec_in /src/packages/cli \
@@ -433,7 +469,7 @@ cmd_build() {
 }
 
 cmd_pack() {
-  ensure_running
+  ensure_sandbox
   [ -x "$LOCAL_BIN" ] || die "缺构建产物：$LOCAL_BIN（先在沙箱 build）"
   cp -a "$ASSETS/." "$STATE/assets/"
   local ver
@@ -481,7 +517,12 @@ cmd_e2e() {
     esac
   done
   scenario=${scenario:-workloop}
-  ensure_running
+  ensure_sandbox
+  [ -x "$LOCAL_BIN" ] || die "缺构建产物：$LOCAL_BIN（先 sandbox.sh build）"
+  if ! artifact_current; then
+    log "artifact    · 成品包缺失或与当前构建不一致，自动重新 pack"
+    cmd_pack || die "自动 pack 失败（先 sandbox.sh pack 排查）"
+  fi
   [ -d "$STATE/work" ] || die "沙箱 work 目录缺失（重跑 up）"
   cp -a "$ASSETS/." "$STATE/assets/"
   project=${project:-$(manifest_val PROJECT_MOUNT)}
@@ -489,7 +530,6 @@ cmd_e2e() {
   docker exec "$CONTAINER" test -d "$project" \
     || die "容器里没有项目挂载：$project（先 sandbox.sh up）"
 
-  [ -f "$ARTIFACT_ENV" ] || die "缺 npm 成品包记录（先 sandbox.sh pack）"
   # shellcheck disable=SC1090
   . "$ARTIFACT_ENV"
   [ -f "${TARBALL:-}" ] || die "主包不存在：${TARBALL:-?}（重新 sandbox.sh pack）"
@@ -515,7 +555,7 @@ cmd_e2e() {
 }
 
 cmd_logs() {
-  ensure_running
+  ensure_sandbox
   docker exec -i "$CONTAINER" bash -lc 'f=$(ls -t /work/e2e/*/service.log 2>/dev/null | head -1); [ -n "$f" ] && tail -n 80 "$f" || echo "（还没有服务日志）"'
 }
 

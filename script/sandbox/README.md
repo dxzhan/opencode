@@ -45,6 +45,8 @@ script/sandbox/sandbox.sh deploy --allow-running  # 显式热替换占用中的�
 script/sandbox/sandbox.sh deploy --rollback --yes
 script/sandbox/sandbox.sh refresh ai|project|all --yes
 script/sandbox/sandbox.sh gc [--yes]             # 清悬空镜像与构建缓存（防镜像膨胀）
+# build / pack / e2e 可分别独立调用：容器或状态目录缺失时自动 up；
+# e2e 发现成品包缺失或与当前构建二进制不一致（sha256）会自动先重新 pack，再执行验证。
 script/sandbox/sandbox.sh down                   # 停并删容器（状态目录保留）
 script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
 ```
