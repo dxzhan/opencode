@@ -1,12 +1,30 @@
 import { Global } from "@opencode/util/global"
 import { AppProcess } from "@opencode/util/process"
 import { EffectFlock } from "@opencode/util/effect-flock"
-import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_LOCAL, OPENCODE_UPSTREAM_VERSION, OPENCODE_VERSION } from "../version"
+import {
+  OPENCODE_ARTIFACT,
+  OPENCODE_CHANNEL,
+  OPENCODE_LOCAL,
+  OPENCODE_SOURCE_PATH,
+  OPENCODE_UPSTREAM_VERSION,
+  OPENCODE_VERSION,
+} from "../version"
 import { Context, Duration, Effect, FileSystem, Layer, Option, Ref, Schema } from "effect"
 import { ChildProcess } from "effect/process"
 import { parse, type ParseError } from "jsonc-parser"
+import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { createReadStream } from "node:fs"
+import {
+  closeSync,
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { access, readFile } from "node:fs/promises"
 import path from "node:path"
 import { stripVTControlCharacters } from "node:util"
@@ -79,6 +97,153 @@ function fileSha256(file: string): Promise<string> {
     stream.on("error", reject)
     stream.on("end", () => resolve(hash.digest("hex")))
   })
+}
+
+type AutoUpdateState = {
+  readonly version: string
+  readonly pid?: number
+  readonly status: "running" | "failed"
+  readonly startedAt: string
+  readonly log: string
+  readonly error?: string
+}
+
+function readAutoUpdateState(dir: string): AutoUpdateState | undefined {
+  try {
+    return JSON.parse(readFileSync(path.join(dir, "auto-state.json"), "utf8")) as AutoUpdateState
+  } catch {
+    return undefined
+  }
+}
+
+function writeAutoUpdateState(dir: string, state: AutoUpdateState): void {
+  mkdirSync(dir, { recursive: true })
+  const tmp = path.join(dir, "auto-state.json.tmp")
+  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`)
+  renameSync(tmp, path.join(dir, "auto-state.json"))
+}
+
+function processAlive(pid: number | undefined): boolean {
+  if (!pid) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM"
+  }
+}
+
+function safeFilePart(text: string): string {
+  return text.replace(/[^A-Za-z0-9._+-]/g, "_")
+}
+
+/** 官方更新触发本地 opencode run 会话时用的固定任务说明（导出便于测试断言）。 */
+export function buildLocalAutomationPrompt(input: {
+  readonly sourceDir: string
+  readonly localVersion: string
+  readonly upstreamVersion: string
+  readonly officialVersion: string
+  readonly stageDir: string
+}) {
+  const sandbox = path.join(input.sourceDir, "script/sandbox/sandbox.sh")
+  return [
+    `你在 ${input.sourceDir} 工作。请自动完成本机本地构建包的官方更新准备，不要向用户提问。`,
+    `当前状态：本机安装本地构建 ${input.localVersion}（官方基线 ${input.upstreamVersion}），官方已发布 ${input.officialVersion}。`,
+    "目标：把官方新版合并进本仓库源码，构建/测试本地成品包，并把已验证的成品包 stage 到暂存目录；之后由用户在当前 opencode 会话里用 /update 安装（不要自行部署）。",
+    "步骤：",
+    "1. 用 git status 检查仓库并保留所有本地修改；不要 git reset --hard、不要 git clean、不要丢弃已有改动。",
+    "2. 运行 git fetch official，并将 official/dev 合并进当前分支。若 official 远程不存在，先检查 git remote -v 选择上游远程。",
+    "3. 遇到冲突时保留本地沙箱、本地版本号、官方更新通知、/update 暂存安装与 workloop 改动；解决后完成 merge commit。",
+    "4. 依次运行以下命令并确认每步退出码为 0（需要时先 sandbox up）：",
+    `   bash ${sandbox} up`,
+    `   bash ${sandbox} build`,
+    `   bash ${sandbox} pack`,
+    `   bash ${sandbox} e2e --scenario workloop`,
+    `   bash ${sandbox} stage --dir ${input.stageDir}`,
+    "   若 e2e/stage 失败，先修复并重跑；不要绕过检查、不要伪造成功。",
+    "5. 禁止运行 sandbox.sh deploy，禁止停止/重启/杀掉正在运行的 opencode 服务；部署留给用户在会话里 /update 完成。",
+    `6. 完成条件：e2e 通过且 stage 写出 ${path.join(input.stageDir, "manifest.json")}（版本应大于 ${input.localVersion}）。在最终回复里列出实际执行的命令与结果。`,
+  ].join("\n")
+}
+
+function startLocalAutomation(input: {
+  readonly dir: string
+  readonly sourceDir: string
+  readonly localVersion: string
+  readonly upstreamVersion: string
+  readonly officialVersion: string
+}):
+  | { readonly status: "started"; readonly pid?: number; readonly log: string }
+  | { readonly status: "skipped"; readonly reason: string; readonly pid?: number; readonly log?: string }
+  | { readonly status: "failed"; readonly reason: string } {
+  const existing = readAutoUpdateState(input.dir)
+  if (existing?.version === input.officialVersion) {
+    const alive = processAlive(existing.pid)
+    return {
+      status: "skipped",
+      reason: alive ? "already-running" : existing.status === "failed" ? "previous-failed" : "already-attempted",
+      pid: existing.pid,
+      log: existing.log,
+    }
+  }
+  const lockPath = path.join(input.dir, "auto.lock")
+  try {
+    mkdirSync(input.dir, { recursive: true })
+    const fd = openSync(lockPath, "wx")
+    closeSync(fd)
+  } catch {
+    return { status: "skipped", reason: "locked" }
+  }
+  const logPath = path.join(input.dir, `auto-update-${safeFilePart(input.officialVersion)}.log`)
+  try {
+    const raced = readAutoUpdateState(input.dir)
+    if (raced?.version === input.officialVersion) {
+      return { status: "skipped", reason: "already-attempted", pid: raced.pid, log: raced.log }
+    }
+    const prompt = buildLocalAutomationPrompt({
+      sourceDir: input.sourceDir,
+      localVersion: input.localVersion,
+      upstreamVersion: input.upstreamVersion,
+      officialVersion: input.officialVersion,
+      stageDir: input.dir,
+    })
+    const logFd = openSync(logPath, "a")
+    let child
+    try {
+      child = spawn(process.execPath, ["run", prompt], {
+        cwd: input.sourceDir,
+        detached: true,
+        stdio: ["ignore", logFd, logFd],
+        env: { ...process.env, OPENCODE_LOCAL_UPDATE_AUTOMATION_CHILD: "1" },
+      })
+    } finally {
+      closeSync(logFd)
+    }
+    child.unref()
+    writeAutoUpdateState(input.dir, {
+      version: input.officialVersion,
+      pid: child.pid,
+      status: "running",
+      startedAt: new Date().toISOString(),
+      log: logPath,
+    })
+    return { status: "started", pid: child.pid, log: logPath }
+  } catch (error) {
+    try {
+      writeAutoUpdateState(input.dir, {
+        version: input.officialVersion,
+        status: "failed",
+        startedAt: new Date().toISOString(),
+        log: logPath,
+        error: errorMessage(error),
+      })
+    } catch {}
+    return { status: "failed", reason: errorMessage(error) }
+  } finally {
+    try {
+      unlinkSync(lockPath)
+    } catch {}
+  }
 }
 
 export const methods = ["curl", "npm", "pnpm", "bun", "yarn", "vp", "brew", "winget"] as const
@@ -311,6 +476,41 @@ const make = Effect.gen(function* () {
     if (!staged) return undefined
     if (!localStagedAvailable(staged.version, OPENCODE_VERSION)) return undefined
     return staged
+  })
+
+  const triggerLocalAutomation = Effect.fnUntraced(function* (officialVersion: string) {
+    const flag = (process.env.OPENCODE_LOCAL_UPDATE_AUTOMATION ?? "").trim().toLowerCase()
+    if (flag === "0" || flag === "false" || flag === "off") return
+    if (process.env.OPENCODE_LOCAL_UPDATE_AUTOMATION_CHILD === "1") return
+    const sourceDir = (process.env.OPENCODE_SOURCE_PATH || OPENCODE_SOURCE_PATH || "").trim()
+    if (!sourceDir || !existsSync(path.join(sourceDir, ".git"))) {
+      yield* Effect.logWarning("local update automation skipped", { reason: "source-unavailable", sourceDir })
+      return
+    }
+    const result = yield* Effect.sync(() =>
+      startLocalAutomation({
+        dir: localUpdateDir,
+        sourceDir,
+        localVersion: OPENCODE_VERSION,
+        upstreamVersion: OPENCODE_UPSTREAM_VERSION,
+        officialVersion,
+      }),
+    )
+    if (result.status === "started")
+      yield* Effect.logInfo("local update automation started", {
+        officialVersion,
+        pid: result.pid,
+        log: result.log,
+        sourceDir,
+      })
+    else if (result.status === "skipped")
+      yield* Effect.logInfo("local update automation skipped", {
+        officialVersion,
+        reason: result.reason,
+        pid: result.pid,
+        log: result.log,
+      })
+    else yield* Effect.logWarning("local update automation failed", { officialVersion, reason: result.reason })
   })
 
   const installLocalStaged = Effect.fn("cli.updater.applyLocal")(function* (version: string) {
@@ -803,6 +1003,7 @@ const make = Effect.gen(function* () {
       return undefined
     }
     yield* Effect.logInfo("OpenCode update available", { current, latest: version, action: next })
+    if (localPackage) yield* triggerLocalAutomation(version)
     return { policy: next, version }
   })
 

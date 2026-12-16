@@ -398,8 +398,9 @@ cmd_typecheck() {
 cmd_build() {
   ensure_running
   # 与宿主建 local 版一致：channel=local 才会打开实验旗标；--skip-install 防止重拉跨平台包。
+  # OPENCODE_SOURCE_PATH 记录宿主源码仓库路径（编进本地包，供官方更新自动化从该目录触发）。
   exec_in /src/packages/cli \
-    "OPENCODE_CHANNEL=local bun run script/build.ts --single --skip-web-ui --skip-ripgrep --skip-install --outdir=dist-local"
+    "OPENCODE_SOURCE_PATH=$(printf '%q' "$REPO") OPENCODE_CHANNEL=local bun run script/build.ts --single --skip-web-ui --skip-ripgrep --skip-install --outdir=dist-local"
 }
 
 cmd_pack() {

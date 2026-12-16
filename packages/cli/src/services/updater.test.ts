@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { action } from "./updater-action"
-import { decodePolicy, localStagedAvailable, localUpdateAction } from "./updater"
+import { buildLocalAutomationPrompt, decodePolicy, localStagedAvailable, localUpdateAction } from "./updater"
 
 describe("updater", () => {
   test("reads update policy from JSONC", () => {
@@ -49,6 +49,24 @@ describe("updater", () => {
     expect(localStagedAvailable("2.5.1+local.20261216120641", "2.5.1+local.20261216120641")).toBe(false)
     expect(localStagedAvailable("2.5.0+local.20261216130000", "2.5.1+local.20261216120641")).toBe(false)
     expect(localStagedAvailable("not-a-version", "2.5.1+local.20261216120641")).toBe(false)
+  })
+
+  test("local automation prompt merges upstream, builds, packs, e2e, stages, but never deploys", () => {
+    const prompt = buildLocalAutomationPrompt({
+      sourceDir: "/repo/opencode",
+      localVersion: "2.5.1+local.a",
+      upstreamVersion: "2.5.1",
+      officialVersion: "2.5.2",
+      stageDir: "/state/local-update",
+    })
+    expect(prompt).toContain("git fetch official")
+    expect(prompt).toContain("official/dev")
+    expect(prompt).toContain("/repo/opencode/script/sandbox/sandbox.sh build")
+    expect(prompt).toContain("/repo/opencode/script/sandbox/sandbox.sh pack")
+    expect(prompt).toContain("e2e --scenario workloop")
+    expect(prompt).toContain("stage --dir /state/local-update")
+    expect(prompt).toContain("禁止运行 sandbox.sh deploy")
+    expect(prompt).toContain("2.5.2")
   })
 
   test("reports when latest is lower (rollback)", () => {

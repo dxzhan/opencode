@@ -113,7 +113,24 @@ script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
   官方发布 2.5.2 → `action=notify`，日志 `OpenCode update available`，TUI 弹出更新通知。
 - 本地包只通知、不自替换：TUI 点击安装或执行 `opencode upgrade` 会被明确拒绝，
   报错提示「合并官方源码后重新打包部署本地包」，策略强制 `notify`（即使配置 `update: auto`）。
-- 收到通知后（可通过 opencode 会话完成合并→构建→暂存流程）：
+- 收到通知后会自动触发本机 `opencode run` 会话完成「合并官方源码 → build → pack → e2e → stage」
+  （在嵌入的源码目录运行；不执行 deploy、不杀/重启运行中的 opencode），流程如下：
+  ```
+  opencode 收到官方更新提示（本地包，无暂存更新）
+      → spawn 分离进程：opencode run "<merge official/dev → build → pack → e2e → stage>"
+      → 日志：<local-update-dir>/auto-update-<官方版本>.log；状态：auto-state.json（同版本单飞）
+      → 成功后暂存 manifest 出现，周期检查转为提示 staged 本地版本
+      → 用户在会话里 /update → Update 安装暂存成品包 → 重启
+  ```
+  控制项：
+  - 源码目录来自构建时嵌入的 `OPENCODE_SOURCE_PATH`（`sandbox.sh build` 写入宿主仓库路径），
+    可用运行时环境变量 `OPENCODE_SOURCE_PATH` 覆盖；目录无 `.git` 时自动跳过并告警。
+  - 关闭自动触发：`OPENCODE_LOCAL_UPDATE_AUTOMATION=0`；子进程带
+    `OPENCODE_LOCAL_UPDATE_AUTOMATION_CHILD=1` 防递归。
+  - 同一官方版本只自动尝试一次（`auto.lock` 防并发、`auto-state.json` 记录版本/pid/日志）；
+    失败不会每 10 分钟刷屏重试，查看日志修复后删除 `auto-state.json` 即可重试。
+  - 旧的手动流程仍可用：在 opencode 会话里让 agent 执行下列命令，然后 `/update`。
+- 手动合并流程：
   ```bash
   cd /edata/ai/opencode
   git fetch official && git merge official/dev    # 解决冲突；package.json 官方版本更新
