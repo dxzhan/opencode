@@ -36,8 +36,17 @@ const IS_PREVIEW = CHANNEL !== "latest"
 const VERSION = (() => {
   if (env.OPENCODE_VERSION) return env.OPENCODE_VERSION
   if (!IS_PREVIEW) throw new Error("OPENCODE_VERSION is required for latest-channel builds")
+  // Local builds use the official base version plus semver build metadata
+  // (for example 2.5.1+local.20261216120641). Semver ignores build metadata for
+  // precedence, so official 2.5.1 stays "same release" (no false update) while
+  // official 2.5.2 is newer and triggers the merge/rebuild notification.
+  if (CHANNEL === "local") return `${rootPkg.version}+local.${localBuildNumber()}`
   return `0.0.0-${CHANNEL}-${previewBuildNumber()}`
 })()
+
+function localBuildNumber() {
+  return new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "")
+}
 
 function previewBuildNumber() {
   const runNumber = process.env["GITHUB_RUN_NUMBER"]

@@ -241,6 +241,8 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
     },
     define: {
       OPENCODE_VERSION: `'${Script.version}'`,
+      // 官方基线版本（仓库 package.json 版本）：本地构建据此判断官方是否发布了新版本。
+      OPENCODE_UPSTREAM_VERSION: `'${pkg.version}'`,
       OPENCODE_CLI_NAME: "'opencode'",
       OPENCODE_CHANNEL: `'${Script.channel}'`,
       OPENCODE_ARTIFACT: `'cli'`,

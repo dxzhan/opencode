@@ -10,7 +10,8 @@ import path from "node:path"
 // Packs the built CLI (dist/) into npm tarballs in dist/npm and standalone archives in dist/archives at
 // the repository root. The release workflow signs the macOS and Windows packages and archives afterwards.
 const dir = path.resolve(import.meta.dir, "..")
-const root = path.join(dir, "dist")
+// The default matches release builds; sandbox builds pass their build directory.
+const root = process.env.OPENCODE_PACK_ROOT ? path.resolve(process.env.OPENCODE_PACK_ROOT) : path.join(dir, "dist")
 process.chdir(dir)
 await mkdir(npmDir, { recursive: true })
 await mkdir(archiveDir, { recursive: true })

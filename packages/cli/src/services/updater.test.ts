@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { action } from "./updater-action"
-import { decodePolicy } from "./updater"
+import { decodePolicy, localUpdateAction } from "./updater"
 
 describe("updater", () => {
   test("reads update policy from JSONC", () => {
@@ -34,6 +34,13 @@ describe("updater", () => {
 
   test("reports up-to-date only when versions match", () => {
     expect(action("1.2.3", "1.2.3", "notify")).toBe("none")
+  })
+
+  test("local package (official+local build metadata) notifies only when official moves ahead", () => {
+    expect(localUpdateAction("2.5.1+local.20261216120641", "2.5.1", "notify")).toBe("none")
+    expect(localUpdateAction("2.5.1+local.20261216120641", "2.5.2", "notify")).toBe("notify")
+    expect(localUpdateAction("2.5.1+local.20261216120641", "2.5.2", "auto")).toBe("notify")
+    expect(localUpdateAction("2.5.1+local.20261216120641", "2.5.2", "disable")).toBe("none")
   })
 
   test("reports when latest is lower (rollback)", () => {

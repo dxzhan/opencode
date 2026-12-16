@@ -4,9 +4,14 @@ import path from "node:path"
 
 const root = path.resolve(import.meta.dir, "../../..")
 
-// Release outputs land at the repository root, where the release workflow uploads them.
-export const npmDir = path.join(root, "dist", "npm")
-export const archiveDir = path.join(root, "dist", "archives")
+// Release outputs land at the repository root by default; builds can redirect them
+// (for example into a sandbox temp directory) without touching the checkout.
+export const npmDir = process.env.OPENCODE_NPM_DIR
+  ? path.resolve(process.env.OPENCODE_NPM_DIR)
+  : path.join(root, "dist", "npm")
+export const archiveDir = process.env.OPENCODE_ARCHIVE_DIR
+  ? path.resolve(process.env.OPENCODE_ARCHIVE_DIR)
+  : path.join(root, "dist", "archives")
 
 type Manifest = {
   name: string

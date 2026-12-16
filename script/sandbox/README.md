@@ -59,15 +59,68 @@ script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
 
 ## 本机部署（替换宿主 opencode）
 
-- 默认目标是 `command -v opencode` 的真实路径（本机 = `/data/nodejs/lib/node_modules/@opencode/cli/bin/opencode.exe`），
-  也可用 `OC_SANDBOX_DEPLOY_TARGET` 覆盖（测试用临时路径）。
+- 部署是 npm 安装语义，不是手工覆盖二进制：从现有 `opencode` 路径反推 npm 全局 prefix
+  （本机 `command -v opencode` → `/data/nodejs/bin/opencode` → package 位于
+  `<prefix>/lib/node_modules/@opencode/cli`，得出 prefix=`/data/nodejs`；node/npm 由 nvm 包装器提供，
+  使用 PATH 里的 npm 并显式 `--prefix`）。可用 `OC_SANDBOX_DEPLOY_PREFIX` 覆盖（测试临时 prefix）。
 - 部署前硬判据（缺一即拒绝）：
   1. 当前构建产物 sha256 与最近一次 e2e 通过的凭证一致；
   2. 沙箱 `~/.ai` 相对基线无未同步改动（有则先 `ai push --yes`）；
   3. 隔离 HOME/XDG 跑 `--version` 成功且宿主真实运行库签名不变；
   4. 目标没有被运行中的 opencode 进程占用（停服务后在外部终端执行）。
-- 安装：先 `cp -a` 生成 `<target>.prev-<时间戳>`，再临时文件 + `mv` 原子替换；不自动重启服务。
-- 回滚：`deploy --rollback --yes`（目标被占用时同样拒绝）。
+- 安装：先备份现有 `@opencode/cli` 包目录到 `$STATE/backups/opencode-install-<ts>/`，再执行
+  `npm install -g --prefix <prefix> --offline <platform.tgz> <main.tgz>`（postinstall 执行），
+  校验安装后 package.json 版本与二进制 sha256；不自动重启服务。
+- 回滚：`deploy --rollback --yes` 恢复备份包目录（目标被占用时同样拒绝）。
+
+## 成品 npm 包（官方打包规范）
+
+`pack` 不是自造的半成品：它在容器内直接运行仓库官方打包脚本
+`packages/cli/script/pack.ts` + `packages/cli/script/postinstall.mjs`，产出上游发布同构的两个 tarball：
+
+| 产物 | 内容 |
+|---|---|
+| `@opencode/cli-<ver>.tgz`（主包） | `package.json`（bin: opencode/opencode2、scripts.postinstall、optionalDependencies）、`postinstall.mjs`、占位 `bin/opencode.exe` |
+| `@opencode/cli-linux-x64-<ver>.tgz`（平台包） | 真正的 `bin/opencode` ELF 二进制与构建产物 |
+| 可选 | `archives/opencode-linux-x64.tar.gz`（官方脚本同时产出） |
+
+- 打包版本号取自沙箱刚构建的产物（`OPENCODE_VERSION` 与构建时一致），并用
+  `OPENCODE_PACK_ROOT/NPM_DIR/ARCHIVE_DIR` 把输出重定向到 `/work/artifacts`（不写宿主仓库发布目录）。
+- 安装必须走 npm 并执行 postinstall：`npm install -g --prefix <prefix> --offline <platform.tgz> <main.tgz>`；
+  postinstall 会把平台包二进制链到主包 `bin/opencode.exe` 并校验 `--version`。`--ignore-scripts` 会留下占位脚本，禁止使用。
+- 打包内有构建期判据：主包必须包含 `postinstall.mjs`、`bin/opencode.exe`、`package.json`。
+
+## 本地版本号与官方更新通知
+
+**版本方案**：本地构建版本 = 官方版本 + semver build metadata：
+`<官方版本>+local.<构建时间戳>`，例如 `2.5.1+local.20261216040822`。
+
+> 为什么不是 `2.5.1.1`：npm 与 opencode 的版本解析（`parseReleaseVersion`）都要求严格 semver
+> `major.minor.patch`，四段数字 `2.5.1.1` 会被 npm 拒绝、也无法被 updater 解析。
+> `+local.<n>` 是 semver 合法写法；semver 比较忽略 build metadata 的优先级：
+> - 官方 `2.5.1` 与本机 `2.5.1+local.x` 视为**同一发行** → 不误报；
+> - 官方发布 `2.5.2` → 大于本机 `2.5.1+local.x` → 触发更新通知与合并构建部署循环；
+> - 合并官方 2.5.2 代码后重新打包，本机版本自动变为 `2.5.2+local.<新时间戳>`。
+
+实现与行为：
+- 编译时同时嵌入 `OPENCODE_UPSTREAM_VERSION`（`packages/cli/package.json` 的官方基线版本，当前 2.5.1）。
+- npm 安装后的本地包会被 updater 识别为「已安装本地包」（不是源码 checkout），因此不会被
+  `OPENCODE_LOCAL` 跳过：它每 10 分钟请求官方最新版接口
+  `/update/api/latest/cli/npm`，把官方最新版与已安装的本地版本按 semver 忽略 build metadata 比较。
+- 官方未变（2.5.1 vs `2.5.1+local.x`）→ `action=up-to-date`（已实测日志）；
+  官方发布 2.5.2 → `action=notify`，日志 `OpenCode update available`，TUI 弹出更新通知。
+- 本地包只通知、不自替换：TUI 点击安装或执行 `opencode upgrade` 会被明确拒绝，
+  报错提示「合并官方源码后重新打包部署本地包」，策略强制 `notify`（即使配置 `update: auto`）。
+- 收到通知后（可通过 opencode 会话完成合并→构建→部署流程）：
+  ```bash
+  cd /edata/ai/opencode
+  git fetch official && git merge official/dev    # 解决冲突；package.json 官方版本更新
+  script/sandbox/sandbox.sh build                 # 新版本编为 <新官方版本>+local.<时间戳>
+  script/sandbox/sandbox.sh pack                  # 官方 pack.ts 产出 npm 主包+平台包（含 postinstall）
+  script/sandbox/sandbox.sh e2e --scenario workloop
+  script/sandbox/sandbox.sh deploy                # npm install -g 本地成品包（停服务后在外部终端执行）
+  ```
+- 未收录官方更新前，通知只在本地包上提示，不会破坏本地定制与已有 `~/.ai` 规则。
 
 ## ~/.ai 同步机制
 

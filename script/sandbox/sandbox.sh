@@ -13,6 +13,9 @@ AI_SYNC="$SELF/ai-sync.mjs"
 PROJECT_SRC="${OC_SANDBOX_PROJECT:-/edata/ai/humanaigc/mylove-avatar}"
 SNAPSHOT_AI="$STATE/snapshots/ai"
 AI_BASE="$STATE/state/ai-base.json"
+ARTIFACT_DIR="$STATE/work/artifacts"
+ARTIFACT_ENV="$STATE/state/artifact.env"
+VALIDATED_ENV="$STATE/state/validated.env"
 
 BASE_TAG="opencode-sandbox-base:local"
 # 底座只认 node 官方镜像（避免引入第三方镜像的额外依赖）。
@@ -33,6 +36,7 @@ printf "node=%s git=%s\n" "$(node -v)" "$(git --version | awk "{print \$3}")"'
 log() { printf '%s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
 manifest_val() { grep -m1 "^$1=" "$STATE/state/sandbox.env" 2>/dev/null | cut -d= -f2-; }
+env_val() { grep -m1 "^$2=" "$1" 2>/dev/null | cut -d= -f2- || true; }
 need_docker() { docker info >/dev/null 2>&1 || die "docker 不可达（dockerd / 用户组）"; }
 image_local() { docker image inspect "$1" >/dev/null 2>&1; }
 
@@ -322,14 +326,29 @@ cmd_status() {
   else
     log "ai-snapshot · 尚未建立（up 时复制 ~/.ai）"
   fi
-  if [ -f "$STATE/state/validated.env" ]; then
-    local vsha vat
-    vsha=$(grep -m1 '^BINARY_SHA256=' "$STATE/state/validated.env" | cut -d= -f2-)
-    vat=$(grep -m1 '^VALIDATED_AT=' "$STATE/state/validated.env" | cut -d= -f2-)
-    if [ -f "$LOCAL_BIN" ] && [ "$(sha256sum "$LOCAL_BIN" | cut -d' ' -f1)" = "$vsha" ]; then
-      log "validated   ✔ ${vsha:0:12} @ $vat（可 deploy 到宿主 opencode）"
+  if [ -f "$ARTIFACT_ENV" ]; then
+    local atgz aver aptgz
+    atgz=$(env_val "$ARTIFACT_ENV" TARBALL_NAME)
+    aptgz=$(env_val "$ARTIFACT_ENV" PLATFORM_NAME)
+    aver=$(env_val "$ARTIFACT_ENV" VERSION)
+    if [ -f "$ARTIFACT_DIR/npm/$atgz" ] && [ -f "$ARTIFACT_DIR/npm/$aptgz" ]; then
+      log "artifact    ✔ @opencode/cli@$aver 主包+平台包（$(printf '%s' "$atgz") / $(printf '%s' "$aptgz")）"
     else
-      log "validated   · 记录 ${vsha:0:12} @ $vat 与当前产物不一致（需重新 e2e）"
+      log "artifact    · 记录 $atgz/$aptgz 已不存在（重新 sandbox.sh pack）"
+    fi
+  else
+    log "artifact    · 尚未打 npm 成品包（build → pack）"
+  fi
+  if [ -f "$VALIDATED_ENV" ]; then
+    local vsha vat vtsh vver
+    vsha=$(env_val "$VALIDATED_ENV" BINARY_SHA256)
+    vat=$(env_val "$VALIDATED_ENV" VALIDATED_AT)
+    vtsh=$(env_val "$VALIDATED_ENV" TARBALL_SHA256)
+    vver=$(env_val "$VALIDATED_ENV" VERSION)
+    if [ -f "$LOCAL_BIN" ] && [ "$(sha256sum "$LOCAL_BIN" | cut -d' ' -f1)" = "$vsha" ]; then
+      log "validated   ✔ v$vver tarball=${vtsh:0:12} @ $vat（可 deploy 到宿主 npm prefix）"
+    else
+      log "validated   · 记录 ${vsha:0:12} @ $vat 与当前产物不一致（需重新 pack → e2e）"
     fi
   fi
   if container_exists; then
@@ -374,6 +393,45 @@ cmd_build() {
     "OPENCODE_CHANNEL=local bun run script/build.ts --single --skip-web-ui --skip-ripgrep --skip-install --outdir=dist-local"
 }
 
+cmd_pack() {
+  ensure_running
+  [ -x "$LOCAL_BIN" ] || die "缺构建产物：$LOCAL_BIN（先在沙箱 build）"
+  cp -a "$ASSETS/." "$STATE/assets/"
+  local ver
+  ver=$(node -e 'console.log(require(process.argv[1]).version)' "$REPO/packages/cli/dist-local/cli-linux-x64/package.json") \
+    || die "读不到构建产物版本号"
+  local out
+  out=$(docker exec -i "$CONTAINER" bash -lc "bash /opt/sandbox/pack-npm.sh $(printf '%q' "$ver")" 2>&1) \
+    || { printf '%s\n' "$out" >&2; die "官方 npm 打包脚本失败（packages/cli/script/pack.ts）"; }
+  local main platform
+  main=$(printf '%s\n' "$out" | sed -n '1p')
+  platform=$(printf '%s\n' "$out" | sed -n '2p')
+  # pack-npm.sh 在容器内输出 /work/...（= 宿主 $STATE/work/...），转成宿主路径存档。
+  main="$STATE/work/${main#/work/}"
+  platform="$STATE/work/${platform#/work/}"
+  [ -f "$main" ] || die "未找到主包：$main"
+  [ -f "$platform" ] || die "未找到平台包：$platform"
+  [ -f "$main" ] || die "未找到成品包：$main"
+  local tsha psha bsha
+  tsha=$(sha256sum "$main" | cut -d' ' -f1)
+  psha=$(sha256sum "$platform" | cut -d' ' -f1)
+  bsha=$(sha256sum "$LOCAL_BIN" | cut -d' ' -f1)
+  cat > "$ARTIFACT_ENV" <<EOF
+TARBALL=$main
+TARBALL_NAME=$(basename "$main")
+PLATFORM_TARBALL=$platform
+PLATFORM_NAME=$(basename "$platform")
+VERSION=$ver
+TARBALL_SHA256=$tsha
+PLATFORM_SHA256=$psha
+BINARY_SHA256=$bsha
+PACKED_AT=$(date -Is)
+EOF
+  log "pack        ✔ @opencode/cli@$ver 主包 $(basename "$main")（$(du -h "$main" | cut -f1) sha256=${tsha:0:12}）"
+  log "            ✔ @opencode/cli-linux-x64@$ver 平台包 $(basename "$platform")（$(du -h "$platform" | cut -f1) sha256=${psha:0:12}）"
+  log "            含 postinstall.mjs + 平台二进制（官方 script/pack.ts 产出）"
+}
+
 cmd_e2e() {
   local scenario="" project=""
   while [ $# -gt 0 ]; do
@@ -386,20 +444,35 @@ cmd_e2e() {
   scenario=${scenario:-workloop}
   ensure_running
   [ -d "$STATE/work" ] || die "沙箱 work 目录缺失（重跑 up）"
-  # 资产每次现同步：改了 e2e/mock 脚本不必 down && up。
   cp -a "$ASSETS/." "$STATE/assets/"
   project=${project:-$(manifest_val PROJECT_MOUNT)}
   [ -n "$project" ] || die "没有项目挂载（先 up）"
   docker exec "$CONTAINER" test -d "$project" \
     || die "容器里没有项目挂载：$project（先 sandbox.sh up）"
-  docker exec -i -w /src "$CONTAINER" bash /opt/sandbox/e2e-workloop.sh "$scenario" "$project" \
+
+  [ -f "$ARTIFACT_ENV" ] || die "缺 npm 成品包记录（先 sandbox.sh pack）"
+  # shellcheck disable=SC1090
+  . "$ARTIFACT_ENV"
+  [ -f "${TARBALL:-}" ] || die "主包不存在：${TARBALL:-?}（重新 sandbox.sh pack）"
+  [ -f "${PLATFORM_TARBALL:-}" ] || die "平台包不存在：${PLATFORM_TARBALL:-?}（重新 sandbox.sh pack）"
+  local bsha tsha psha
+  bsha=$(sha256sum "$LOCAL_BIN" | cut -d' ' -f1)
+  tsha=$(sha256sum "$TARBALL" | cut -d' ' -f1)
+  psha=$(sha256sum "$PLATFORM_TARBALL" | cut -d' ' -f1)
+  [ "$BINARY_SHA256" = "$bsha" ] || die "成品包不是当前构建产物打的（先 sandbox.sh pack）"
+  [ "$TARBALL_SHA256" = "$tsha" ] || die "主包已被改动或过期（先 sandbox.sh pack）"
+  [ "$PLATFORM_SHA256" = "$psha" ] || die "平台包已被改动或过期（先 sandbox.sh pack）"
+  local inner_main="/work/artifacts/npm/$TARBALL_NAME"
+  local inner_platform="/work/artifacts/npm/$PLATFORM_NAME"
+  docker exec "$CONTAINER" test -f "$inner_main" || die "容器里没有主包：$inner_main"
+  docker exec "$CONTAINER" test -f "$inner_platform" || die "容器里没有平台包：$inner_platform"
+
+  docker exec -i -w /src "$CONTAINER" bash /opt/sandbox/e2e-workloop.sh \
+    "$scenario" "$project" "$inner_main" "$inner_platform" "$bsha" \
     || die "e2e 失败（scenario=$scenario project=$project）；日志：sandbox.sh logs"
-  # 只给通过 e2e 的产物发「可部署凭证」，deploy 会核对 sha256。
-  local sha
-  sha=$(sha256sum "$LOCAL_BIN" | cut -d' ' -f1)
-  printf 'BINARY_SHA256=%s\nVALIDATED_AT=%s\nSCENARIO=%s\nPROJECT=%s\n' \
-    "$sha" "$(date -Is)" "$scenario" "$project" > "$STATE/state/validated.env"
-  log "validated   ✔ $LOCAL_BIN sha256=${sha:0:12}（e2e $scenario 通过）"
+  printf 'BINARY_SHA256=%s\nTARBALL_SHA256=%s\nPLATFORM_SHA256=%s\nTARBALL_NAME=%s\nPLATFORM_NAME=%s\nVERSION=%s\nVALIDATED_AT=%s\nSCENARIO=%s\nPROJECT=%s\n' \
+    "$bsha" "$tsha" "$psha" "$TARBALL_NAME" "$PLATFORM_NAME" "$VERSION" "$(date -Is)" "$scenario" "$project" > "$VALIDATED_ENV"
+  log "validated   ✔ @opencode/cli@$VERSION 主包+平台包含 postinstall，e2e $scenario 通过（sha256=${tsha:0:12}）"
 }
 
 cmd_logs() {
@@ -423,16 +496,41 @@ db_stamp() {
   if [ -e "$db" ]; then stat -c '%s %Y' "$db"; else echo absent; fi
 }
 
-resolve_deploy_target() {
-  if [ -n "${OC_SANDBOX_DEPLOY_TARGET:-}" ]; then printf '%s' "$OC_SANDBOX_DEPLOY_TARGET"; return; fi
-  local c
-  c=$(command -v opencode 2>/dev/null) || die "PATH 里找不到 opencode（或设 OC_SANDBOX_DEPLOY_TARGET）"
-  readlink -f "$c"
+resolve_deploy_prefix() {
+  if [ -n "${OC_SANDBOX_DEPLOY_PREFIX:-}" ]; then printf '%s' "$OC_SANDBOX_DEPLOY_PREFIX"; return; fi
+  local c real prefix
+  c=$(command -v opencode 2>/dev/null) || die "PATH 里找不到 opencode（或设 OC_SANDBOX_DEPLOY_PREFIX）"
+  real=$(readlink -f "$c")
+  case "$real" in
+    */lib/node_modules/@opencode/cli/*)
+      prefix=${real%%/lib/node_modules/@opencode/cli/*}
+      ;;
+    *)
+      die "无法从 $real 推出 npm 全局 prefix（它应来自 npm 安装的 @opencode/cli；可用 OC_SANDBOX_DEPLOY_PREFIX 指定）"
+      ;;
+  esac
+  printf '%s' "$prefix"
 }
 
 ai_pending() {
   [ -d "$SNAPSHOT_AI" ] && [ -f "$AI_BASE" ] || return 1
   node "$AI_SYNC" status --base "$AI_BASE" --snapshot "$SNAPSHOT_AI" --host "$HOME/.ai" >/dev/null 2>&1
+}
+
+# 用宿主 npm 在临时 prefix 上安装成品包并跑 --version：验证 npm 可用、包可装、可运行。
+host_npm_check() {
+  local main=$1 platform=$2 expect_sha=$3 check="$STATE/check/npm-prefix" ver got
+  mkdir -p "$check"
+  command -v npm >/dev/null 2>&1 || die "宿主 PATH 缺 npm（node 通过 nvm 安装时先 nvm use/default）"
+  NPM_CONFIG_CACHE="$STATE/check/npm-cache" NPM_CONFIG_UPDATE_NOTIFIER=false \
+    npm install -g --prefix "$check" --offline --no-audit --no-fund --force --loglevel=error \
+    "$platform" "$main" >/dev/null 2>&1 \
+    || die "宿主 npm 安装成品包失败（含 postinstall）：$main"
+  [ -x "$check/bin/opencode" ] || die "宿主 npm 安装后缺 $check/bin/opencode"
+  got=$(sha256sum "$check/lib/node_modules/@opencode/cli/bin/opencode.exe" | cut -d' ' -f1)
+  [ "$got" = "$expect_sha" ] || die "宿主 npm 安装后二进制 sha 不符（$got）"
+  ver=$("$check/bin/opencode" --version 2>&1) || die "宿主 npm 安装的成品无法运行：$ver"
+  printf '%s' "$ver"
 }
 
 cmd_deploy() {
@@ -445,62 +543,135 @@ cmd_deploy() {
       *) die "未知参数 $1" ;;
     esac
   done
-  local dest
-  dest=$(resolve_deploy_target)
+  local prefix
+  prefix=$(resolve_deploy_prefix)
+  local pkg_dir="$prefix/lib/node_modules/@opencode/cli"
+  local target_bin="$pkg_dir/bin/opencode.exe"
 
   if [ "$mode" = rollback ]; then
-    [ "$yes" = 1 ] || die "rollback 会恢复 $dest，需 --yes"
-    running_uses "$dest" && die "拒绝：$dest 正被运行中的进程使用（先停服务）"
-    local prev
-    prev=$(ls -1t "$dest".prev-* 2>/dev/null | head -1 || true)
-    [ -n "${prev:-}" ] || die "没有可回滚的备份：${dest}.prev-*"
-    cp -f "$prev" "$dest.next.$$" && chmod 755 "$dest.next.$$" && mv -f "$dest.next.$$" "$dest" \
-      || die "回滚失败（$dest 未改动）"
-    log "rollback    ✔ $dest ← $prev"
+    [ "$yes" = 1 ] || die "rollback 会恢复宿主 opencode 安装，需 --yes"
+    [ -f "$STATE/state/last-install.env" ] || die "没有可回滚的安装记录（last-install.env）"
+    local bdir oldver
+    bdir=$(env_val "$STATE/state/last-install.env" BACKUP_DIR)
+    oldver=$(env_val "$STATE/state/last-install.env" OLD_VERSION)
+    [ -d "$bdir/@opencode/cli" ] || die "备份不存在：$bdir/@opencode/cli"
+    running_uses "$target_bin" && die "拒绝：$target_bin 正被运行中的进程使用（先停服务）"
+    local ts now_backup had_top top_platform
+    ts=$(date +%Y%m%d-%H%M%S)
+    now_backup="$STATE/backups/replaced-$ts/@opencode"
+    mkdir -p "$now_backup"
+    top_platform="$prefix/lib/node_modules/@opencode/cli-linux-x64"
+    had_top=$(env_val "$STATE/state/last-install.env" HAD_TOP_PLATFORM)
+    [ -d "$pkg_dir" ] && mv "$pkg_dir" "$now_backup/cli"
+    [ -d "$top_platform" ] && mv "$top_platform" "$now_backup/cli-linux-x64"
+    mkdir -p "$prefix/lib/node_modules/@opencode"
+    cp -a "$bdir/@opencode/cli" "$pkg_dir" || die "恢复备份失败"
+    if [ "$had_top" = "1" ] && [ -d "$bdir/@opencode/cli-linux-x64" ]; then
+      cp -a "$bdir/@opencode/cli-linux-x64" "$top_platform" || die "恢复顶层平台包失败"
+    fi
+    local got
+    got=$("$prefix/bin/opencode" --version 2>&1 || true)
+    log "rollback    ✔ $pkg_dir ← $bdir/@opencode/cli（版本 ${oldver:-?}；实测 $got）"
+    log "被替换版本已移到 $now_backup"
     return 0
   fi
 
   [ -x "$LOCAL_BIN" ] || die "缺构建产物：$LOCAL_BIN（先在沙箱 build）"
-  local sha validated
-  sha=$(sha256sum "$LOCAL_BIN" | cut -d' ' -f1)
-  validated=$(grep -m1 '^BINARY_SHA256=' "$STATE/state/validated.env" 2>/dev/null | cut -d= -f2- || true)
-  [ "$validated" = "$sha" ] || die "拒绝：当前构建产物 sha256=${sha:0:12} 未通过沙箱 e2e（先 sandbox.sh e2e --scenario workloop）"
+  [ -f "$ARTIFACT_ENV" ] || die "缺 npm 成品包记录（先在沙箱 pack）"
+  [ -f "$VALIDATED_ENV" ] || die "缺 e2e 验证凭证（先 sandbox.sh e2e --scenario workloop）"
+  # shellcheck disable=SC1090
+  . "$ARTIFACT_ENV"
+  local bsha tsha psha
+  bsha=$(sha256sum "$LOCAL_BIN" | cut -d' ' -f1)
+  [ "$BINARY_SHA256" = "$bsha" ] || die "成品包不是当前构建产物打的（重新 pack → e2e）"
+  [ -f "$TARBALL" ] || die "成品包不存在：$TARBALL"
+  [ -f "$PLATFORM_TARBALL" ] || die "平台包不存在：$PLATFORM_TARBALL"
+  tsha=$(sha256sum "$TARBALL" | cut -d' ' -f1)
+  psha=$(sha256sum "$PLATFORM_TARBALL" | cut -d' ' -f1)
+  [ "$TARBALL_SHA256" = "$tsha" ] || die "主包内容已被改动（sha256 不符）"
+  [ "$PLATFORM_SHA256" = "$psha" ] || die "平台包内容已被改动（sha256 不符）"
+  local v_sh v_ts v_bin v_ver v_psh
+  v_sh=$(env_val "$VALIDATED_ENV" TARBALL_SHA256)
+  v_psh=$(env_val "$VALIDATED_ENV" PLATFORM_SHA256)
+  v_ts=$(env_val "$VALIDATED_ENV" TARBALL_NAME)
+  v_bin=$(env_val "$VALIDATED_ENV" BINARY_SHA256)
+  v_ver=$(env_val "$VALIDATED_ENV" VERSION)
+  [ "$v_sh" = "$tsha" ] && [ "$v_psh" = "$psha" ] && [ "$v_ts" = "$TARBALL_NAME" ] && [ "$v_bin" = "$bsha" ] && [ "$v_ver" = "$VERSION" ] \
+    || die "拒绝：成品包 v$VERSION sha256=${tsha:0:12} 未通过当前沙箱 e2e（先 build → pack → e2e）"
 
   # ~/.ai 先行同步：新功能若改了 ~/.ai，必须在部署前同步回宿主。
   if [ -d "$SNAPSHOT_AI" ] && [ -f "$AI_BASE" ] && ! ai_pending; then
     die "拒绝：沙箱里 ~/.ai 有未同步到宿主的改动（先 sandbox.sh ai diff，再 sandbox.sh ai push --yes）"
   fi
 
-  # 隔离验证：独立 HOME/XDG 跑 --version，真实运行库签名必须不变。
-  local before after version tmp
-  before=$(db_stamp)
-  tmp=$(mktemp -d)
-  version=$(env -i HOME="$tmp" XDG_CONFIG_HOME="$tmp/c" XDG_DATA_HOME="$tmp/d" \
-    XDG_STATE_HOME="$tmp/s" XDG_CACHE_HOME="$tmp/x" PATH=/usr/bin:/bin \
-    "$LOCAL_BIN" --version 2>&1) || { rm -rf "$tmp"; die "隔离验证失败：$version"; }
-  rm -rf "$tmp"
-  after=$(db_stamp)
-  [ "$before" = "$after" ] || die "拒绝：--version 改动了真实运行库（$before → $after）"
-  log "check       ✔ 隔离运行 $version；真实运行库未变；sha256=${sha:0:12} 已通过沙箱 e2e"
+  # 宿主 npm 侧预演：临时 prefix 真装成品包并运行，不碰真实安装。
+  local tmp_ver
+  tmp_ver=$(host_npm_check "$TARBALL" "$PLATFORM_TARBALL" "$bsha") || exit $?
+  log "npm-check   ✔ 宿主 npm 离线安装成品包（含 postinstall）→ $tmp_ver"
 
-  if running_uses "$dest"; then
+  # 真实运行库签名必须不变（--version 不碰数据）。
+  local before after
+  before=$(db_stamp)
+  tmp_ver=$("$STATE/check/npm-prefix/bin/opencode" --version 2>&1) || die "临时安装产物运行失败"
+  after=$(db_stamp)
+  [ "$before" = "$after" ] || die "拒绝：运行成品改动了真实运行库（$before → $after）"
+
+  if running_uses "$target_bin"; then
     if [ "$mode" = check ]; then
-      log "target      ✘ $dest 正被运行中的进程使用（安装前需停掉服务/会话后在外部终端执行）"
+      log "target      ✘ $target_bin 正被运行中的进程使用（安装前需停掉服务/会话后在外部终端执行）"
       return 1
     fi
-    die "拒绝：目标 $dest 正被运行中的进程使用（停掉后执行）"
+    die "拒绝：目标 $target_bin 正被运行中的进程使用（停掉后执行）"
   fi
-  [ "$mode" = check ] && { log "target      ✔ $dest（当前未被运行中的进程占用）"; return 0; }
+  [ -d "$prefix" ] || die "prefix 不存在：$prefix"
+  command -v npm >/dev/null 2>&1 || die "宿主 PATH 缺 npm（node 通过 nvm 安装时先 nvm use/default）"
+  [ "$mode" = check ] && {
+    log "target      ✔ $prefix（@opencode/cli，当前未被运行中进程占用）"
+    log "check       ✔ 成品包 v$VERSION sha256=${tsha:0:12}；~/.ai 已同步；e2e 通过"
+    return 0
+  }
 
-  mkdir -p "$(dirname "$dest")"
-  local ts
+  # 备份现有安装（目录级，供 rollback 原样恢复；包含可能存在的顶层平台包）。
+  local ts oldver installed_pkg old_ver
   ts=$(date +%Y%m%d-%H%M%S)
-  if [ -e "$dest" ]; then
-    cp -a "$dest" "$dest.prev-$ts" || die "备份失败，未安装"
+  oldver=$("$prefix/bin/opencode" --version 2>&1 | tail -1 || true)
+  local backup="$STATE/backups/opencode-install-$ts"
+  local top_platform="$prefix/lib/node_modules/@opencode/cli-linux-x64"
+  local had_top_platform=0
+  if [ -d "$pkg_dir" ]; then
+    mkdir -p "$backup/@opencode"
+    cp -a "$pkg_dir" "$backup/@opencode/cli" || die "备份现有安装失败"
   fi
-  cp -f "$LOCAL_BIN" "$dest.next.$$" && chmod 755 "$dest.next.$$" && mv -f "$dest.next.$$" "$dest" \
-    || { rm -f "$dest.next.$$"; die "安装失败（$dest 未改动）"; }
-  log "install     ✔ $dest ← $LOCAL_BIN (sha256=${sha:0:12})$([ -e "$dest.prev-$ts" ] && echo "；旧版备份 $dest.prev-$ts")"
+  if [ -d "$top_platform" ]; then
+    had_top_platform=1
+    cp -a "$top_platform" "$backup/@opencode/cli-linux-x64" || die "备份顶层平台包失败"
+  fi
+  log "backup      → $backup/@opencode/cli（旧版本：${oldver:-?}）"
+
+  # 官方规范安装：npm 跑 postinstall 把平台包二进制链到主包。
+  NPM_CONFIG_CACHE="$STATE/check/npm-cache" NPM_CONFIG_UPDATE_NOTIFIER=false \
+    npm install -g --prefix "$prefix" --offline --no-audit --no-fund --loglevel=error \
+    "$PLATFORM_TARBALL" "$TARBALL" >>"$STATE/state/deploy.log" 2>&1 \
+    || { log "npm 安装日志尾部：" >&2; tail -20 "$STATE/state/deploy.log" >&2; die "npm install 失败（原安装已备份在 $backup）"; }
+  installed_pkg="$pkg_dir/package.json"
+  [ -f "$installed_pkg" ] || die "npm 安装后缺 $installed_pkg"
+  old_ver=$(node -e 'console.log(require(process.argv[1]).version)' "$installed_pkg")
+  [ "$old_ver" = "$VERSION" ] || die "安装后 package.json 版本=$old_ver，期望 $VERSION"
+  local installed_sha gotver
+  installed_sha=$(sha256sum "$target_bin" | cut -d' ' -f1)
+  [ "$installed_sha" = "$bsha" ] || die "安装后二进制 sha256=${installed_sha:0:12} 与构建产物不符"
+  gotver=$("$prefix/bin/opencode" --version 2>&1 || true)
+  cat > "$STATE/state/last-install.env" <<EOF
+PREFIX=$prefix
+BACKUP_DIR=$backup
+OLD_VERSION=$oldver
+NEW_VERSION=$VERSION
+TARBALL=$TARBALL
+HAD_TOP_PLATFORM=$had_top_platform
+INSTALLED_AT=$(date -Is)
+EOF
+  log "install     ✔ npm install -g --prefix $prefix <platform-tarball> <main-tarball>（postinstall 已执行）"
+  log "            $prefix/bin/opencode → @opencode/cli@$VERSION（$gotver）"
   log "生效        · 重启 opencode 服务/新进程生效（本脚本不重启当前服务）"
   log "回滚        script/sandbox/sandbox.sh deploy --rollback --yes"
 }
@@ -606,10 +777,11 @@ opencode 开发沙箱（代码在宿主，执行在容器）
   test [args...]                bun test（默认 packages/core/test）
   typecheck                     bun turbo typecheck
   build                         OPENCODE_CHANNEL=local 构建到 packages/cli/dist-local
+  pack                          把构建产物打成 npm 成品包 dist 到 work/artifacts（@opencode/cli tarball）
   e2e --scenario <s> [--project <容器内挂载路径>]
-                                workloop：起服务→认领→证据→done，再验 blocked；通过后记可部署凭证
+                                先 npm 装成品包再跑 workloop 全链路；通过后记可部署凭证
   logs                          最近一次 e2e 的服务日志尾部
-  deploy [--check|--rollback --yes]  用源码产物替换宿主 opencode（需 e2e 通过 + ~/.ai 已同步 + 未被占用）
+  deploy [--check|--rollback --yes]  npm install -g 成品包替换宿主 opencode（需 e2e 通过 + ~/.ai 已同步 + 未被占用）
   gc [--yes]                    清悬空镜像与构建缓存（防镜像膨胀）
   clean [--yes]                 打印清理清单；--yes 才执行
 
@@ -631,6 +803,7 @@ main() {
     test) cmd_test "$@" ;;
     typecheck) cmd_typecheck "$@" ;;
     build) cmd_build "$@" ;;
+    pack) cmd_pack "$@" ;;
     e2e) cmd_e2e "$@" ;;
     logs) cmd_logs "$@" ;;
     deploy) cmd_deploy "$@" ;;

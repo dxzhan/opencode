@@ -1,7 +1,7 @@
 import { Global } from "@opencode/util/global"
 import { AppProcess } from "@opencode/util/process"
 import { EffectFlock } from "@opencode/util/effect-flock"
-import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_LOCAL, OPENCODE_VERSION } from "../version"
+import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_LOCAL, OPENCODE_UPSTREAM_VERSION, OPENCODE_VERSION } from "../version"
 import { Context, Duration, Effect, FileSystem, Layer, Option, Ref, Schema } from "effect"
 import { ChildProcess } from "effect/process"
 import { parse, type ParseError } from "jsonc-parser"
@@ -10,6 +10,18 @@ import { stripVTControlCharacters } from "node:util"
 import { RetainedImage } from "./retained-image"
 import { action, parseReleaseVersion, type Policy } from "./updater-action"
 import { errorMessage } from "../util/error"
+
+/**
+ * 本地构建（channel=local 且通过 npm 安装）只做官方更新通知：
+ * 本地版本是官方版本 + semver build metadata（如 2.5.1+local.20261216120641）。
+ * `action` 按 semver 比较时忽略 build metadata：官方 2.5.1 与本机 2.5.1+local.x 视为同一
+ * 发行（不误报），官方 2.5.2 视为更新（触发通知/合并构建部署循环）。
+ * 策略固定 notify，绝不自动安装官方包覆盖本地改动。source checkout 不走这里。
+ */
+export function localUpdateAction(current: string, latest: string, policy: Policy): Policy | "none" {
+  if (policy === "disable") return "none"
+  return action(current, latest, "notify")
+}
 
 export const methods = ["curl", "npm", "pnpm", "bun", "yarn", "vp", "brew", "winget"] as const
 
@@ -159,6 +171,8 @@ const make = Effect.gen(function* () {
     if (Object.values(manifest.bin ?? {}).some((bin) => path.resolve(directory, bin) === executable))
       return manifest.name
   }).pipe(Effect.orElseSucceed(() => undefined))
+  // 本地构建的已安装 npm 包：不是源码 checkout，更新只通知、不自替换官方包。
+  const localPackage = OPENCODE_LOCAL && installedPackage !== undefined
   // "opencode" is Homebrew Core's formula; the others are published to anomalyco/tap.
   const installedFormula = ["opencode", "opencode-beta", "opencode-v2"].find((name) =>
     executable.includes(`${path.sep}Cellar${path.sep}${name}${path.sep}`),
@@ -321,7 +335,7 @@ const make = Effect.gen(function* () {
         fetch(
           core
             ? "https://formulae.brew.sh/api/formula/opencode.json"
-            : `https://opencode.ai/update/api/${encodeURIComponent(channel)}/${encodeURIComponent(OPENCODE_ARTIFACT)}/${distribution}?current=${encodeURIComponent(OPENCODE_VERSION)}`,
+            : `https://opencode.ai/update/api/${encodeURIComponent(OPENCODE_LOCAL ? "latest" : channel)}/${encodeURIComponent(OPENCODE_ARTIFACT)}/${distribution}?current=${encodeURIComponent(OPENCODE_VERSION)}`,
           {
             signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
           },
@@ -480,9 +494,14 @@ const make = Effect.gen(function* () {
     )
   }
 
+  const localMergeMessage = (latest: string) =>
+    `本地包 @opencode/cli@${OPENCODE_VERSION} 基于官方 ${OPENCODE_UPSTREAM_VERSION}，官方已发布 ${latest}。` +
+    `请合并官方源码后重新打包并部署本地包（sandbox.sh build → pack → e2e → deploy），不要在本地包上直接安装官方包。`
+
   const upgrade = Effect.fnUntraced(function* (method: Method, input: string) {
     if (!parseReleaseVersion(input)) return yield* Effect.fail(new Error(`Invalid version: ${input}`))
     const version = input.trim().replace(/^v/, "")
+    if (localPackage) return yield* Effect.fail(new Error(localMergeMessage(version)))
     const packageName =
       method === "winget"
         ? wingetPackage
@@ -605,7 +624,10 @@ const make = Effect.gen(function* () {
   })
 
   const inspect = Effect.fnUntraced(function* () {
-    if (OPENCODE_LOCAL || ["1", "true"].includes(process.env.OPENCODE_DISABLE_AUTOUPDATE?.toLowerCase() ?? "")) {
+    if (
+      (OPENCODE_LOCAL && !localPackage) ||
+      ["1", "true"].includes(process.env.OPENCODE_DISABLE_AUTOUPDATE?.toLowerCase() ?? "")
+    ) {
       yield* Effect.logInfo("update check skipped", {
         reason: OPENCODE_LOCAL ? "local-install" : "disabled",
         version: OPENCODE_VERSION,
@@ -620,18 +642,23 @@ const make = Effect.gen(function* () {
     }
 
     const current = yield* Ref.get(installedVersion)
-    const version = yield* latest()
+    // 本地包固定查官方 latest/npm 发布渠道，不依赖 npm 安装方式探测；只用于通知。
+    const version = localPackage ? (yield* release("npm")).version : yield* latest()
     yield* Effect.logInfo("update check", {
       current,
       latest: version,
+      ...(localPackage ? { upstream: OPENCODE_UPSTREAM_VERSION } : {}),
     })
-    const next = action(current, version, policy)
+    // 本地包按合并的官方基线判断是否官方有更新；策略固定 notify（不自动覆盖本地构建）。
+    const next = localPackage
+      ? localUpdateAction(current, version, policy)
+      : action(current, version, policy)
     if (next === "none") {
       yield* Effect.logInfo("update check done", { action: "up-to-date" })
       return undefined
     }
     yield* Effect.logInfo("OpenCode update available", { current, latest: version, action: next })
-    return { policy, version }
+    return { policy: next, version }
   })
 
   const install = Effect.fnUntraced(function* (version: string) {
@@ -648,6 +675,7 @@ const make = Effect.gen(function* () {
   })
 
   const apply = Effect.fn("cli.updater.apply")(function* (version: string) {
+    if (localPackage) return yield* Effect.fail(new Error(localMergeMessage(version)))
     if (yield* install(version)) return
     const error = yield* managed(version)
     return yield* Effect.fail(
@@ -660,11 +688,19 @@ const make = Effect.gen(function* () {
   })
 
   const check = Effect.fn("cli.updater.check")(function* () {
-    if (OPENCODE_LOCAL)
-      return {
-        type: "unavailable" as const,
-        message: "This build runs from a source checkout. Use an installed OpenCode release to check for updates.",
-      }
+    if (OPENCODE_LOCAL) {
+      if (!localPackage)
+        return {
+          type: "unavailable" as const,
+          message: "This build runs from a source checkout. Use an installed OpenCode release to check for updates.",
+        }
+      const policy = yield* readPolicy()
+      if (policy === "disable")
+        return { type: "unavailable" as const, message: "Update checks are disabled by configuration." }
+      const data = yield* release("npm")
+      if (localUpdateAction(OPENCODE_VERSION, data.version, policy) === "none") return undefined
+      return { type: "available" as const, version: data.version }
+    }
     const detected = yield* method()
     if (!detected && installedOwner) {
       const data = yield* release("npm")

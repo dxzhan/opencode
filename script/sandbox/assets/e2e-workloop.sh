@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # 容器内 workloop 端到端：用已构建的自建二进制 + consumer 项目插件 + mock 模型。
-# 参数：<scenario> <consumer-root>  （consumer 只读挂载在 /consumer）
-# 判据：库状态（todo / task_stage / evidence），不采信日志与 worker 自述。
+# 参数：<scenario> <consumer-root> <main-tarball> <platform-tarball> <bin-sha256>
+#   先用仓库官方 pack.ts 打出的 npm 成品包（主包+平台包，postinstall）装进临时 prefix，
+#   再用安装出的 bin/opencode 跑全链路；判据是库状态（todo/task_stage/evidence）。
 set -uo pipefail
 
 SCENARIO=${1:?scenario}
 CONSUMER=${2:?consumer root}
-BIN=/src/packages/cli/dist-local/cli-linux-x64/bin/opencode
+TARBALL=${3:?main npm tarball}
+PLATFORM_TARBALL=${4:?platform npm tarball}
+EXPECT_BIN_SHA=${5:?bin sha256}
 TS=$(date +%Y%m%d-%H%M%S)
 RUN="/work/e2e/$TS"
 ROOT="$RUN/project"
@@ -62,11 +65,12 @@ case "$SCENARIO" in
   *) die "未知 scenario：$SCENARIO（支持 workloop）" ;;
 esac
 
-[ -x "$BIN" ] || die "缺自建二进制：$BIN（先在宿主跑 sandbox.sh build）"
 [ -d "$CONSUMER" ] || die "缺 consumer 挂载：$CONSUMER"
+[ -f "$TARBALL" ] || die "缺 npm 主包：$TARBALL（先 sandbox.sh pack）"
+[ -f "$PLATFORM_TARBALL" ] || die "缺 npm 平台包：$PLATFORM_TARBALL（先 sandbox.sh pack）"
 
 # 自清理：只留最近 KEEP 次运行现场（默认 5），避免 /work 累积撑爆 tmpfs。
-KEEP=${OC_SANDBOX_KEEP:-5}
+KEEP=${OC_SANDBOX_KEEP:-3}
 mkdir -p /work/e2e
 mapfile -t OLD < <(ls -1dt /work/e2e/*/ 2>/dev/null | tail -n +$((KEEP + 1)))
 if [ ${#OLD[@]} -gt 0 ]; then
@@ -85,6 +89,9 @@ export SUPERAGENT_HOME="$RUN/state"
 export SUPERAGENT_PLUGIN_MARKER="$MARKER"
 export MOCK_API_KEY=dummy
 export MOCK_LOG="$RUN/mock.jsonl"
+# npm 缓存放在本次现场内：隔离、不污染沙箱 HOME，也不复用可能残缺的共享缓存；
+# 旧现场按 KEEP 自清理时缓存一起回收。
+export NPM_CONFIG_CACHE="$RUN/npm-cache"
 
 # 不用 pkill/curl（node 官方 slim 无 procps/curl）：扫 /proc 按 cmdline 匹配并 SIGTERM。
 # 只匹配本沙箱路径前缀，不碰宿主。
@@ -107,9 +114,30 @@ kill_pattern() {
 
 # 容器内单例：服务端口固定（49375），残留进程会让本次起服务失败。
 kill_pattern '/src/packages/cli/dist-local/'
+kill_pattern '/work/e2e/'
 kill_pattern '/opt/sandbox/mock-provider.mjs'
 sleep 0.5
-trap '( cd "$ROOT" && "$BIN" service stop ) >/dev/null 2>&1; kill_pattern "/opt/sandbox/mock-provider.mjs"' EXIT
+trap '( cd "$ROOT" && "$BIN" service stop ) >/dev/null 2>&1; kill_pattern "/work/e2e/"; kill_pattern "/opt/sandbox/mock-provider.mjs"' EXIT
+
+step "从官方规范 npm 成品包安装（含 postinstall；离线本地 tarball）"
+NPM_CONFIG_UPDATE_NOTIFIER=false npm install -g --prefix "$RUN/npm-prefix" \
+  --offline --no-audit --no-fund --loglevel=error "$PLATFORM_TARBALL" "$TARBALL" >"$RUN/npm-install.log" 2>&1 \
+  || { tail -20 "$RUN/npm-install.log" >&2; die "npm install 成品包失败（含 postinstall）"; }
+BIN="$RUN/npm-prefix/bin/opencode"
+[ -x "$BIN" ] || die "npm 安装后缺 $BIN"
+INSTALLED_BIN="$RUN/npm-prefix/lib/node_modules/@opencode/cli/bin/opencode.exe"
+[ -f "$INSTALLED_BIN" ] || die "postinstall 后缺 $INSTALLED_BIN"
+GOT_SHA=$(sha256sum "$INSTALLED_BIN" | cut -d' ' -f1)
+[ "$GOT_SHA" = "$EXPECT_BIN_SHA" ] || die "安装后二进制 sha 不符：$GOT_SHA != $EXPECT_BIN_SHA"
+"$BIN" --version >/dev/null 2>&1 || die "安装后的 opencode 无法运行：$BIN"
+ok "npm 安装成功（postinstall 已把平台二进制链到主包）：$("$BIN" --version)"
+
+step "校验本地包拒绝用官方包自替换（应提示合并官方源码后重新部署）"
+SELF_OUT=$(timeout 45 "$BIN" upgrade 2.5.1 --method npm 2>&1 || true)
+case "$SELF_OUT" in
+  *"合并官方源码"*"重新打包"*) ok "本地构建自替换被拒绝，并给出合并/重打包指引" ;;
+  *) die "本地包未拦截官方自替换（输出：$SELF_OUT）" ;;
+esac
 
 step "复制 consumer 的 .opencode / .ai 到 $ROOT（插件 dist 在副本内现编译）"
 mkdir -p "$ROOT"
