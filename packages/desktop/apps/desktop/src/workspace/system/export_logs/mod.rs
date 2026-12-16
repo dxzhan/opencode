@@ -9,6 +9,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod archive;
 #[cfg(not(target_arch = "wasm32"))]
+mod crash;
+#[cfg(not(target_arch = "wasm32"))]
 mod diagnostics;
 #[cfg(all(not(target_arch = "wasm32"), feature = "perf-monitor"))]
 mod perf_export;
@@ -41,6 +43,8 @@ mod perf_v1 {
 }
 #[cfg(not(target_arch = "wasm32"))]
 mod redact;
+#[cfg(not(target_arch = "wasm32"))]
+mod window;
 #[cfg(not(target_arch = "wasm32"))]
 mod zip;
 
