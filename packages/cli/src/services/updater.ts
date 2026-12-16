@@ -5,6 +5,9 @@ import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_LOCAL, OPENCODE_UPSTREAM_
 import { Context, Duration, Effect, FileSystem, Layer, Option, Ref, Schema } from "effect"
 import { ChildProcess } from "effect/process"
 import { parse, type ParseError } from "jsonc-parser"
+import { createHash } from "node:crypto"
+import { createReadStream } from "node:fs"
+import { access, readFile } from "node:fs/promises"
 import path from "node:path"
 import { stripVTControlCharacters } from "node:util"
 import { RetainedImage } from "./retained-image"
@@ -21,6 +24,61 @@ import { errorMessage } from "../util/error"
 export function localUpdateAction(current: string, latest: string, policy: Policy): Policy | "none" {
   if (policy === "disable") return "none"
   return action(current, latest, "notify")
+}
+
+/** 暂存目录里由 sandbox.sh stage 写出的本地更新包描述。 */
+export type LocalStagedPackage = {
+  readonly name?: string
+  readonly version: string
+  readonly upstreamVersion?: string
+  readonly mainTarball: string
+  readonly mainSha256: string
+  readonly platformTarball: string
+  readonly platformSha256: string
+  readonly binarySha256?: string
+  readonly stagedAt?: string
+}
+
+/** 暂存版本是否比当前已安装本地版本更值得安装（同一官方 core 的本地重建也算新）。 */
+export function localStagedAvailable(staged: string, current: string): boolean {
+  const next = parseReleaseVersion(staged)
+  const cur = parseReleaseVersion(current)
+  if (!next || !cur) return false
+  const a = next.core.split(".").map(Number)
+  const b = cur.core.split(".").map(Number)
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i]! > b[i]!
+  }
+  return staged.trim().replace(/^v/, "") !== current.trim().replace(/^v/, "")
+}
+
+function safeTarballName(name: unknown): name is string {
+  return typeof name === "string" && name.length > 0 && path.basename(name) === name && !name.includes("..")
+}
+
+async function readLocalStaged(dir: string): Promise<LocalStagedPackage | undefined> {
+  try {
+    const manifest = JSON.parse(await readFile(path.join(dir, "manifest.json"), "utf8")) as Partial<LocalStagedPackage>
+    if (typeof manifest.version !== "string" || !parseReleaseVersion(manifest.version)) return undefined
+    if (!safeTarballName(manifest.mainTarball) || !safeTarballName(manifest.platformTarball)) return undefined
+    if (typeof manifest.mainSha256 !== "string" || !/^[0-9a-f]{64}$/.test(manifest.mainSha256)) return undefined
+    if (typeof manifest.platformSha256 !== "string" || !/^[0-9a-f]{64}$/.test(manifest.platformSha256)) return undefined
+    await access(path.join(dir, manifest.mainTarball))
+    await access(path.join(dir, manifest.platformTarball))
+    return manifest as LocalStagedPackage
+  } catch {
+    return undefined
+  }
+}
+
+function fileSha256(file: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256")
+    const stream = createReadStream(file)
+    stream.on("data", (chunk) => hash.update(chunk))
+    stream.on("error", reject)
+    stream.on("end", () => resolve(hash.digest("hex")))
+  })
 }
 
 export const methods = ["curl", "npm", "pnpm", "bun", "yarn", "vp", "brew", "winget"] as const
@@ -156,6 +214,8 @@ export function decodePolicy(text: string): Policy | undefined {
 const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   const global = yield* Global.Service
+  // 本地更新暂存目录：sandbox.sh stage 写到这里；会话内 /update 从这里安装本地成品包。
+  const localUpdateDir = process.env.OPENCODE_LOCAL_UPDATE_DIR ?? path.join(global.state, "local-update")
   const appProcess = yield* AppProcess.Service
   const flock = yield* EffectFlock.Service
   const installedVersion = yield* Ref.make(OPENCODE_VERSION)
@@ -219,13 +279,18 @@ const make = Effect.gen(function* () {
     return values.findLast((value) => value !== undefined) ?? "notify"
   })
 
-  const exec = Effect.fnUntraced(function* (command: string[], timeout: Duration.Input = "30 seconds") {
+  const exec = Effect.fnUntraced(function* (
+    command: string[],
+    timeout: Duration.Input = "30 seconds",
+    extraEnv?: Record<string, string>,
+  ) {
     // The prefix's npm and the package's postinstall run `node` from PATH, which may be missing or belong to another
     // Node install, so put the prefix's own node first.
-    const options =
-      command[0] === prefixNpm
-        ? { env: { PATH: [npmBin, process.env.PATH].filter(Boolean).join(path.delimiter) }, extendEnv: true }
-        : undefined
+    const env = {
+      ...(command[0] === prefixNpm ? { PATH: [npmBin, process.env.PATH].filter(Boolean).join(path.delimiter) } : {}),
+      ...extraEnv,
+    }
+    const options = Object.keys(env).length > 0 ? { env, extendEnv: true } : undefined
     return yield* appProcess
       .run(ChildProcess.make(command[0], command.slice(1), options), {
         timeout,
@@ -239,6 +304,74 @@ const make = Effect.gen(function* () {
           stderr: result.stderr.toString("utf8"),
         })),
       )
+  })
+
+  const readStagedLocal = Effect.fnUntraced(function* () {
+    const staged = yield* Effect.promise(() => readLocalStaged(localUpdateDir))
+    if (!staged) return undefined
+    if (!localStagedAvailable(staged.version, OPENCODE_VERSION)) return undefined
+    return staged
+  })
+
+  const installLocalStaged = Effect.fn("cli.updater.applyLocal")(function* (version: string) {
+    const staged = yield* Effect.promise(() => readLocalStaged(localUpdateDir))
+    // 通知里的版本可能是官方版本号（例如 2.5.2），暂存包版本是本地构建号（2.5.2+local.x）；
+    // 只要 upstreamVersion 对得上，就安装本地暂存包，绝不安装官方包覆盖本地构建。
+    if (!staged || (staged.version !== version && staged.upstreamVersion !== version))
+      return yield* Effect.fail(
+        new Error(`找不到已暂存的本地更新 ${version}；请先在源码仓库运行 sandbox.sh stage 更新到 ${localUpdateDir}`),
+      )
+    const targetVersion = staged.version
+    if (!npmPrefix)
+      return yield* Effect.fail(new Error("无法确定 npm 全局 prefix，无法通过 /update 安装本地更新。"))
+    const mainPath = path.join(localUpdateDir, staged.mainTarball)
+    const platformPath = path.join(localUpdateDir, staged.platformTarball)
+    const [mainSha, platformSha] = yield* Effect.promise(() => Promise.all([fileSha256(mainPath), fileSha256(platformPath)]))
+    if (mainSha !== staged.mainSha256 || platformSha !== staged.platformSha256)
+      return yield* Effect.fail(new Error("暂存本地更新包 sha256 不符（可能被改动或未复制完整），请重新运行 sandbox.sh stage。"))
+    const result = yield* exec(
+      [
+        npm,
+        "install",
+        "--global",
+        ...npmPrefixArgs,
+        "--offline",
+        "--no-audit",
+        "--no-fund",
+        "--loglevel=error",
+        platformPath,
+        mainPath,
+      ],
+      "5 minutes",
+      {
+        NPM_CONFIG_UPDATE_NOTIFIER: "false",
+        NPM_CONFIG_CACHE: path.join(global.cache, "npm-local-update"),
+      },
+    )
+    if (result.code !== 0) return yield* Effect.fail(new Error(`npm 安装本地更新失败：${resultDetail(result)}`))
+    const installedVersionText = yield* fs
+      .readFileString(path.join(packageDirectory, "package.json"))
+      .pipe(Effect.orElseSucceed(() => "{}"))
+    let installedPkgVersion: string | undefined
+    try {
+      installedPkgVersion = (JSON.parse(installedVersionText) as { version?: string }).version
+    } catch {}
+    if (installedPkgVersion !== targetVersion)
+      return yield* Effect.fail(new Error(`安装后 package.json 版本=${installedPkgVersion ?? "unknown"}，期望 ${targetVersion}`))
+    if (staged.binarySha256) {
+      const installedBinary = path.resolve(packageDirectory, "bin", "opencode.exe")
+      const binSha = yield* Effect.promise(() => fileSha256(installedBinary)).pipe(
+        Effect.catch(() => Effect.fail(new Error(`安装后找不到可执行文件：${installedBinary}`))),
+      )
+      if (binSha !== staged.binarySha256)
+        return yield* Effect.fail(new Error(`安装后二进制 sha256 不符（${binSha.slice(0, 12)} != ${staged.binarySha256.slice(0, 12)}）`))
+    }
+    yield* Ref.set(installedVersion, targetVersion)
+    yield* Effect.logInfo("updated OpenCode local package", {
+      from: OPENCODE_VERSION,
+      to: targetVersion,
+      dir: localUpdateDir,
+    })
   })
 
   const curlPath = path.resolve(
@@ -642,6 +775,18 @@ const make = Effect.gen(function* () {
     }
 
     const current = yield* Ref.get(installedVersion)
+    // 本地包若已通过 sandbox.sh stage 暂存了新版本，通知直接指向这个本地成品版本。
+    if (localPackage) {
+      const staged = yield* readStagedLocal()
+      if (staged) {
+        yield* Effect.logInfo("OpenCode local update staged", {
+          current,
+          latest: staged.version,
+          dir: localUpdateDir,
+        })
+        return { policy: "notify" as const, version: staged.version }
+      }
+    }
     // 本地包固定查官方 latest/npm 发布渠道，不依赖 npm 安装方式探测；只用于通知。
     const version = localPackage ? (yield* release("npm")).version : yield* latest()
     yield* Effect.logInfo("update check", {
@@ -675,7 +820,7 @@ const make = Effect.gen(function* () {
   })
 
   const apply = Effect.fn("cli.updater.apply")(function* (version: string) {
-    if (localPackage) return yield* Effect.fail(new Error(localMergeMessage(version)))
+    if (localPackage) return yield* installLocalStaged(version)
     if (yield* install(version)) return
     const error = yield* managed(version)
     return yield* Effect.fail(
@@ -697,9 +842,17 @@ const make = Effect.gen(function* () {
       const policy = yield* readPolicy()
       if (policy === "disable")
         return { type: "unavailable" as const, message: "Update checks are disabled by configuration." }
+      // 1) 暂存目录已有 sandbox.sh stage 写出的本地成品包：/update 直接安装本地新版本。
+      const staged = yield* readStagedLocal()
+      if (staged && staged.version !== OPENCODE_VERSION)
+        return { type: "available" as const, version: staged.version }
+      // 2) 还没有本地成品包：感知官方新版，并告诉用户先合并+stage 再到 /update。
       const data = yield* release("npm")
       if (localUpdateAction(OPENCODE_VERSION, data.version, policy) === "none") return undefined
-      return { type: "available" as const, version: data.version }
+      return {
+        type: "unavailable" as const,
+        message: `官方 ${data.version} 已发布，本地包尚未生成。请合并官方源码后运行 sandbox.sh stage 更新到 ${localUpdateDir}，再回到 /update 安装本地新版本。`,
+      }
     }
     const detected = yield* method()
     if (!detected && installedOwner) {

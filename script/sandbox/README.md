@@ -34,11 +34,13 @@ script/sandbox/sandbox.sh status                 # 容器、钉住版本、挂�
 script/sandbox/sandbox.sh run "bun -v"           # 在 /src 跑命令
 script/sandbox/sandbox.sh test core test/plugin/workloop.test.ts
 script/sandbox/sandbox.sh build                  # OPENCODE_CHANNEL=local 构建 dist-local
-script/sandbox/sandbox.sh e2e --scenario workloop # 坐实链路并给构建产物发「可部署凭证」
+script/sandbox/sandbox.sh pack                   # 官方 pack.ts 产出 npm 主包+平台包（含 postinstall）
+script/sandbox/sandbox.sh e2e --scenario workloop # npm 安装成品包跑全链路，给产物发可部署凭证
+script/sandbox/sandbox.sh stage [--dir <dir>]    # 已验证成品包写入本地更新暂存目录（供 /update）
 script/sandbox/sandbox.sh ai status|diff         # 查看沙箱 ~/.ai 相对基线的改动
 script/sandbox/sandbox.sh ai push [--yes]        # 把 ~/.ai 改动同步回宿主（先备份、检测冲突）
 script/sandbox/sandbox.sh deploy --check         # 检查产物凭证 + ~/.ai 已同步 + 隔离运行
-script/sandbox/sandbox.sh deploy                 # 替换宿主 opencode（旧版留 .prev，原子替换）
+script/sandbox/sandbox.sh deploy                 # 外部终端直接替换宿主 opencode（备份/可回滚）
 script/sandbox/sandbox.sh deploy --rollback --yes
 script/sandbox/sandbox.sh refresh ai|project|all --yes
 script/sandbox/sandbox.sh gc [--yes]             # 清悬空镜像与构建缓存（防镜像膨胀）
@@ -111,15 +113,32 @@ script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
   官方发布 2.5.2 → `action=notify`，日志 `OpenCode update available`，TUI 弹出更新通知。
 - 本地包只通知、不自替换：TUI 点击安装或执行 `opencode upgrade` 会被明确拒绝，
   报错提示「合并官方源码后重新打包部署本地包」，策略强制 `notify`（即使配置 `update: auto`）。
-- 收到通知后（可通过 opencode 会话完成合并→构建→部署流程）：
+- 收到通知后（可通过 opencode 会话完成合并→构建→暂存流程）：
   ```bash
   cd /edata/ai/opencode
   git fetch official && git merge official/dev    # 解决冲突；package.json 官方版本更新
   script/sandbox/sandbox.sh build                 # 新版本编为 <新官方版本>+local.<时间戳>
   script/sandbox/sandbox.sh pack                  # 官方 pack.ts 产出 npm 主包+平台包（含 postinstall）
   script/sandbox/sandbox.sh e2e --scenario workloop
-  script/sandbox/sandbox.sh deploy                # npm install -g 本地成品包（停服务后在外部终端执行）
+  script/sandbox/sandbox.sh stage                 # 把已验证成品包写入本地更新暂存目录
+  # 然后在 opencode 会话里输入 /update → Update → 重启
   ```
+- 也可在外部终端直接安装（不经过 `/update`）：`script/sandbox/sandbox.sh deploy`（需停服务）。
+
+## 本地更新暂存与 `/update`
+
+- 暂存目录默认 `~/.local/state/opencode/local-update`（`$XDG_STATE_HOME/opencode/local-update`）；
+  可用环境变量 `OPENCODE_LOCAL_UPDATE_DIR` 覆盖（`stage --dir` 也要指向同一目录，且必须在 opencode 进程环境里可见）。
+- `sandbox.sh stage` 只接受已通过 e2e 且 `~/.ai` 已同步的成品包；写入
+  `manifest.json`（version、upstreamVersion、主包/平台包文件名与 sha256、二进制 sha256）和两个 npm tarball。
+- 在 opencode 会话输入 `/update`：
+  1. 有暂存本地包且新于当前安装 → 对话框显示 `Update available`，点 `Update` 用
+     `npm install -g --prefix <prefix> --offline <platform.tgz> <main.tgz>` 安装**本地成品包**（执行 postinstall、
+     校验安装版本与二进制 sha），提示 `Update successful! Restart...`；重启后生效。
+  2. 还没有暂存本地包但官方已发新版 → 对话框显示提示「官方 X 已发布，请合并源码并 stage 到目录后再 /update」，
+     不提供安装官方包的按钮；本地包永远只会安装本地暂存成品。
+  3. 官方与当前同发行且无暂存更新 → `OpenCode is already up to date.`
+- 周期通知也会优先指出已暂存的本地新版本（日志 `OpenCode local update staged`）。
 - 未收录官方更新前，通知只在本地包上提示，不会破坏本地定制与已有 `~/.ai` 规则。
 
 ## ~/.ai 同步机制

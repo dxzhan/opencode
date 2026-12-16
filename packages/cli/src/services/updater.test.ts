@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { action } from "./updater-action"
-import { decodePolicy, localUpdateAction } from "./updater"
+import { decodePolicy, localStagedAvailable, localUpdateAction } from "./updater"
 
 describe("updater", () => {
   test("reads update policy from JSONC", () => {
@@ -41,6 +41,14 @@ describe("updater", () => {
     expect(localUpdateAction("2.5.1+local.20261216120641", "2.5.2", "notify")).toBe("notify")
     expect(localUpdateAction("2.5.1+local.20261216120641", "2.5.2", "auto")).toBe("notify")
     expect(localUpdateAction("2.5.1+local.20261216120641", "2.5.2", "disable")).toBe("none")
+  })
+
+  test("staged local package is installable only when newer (or same official core rebuild)", () => {
+    expect(localStagedAvailable("2.5.2+local.20261216130000", "2.5.1+local.20261216120641")).toBe(true)
+    expect(localStagedAvailable("2.5.1+local.20261216130000", "2.5.1+local.20261216120641")).toBe(true)
+    expect(localStagedAvailable("2.5.1+local.20261216120641", "2.5.1+local.20261216120641")).toBe(false)
+    expect(localStagedAvailable("2.5.0+local.20261216130000", "2.5.1+local.20261216120641")).toBe(false)
+    expect(localStagedAvailable("not-a-version", "2.5.1+local.20261216120641")).toBe(false)
   })
 
   test("reports when latest is lower (rollback)", () => {

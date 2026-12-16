@@ -16,6 +16,8 @@ AI_BASE="$STATE/state/ai-base.json"
 ARTIFACT_DIR="$STATE/work/artifacts"
 ARTIFACT_ENV="$STATE/state/artifact.env"
 VALIDATED_ENV="$STATE/state/validated.env"
+# 本地更新暂存目录：stage 把验证通过的 npm 成品包放这里；opencode 会话 /update 从这里安装。
+LOCAL_UPDATE_DIR="${OPENCODE_LOCAL_UPDATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/opencode/local-update}"
 
 BASE_TAG="opencode-sandbox-base:local"
 # 底座只认 node 官方镜像（避免引入第三方镜像的额外依赖）。
@@ -338,6 +340,13 @@ cmd_status() {
     fi
   else
     log "artifact    · 尚未打 npm 成品包（build → pack）"
+  fi
+  if [ -f "$LOCAL_UPDATE_DIR/manifest.json" ]; then
+    local staged_ver
+    staged_ver=$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).version||"")}catch{}' "$LOCAL_UPDATE_DIR/manifest.json" 2>/dev/null || true)
+    [ -n "$staged_ver" ] && log "staged      ✔ $LOCAL_UPDATE_DIR（@opencode/cli@$staged_ver，可在会话内 /update）"
+  else
+    log "staged      · 尚无本地更新暂存（sandbox.sh stage 生成后可在会话内 /update）"
   fi
   if [ -f "$VALIDATED_ENV" ]; then
     local vsha vat vtsh vver
@@ -676,6 +685,69 @@ EOF
   log "回滚        script/sandbox/sandbox.sh deploy --rollback --yes"
 }
 
+cmd_stage() {
+  local dir="$LOCAL_UPDATE_DIR"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dir) dir=${2:?}; shift 2 ;;
+      *) die "未知参数 $1" ;;
+    esac
+  done
+  [ -x "$LOCAL_BIN" ] || die "缺构建产物：$LOCAL_BIN（先在沙箱 build）"
+  [ -f "$ARTIFACT_ENV" ] || die "缺 npm 成品包记录（先在沙箱 pack）"
+  [ -f "$VALIDATED_ENV" ] || die "缺 e2e 验证凭证（先 sandbox.sh e2e --scenario workloop）"
+  # shellcheck disable=SC1090
+  . "$ARTIFACT_ENV"
+  local bsha tsha psha
+  bsha=$(sha256sum "$LOCAL_BIN" | cut -d' ' -f1)
+  [ "$BINARY_SHA256" = "$bsha" ] || die "成品包不是当前构建产物打的（重新 pack → e2e）"
+  [ -f "$TARBALL" ] || die "主包不存在：$TARBALL"
+  [ -f "$PLATFORM_TARBALL" ] || die "平台包不存在：$PLATFORM_TARBALL"
+  tsha=$(sha256sum "$TARBALL" | cut -d' ' -f1)
+  psha=$(sha256sum "$PLATFORM_TARBALL" | cut -d' ' -f1)
+  [ "$TARBALL_SHA256" = "$tsha" ] || die "主包内容已被改动（sha256 不符）"
+  [ "$PLATFORM_SHA256" = "$psha" ] || die "平台包内容已被改动（sha256 不符）"
+  local v_sh v_psh v_ts v_bin v_ver
+  v_sh=$(env_val "$VALIDATED_ENV" TARBALL_SHA256)
+  v_psh=$(env_val "$VALIDATED_ENV" PLATFORM_SHA256)
+  v_ts=$(env_val "$VALIDATED_ENV" TARBALL_NAME)
+  v_bin=$(env_val "$VALIDATED_ENV" BINARY_SHA256)
+  v_ver=$(env_val "$VALIDATED_ENV" VERSION)
+  [ "$v_sh" = "$tsha" ] && [ "$v_psh" = "$psha" ] && [ "$v_ts" = "$TARBALL_NAME" ] && [ "$v_bin" = "$bsha" ] && [ "$v_ver" = "$VERSION" ] \
+    || die "拒绝：成品包 v$VERSION 未通过当前沙箱 e2e（先 build → pack → e2e）"
+  if [ -d "$SNAPSHOT_AI" ] && [ -f "$AI_BASE" ] && ! ai_pending; then
+    die "拒绝：沙箱里 ~/.ai 有未同步到宿主的改动（先 sandbox.sh ai push --yes）"
+  fi
+  mkdir -p "$dir" || die "无法创建暂存目录：$dir"
+  cp -f "$TARBALL" "$dir/$TARBALL_NAME" || die "复制主包失败"
+  cp -f "$PLATFORM_TARBALL" "$dir/$PLATFORM_NAME" || die "复制平台包失败"
+  local upstream
+  upstream=$(node -e 'console.log(require(process.argv[1]).version)' "$REPO/packages/cli/package.json")
+  node -e '
+    const fs = require("node:fs")
+    const path = require("node:path")
+    const [dir, version, upstreamVersion, mainTarball, mainSha256, platformTarball, platformSha256, binarySha256] = process.argv.slice(1)
+    const manifest = {
+      name: "@opencode/cli",
+      version,
+      upstreamVersion,
+      mainTarball,
+      mainSha256,
+      platformTarball,
+      platformSha256,
+      binarySha256,
+      stagedAt: new Date().toISOString(),
+    }
+    const tmp = path.join(dir, "manifest.json.tmp")
+    fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2) + "\n")
+    fs.renameSync(tmp, path.join(dir, "manifest.json"))
+  ' "$dir" "$VERSION" "$upstream" "$TARBALL_NAME" "$tsha" "$PLATFORM_NAME" "$psha" "$bsha" \
+    || die "写暂存 manifest 失败"
+  log "stage       ✔ @opencode/cli@$VERSION → $dir"
+  log "            manifest.json（主包/平台包 sha256、binary sha256）已就绪"
+  log "下一步      · 在 opencode 会话里输入 /update → Update 安装本地新版本 → 重启"
+}
+
 cmd_ai() {
   local sub=${1:-status}
   shift || true
@@ -781,7 +853,8 @@ opencode 开发沙箱（代码在宿主，执行在容器）
   e2e --scenario <s> [--project <容器内挂载路径>]
                                 先 npm 装成品包再跑 workloop 全链路；通过后记可部署凭证
   logs                          最近一次 e2e 的服务日志尾部
-  deploy [--check|--rollback --yes]  npm install -g 成品包替换宿主 opencode（需 e2e 通过 + ~/.ai 已同步 + 未被占用）
+  stage [--dir <dir>]            把已验证成品包写入本地更新暂存目录（默认 ~/.local/state/opencode/local-update）
+  deploy [--check|--rollback --yes]  直接 npm install -g 替换宿主 opencode（需 e2e 通过 + ~/.ai 已同步 + 未被占用）
   gc [--yes]                    清悬空镜像与构建缓存（防镜像膨胀）
   clean [--yes]                 打印清理清单；--yes 才执行
 
@@ -807,6 +880,7 @@ main() {
     e2e) cmd_e2e "$@" ;;
     logs) cmd_logs "$@" ;;
     deploy) cmd_deploy "$@" ;;
+    stage) cmd_stage "$@" ;;
     ai) cmd_ai "$@" ;;
     refresh) cmd_refresh "$@" ;;
     gc) cmd_gc "$@" ;;
