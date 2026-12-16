@@ -2,17 +2,44 @@ import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
+import { projectMemoryName } from "../memory.js"
 import { collectArtifactPaths, evaluateAssertions, type Artifact, type AssertResult } from "./assert.js"
 import { CodedError } from "./errors.js"
 import type { StageEvidence, Task, Verdict } from "./model.js"
 import { parsePipeline, type PipelineConfig, type StageConfig } from "./toml.js"
 
-export function pipelinePath(projectRoot: string): string {
+export interface StageRunOptions {
+  readonly projectRoot: string
+  /** OpenCode global data directory. When set, config prefers extracted global harness and logs stay global. */
+  readonly dataDirectory?: string
+}
+
+export function pipelinePath(projectRoot: string, dataDirectory?: string): string {
+  if (dataDirectory) {
+    const global = join(
+      resolve(dataDirectory),
+      "files",
+      "memory",
+      "projects",
+      projectMemoryName(projectRoot),
+      "harness",
+      "superagent",
+      "pipeline.toml",
+    )
+    if (existsSync(global)) return global
+  }
   return join(resolve(projectRoot), ".ai", "superagent", "pipeline.toml")
 }
 
-export function loadPipeline(projectRoot: string): PipelineConfig | undefined {
-  const path = pipelinePath(projectRoot)
+export function runDirectory(projectRoot: string, dataDirectory?: string): string {
+  if (dataDirectory) {
+    return join(resolve(dataDirectory), "harness", "workloop", "runs", projectMemoryName(projectRoot))
+  }
+  return join(resolve(projectRoot), ".ai", "state", "workloop", "runs")
+}
+
+export function loadPipeline(projectRoot: string, dataDirectory?: string): PipelineConfig | undefined {
+  const path = pipelinePath(projectRoot, dataDirectory)
   if (!existsSync(path)) return undefined
   return parsePipeline(readFileSync(path, "utf8"))
 }
@@ -34,16 +61,20 @@ export interface StageRunResult {
   readonly blockedReason?: string
 }
 
-export function runTaskStages(task: Task, projectRoot: string, now = Date.now()): StageRunResult {
-  const pipeline = loadPipeline(projectRoot)
+export function runTaskStages(task: Task, options: StageRunOptions, now = Date.now()): StageRunResult {
+  const pipeline = loadPipeline(options.projectRoot, options.dataDirectory)
   if (!pipeline) {
-    throw new CodedError("E_PIPELINE_MISSING", `缺流水线配置：${pipelinePath(projectRoot)}`, 2)
+    throw new CodedError("E_PIPELINE_MISSING", `缺流水线配置：${pipelinePath(options.projectRoot, options.dataDirectory)}`, 2)
   }
-  const root = resolve(projectRoot)
+  const root = resolve(options.projectRoot)
+  const logs = runDirectory(options.projectRoot, options.dataDirectory)
   const evidence: StageEvidence[] = []
+  const prior = task.evidence ?? []
+  const passed = new Set(prior.filter((item) => item.verdict === "pass").map((item) => item.stage))
   for (const stage of pipeline.stages) {
-    const attempt = task.evidence?.filter((item) => item.stage === stage.code).length ?? 0
-    const done = runStage(stage, task, root, attempt + 1, now)
+    if (passed.has(stage.code)) continue
+    const attempt = prior.filter((item) => item.stage === stage.code).length + 1
+    const done = runStage(stage, task, root, logs, attempt, now)
     evidence.push(done)
     if (done.verdict !== "pass") {
       return {
@@ -56,9 +87,16 @@ export function runTaskStages(task: Task, projectRoot: string, now = Date.now())
   return { evidence, ok: true }
 }
 
-function runStage(stage: StageConfig, task: Task, root: string, attempt: number, now: number): StageEvidence {
+function runStage(
+  stage: StageConfig,
+  task: Task,
+  root: string,
+  logs: string,
+  attempt: number,
+  now: number,
+): StageEvidence {
   const safeCode = task.code.replace(/[^A-Za-z0-9._-]+/g, "_")
-  const runDir = join(root, ".ai", "state", "workloop", "runs", safeCode)
+  const runDir = join(logs, safeCode)
   mkdirSync(runDir, { recursive: true })
   const logPath = join(runDir, `${stage.code}-attempt-${attempt}.log`)
   const result = spawnSync(stage.cmd[0] ?? "", stage.cmd.slice(1), {

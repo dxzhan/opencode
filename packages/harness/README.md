@@ -18,8 +18,13 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - 任务/DAG/证据持久化在 OpenCode KV storage（按项目目录隔离），不修改官方数据库 schema/migration。
    - `workloop` 工具：`add/list/show/ready/retry/cancel/status`。
    - 原生循环每 15s 认领一个依赖满足的 pending 任务，在独立 Session 中执行，订阅 `session.execution.*` 事件结算；同一项目串行。
-   - 完成判据由项目流水线证据决定（兼容 `.ai/superagent/pipeline.toml` 阶段与 assert），不采信 worker 自述；证据日志落项目 `.ai/state/workloop/runs/`（运行期状态，后续可继续统一到全局）。
-   - 当前原型的阶段重试/租约/watchdog/多模型回退等继续演进。
+   - 完成判据由项目流水线证据决定（兼容 `.ai/superagent/pipeline.toml` 阶段与 assert），不采信 worker 自述。
+   - 流水线配置优先读全局抽取副本 `<global.data>/files/memory/projects/<project>/harness/superagent/pipeline.toml`，兼容旧项目 `.ai/`；运行日志统一写全局 `<global.data>/harness/workloop/runs/<project>/`，不再往项目目录写运行期状态。
+   - 已通过的阶段在重试时跳过；当前原型的租约/watchdog/多模型回退等继续演进。
+
+4. **原生技能与评审角色注册**
+   - 启动时把 global `~/.ai/skills` + project `.ai/skills` 注册进 OpenCode 原生 skill 列表；把带 `mode+description` frontmatter 的评审角色（`~/.ai/agents/*.md` / 项目 `.ai/agents/*.md`）注册为原生 agent，项目层覆盖全局层。
+   - 默认内置多专家评审（architect-reviewer / critic / product-manager / qa-reviewer / senior-dev）与 review-panel 等 skills，新安装无需依赖旧插件或手工符号链接。
 
 ## 设计约束
 

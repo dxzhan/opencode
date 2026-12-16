@@ -115,10 +115,71 @@ backoff_s = 30
         createdAt: Date.now(),
         updatedAt: Date.now(),
       }
-      const result = runTaskStages(task, root)
+      const data = join(root, "global-data")
+      const result = runTaskStages(task, { projectRoot: root, dataDirectory: data })
       expect(result.ok).toBe(true)
       expect(result.evidence.map((item) => `${item.stage}:${item.verdict}`)).toEqual(["dev:pass", "test:pass"])
       expect(result.evidence.every((item) => item.logSha256.length === 64)).toBe(true)
+      // Runtime logs stay in global state; the project tree is not polluted with .ai/state.
+      expect(result.evidence.every((item) => item.logPath.startsWith(join(data, "harness", "workloop", "runs")))).toBe(true)
+      await expect(
+        Bun.file(join(root, ".ai", "state", "workloop", "runs", "T1", "dev-attempt-1.log")).exists(),
+      ).resolves.toBe(false)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("retry resumes after already-passed stages instead of rerunning them", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-workloop-retry-"))
+    try {
+      await mkdir(join(root, ".ai", "superagent"), { recursive: true })
+      await writeFile(join(root, ".ai", "pass.flag"), "ok", "utf8")
+      await writeFile(
+        join(root, ".ai", "superagent", "pipeline.toml"),
+        `schema_version = 1
+project_coupled_patterns = []
+[stage.dev]
+order_no = 1
+timeout_ms = 60000
+silence_timeout_ms = 30000
+cmd = ["sh", "-c", "test -f .ai/pass.flag"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 2
+backoff_s = 30
+[stage.test]
+order_no = 2
+timeout_ms = 60000
+silence_timeout_ms = 30000
+cmd = ["sh", "-c", "test -f .ai/test.flag"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 2
+backoff_s = 30
+`,
+      )
+      const task = {
+        id: "t1",
+        code: "T1",
+        title: "T1",
+        brief: "do T1",
+        directory: root,
+        status: "running" as const,
+        priority: 50,
+        dependsOn: [],
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }
+      const first = runTaskStages(task, { projectRoot: root })
+      expect(first.ok).toBe(false)
+      expect(first.evidence.map((item) => `${item.stage}:${item.verdict}`)).toEqual(["dev:pass", "test:fail"])
+      await writeFile(join(root, ".ai", "test.flag"), "ok", "utf8")
+      const second = runTaskStages({ ...task, evidence: [...first.evidence] }, { projectRoot: root })
+      expect(second.ok).toBe(true)
+      expect(second.evidence.map((item) => `${item.stage}:${item.verdict}`)).toEqual(["test:pass"])
     } finally {
       await rm(root, { recursive: true, force: true })
     }
@@ -166,7 +227,7 @@ backoff_s = 30
         createdAt: Date.now(),
         updatedAt: Date.now(),
       }
-      const result = runTaskStages(task, root)
+      const result = runTaskStages(task, { projectRoot: root })
       expect(result.ok).toBe(false)
       expect(result.evidence).toHaveLength(1)
       expect(result.blockedReason).toMatch(/^dev:fail/)

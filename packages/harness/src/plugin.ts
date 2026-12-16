@@ -2,11 +2,13 @@ import { ToolFailure } from "@opencode/ai/effect"
 import { define, type Context } from "@opencode/plugin/effect/plugin"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
+import { Skill } from "@opencode/schema/skill"
 import { Global } from "@opencode/util/global"
 import { Cause, Duration, Effect, Schema, Semaphore, Stream } from "effect"
 import path from "node:path"
 import { ensureHarnessHome, harnessHome } from "./bootstrap.js"
 import { extractProjectAiMemory, readProjectMemory, writeProjectMemory } from "./memory.js"
+import { readHarnessAgents, readHarnessSkills } from "./registry.js"
 import { runTaskStages } from "./workloop/pipeline.js"
 import { Task } from "./workloop/model.js"
 import { createWorkloopStore } from "./workloop/store.js"
@@ -63,6 +65,52 @@ export const Plugin = define({
     yield* Effect.promise(() =>
       extractProjectAiMemory({ dataDirectory: global.data, projectDirectory: directory }).catch(() => undefined),
     ).pipe(Effect.ignore)
+
+    // Native registry: expose built-in ~/.ai skills and reviewer agents (project .ai overrides global).
+    const globalHarness = harnessHome({ ...process.env, HOME: global.home })
+    const skills = readHarnessSkills(globalHarness, directory)
+    if (skills.length > 0) {
+      yield* ctx.skill
+        .transform((editor) => {
+          for (const skill of skills) {
+            editor.add(
+              Schema.decodeUnknownSync(Skill.Info)({
+                id: skill.id,
+                name: skill.name,
+                ...(skill.description === undefined ? {} : { description: skill.description }),
+                path: skill.path,
+                content: skill.content,
+              }),
+            )
+          }
+        })
+        .pipe(Effect.orDie)
+    }
+    const agents = readHarnessAgents(globalHarness, directory)
+    if (agents.length > 0) {
+      yield* ctx.agent
+        .transform((editor) => {
+          for (const agent of agents) {
+            const info = Schema.decodeUnknownSync(Agent.Info)({
+              id: agent.id,
+              name: agent.name,
+              ...(agent.description === undefined ? {} : { description: agent.description }),
+              mode: agent.mode,
+              hidden: false,
+              system: agent.system,
+              request: { settings: {}, headers: {}, body: {} },
+              permissions: [
+                { action: "*", resource: "*", effect: "allow" },
+                { action: "read", resource: "*.env", effect: "ask" },
+                { action: "read", resource: "*.env.*", effect: "ask" },
+                { action: "read", resource: "*.env.example", effect: "allow" },
+              ],
+            })
+            editor.update(agent.id, (current) => Object.assign(current, info))
+          }
+        })
+        .pipe(Effect.orDie)
+    }
 
     const store = createWorkloopStore(ctx.storage, directory)
     const lock = Semaphore.makeUnsafe(1)
@@ -241,7 +289,10 @@ export const Plugin = define({
       Effect.gen(function* () {
         const result = yield* Effect.sync(() => {
           try {
-            return { ok: true as const, value: runTaskStages(task, directory) }
+            return {
+              ok: true as const,
+              value: runTaskStages(task, { projectRoot: directory, dataDirectory: global.data }),
+            }
           } catch (error) {
             return { ok: false as const, message: error instanceof Error ? error.message : String(error) }
           }
