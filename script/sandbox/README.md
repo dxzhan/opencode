@@ -62,21 +62,29 @@ script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
 
 ## 本机部署（替换宿主 opencode）
 
-- 部署是 npm 安装语义，不是手工覆盖二进制：从现有 `opencode` 路径反推 npm 全局 prefix
-  （本机 `command -v opencode` → `/data/nodejs/bin/opencode` → package 位于
-  `<prefix>/lib/node_modules/@opencode/cli`，得出 prefix=`/data/nodejs`；node/npm 由 nvm 包装器提供，
-  使用 PATH 里的 npm 并显式 `--prefix`）。可用 `OC_SANDBOX_DEPLOY_PREFIX` 覆盖（测试临时 prefix）。
+- 部署目标是 PATH 里实际生效的 `opencode`：
+  - 若 `command -v opencode` 解析到 npm 全局布局 `<prefix>/lib/node_modules/@opencode/cli/...`，
+    prefix 就是 `<prefix>`；
+  - 若是官方 curl 安装布局 `<prefix>/bin/opencode`（单文件），迁移为同一 prefix 下的 npm 全局包
+    （`<prefix>/lib/node_modules/@opencode/...` + `<prefix>/bin/opencode` 链接），旧二进制完整备份供回滚。
+  - 可用 `OC_SANDBOX_DEPLOY_PREFIX` 覆盖（测试临时 prefix）。
 - 部署前硬判据（缺一即拒绝）：
   1. 当前构建产物 sha256 与最近一次 e2e 通过的凭证一致；
   2. 沙箱 `~/.ai` 相对基线无未同步改动（有则先 `ai push --yes`）；
   3. 隔离 HOME/XDG 跑 `--version` 成功且宿主真实运行库签名不变；
   4. 目标没有被运行中的 opencode 进程占用（停服务后在外部终端执行）。
-- 安装：先备份现有 `@opencode/cli` 包目录到 `$STATE/backups/opencode-install-<ts>/`，再执行
-  `npm install -g --prefix <prefix> --offline <platform.tgz> <main.tgz>`（postinstall 执行），
-  校验安装后 package.json 版本与二进制 sha256；不自动重启服务。
-- `--allow-running`：目标被运行中进程占用时显式允许热替换（像官方 `/update` 一样只换磁盘包，
-  运行中进程继续用旧镜像；重启/新进程生效）。默认仍拒绝。
-- 回滚：`deploy --rollback --yes` 恢复备份包目录（目标被占用时同样拒绝）。
+- 安装是**先暂存再原子切换**，绝不直接对正在使用的 prefix 跑 `npm install -g`（在 `/data` 这类
+  FUSE 文件系统上替换正在执行的包目录会留下 `.fuse_hidden`/空目录，曾导致宿主安装损坏）：
+  1. 在 `$prefix/.opencode-deploy-*`（与目标同文件系统）离线 `npm install -g --prefix <stage>` 安装平台包+主包
+     （执行 postinstall），校验暂存 package.json 版本、平台包版本、二进制 sha256、隔离运行 `--version`；
+  2. 备份现有 `bin/opencode`、`bin/opencode2` 与 `@opencode/cli`、`@opencode/cli-linux-x64` 包目录到
+     `<prefix>/lib/node_modules/@opencode/.deploy-backup-<ts>/`；
+  3. 用同文件系统 rename 原子切换包目录与 bin 链接；切换或安装后校验任一步失败立即自动回滚，
+     宿主保持原安装可用；
+  4. 成功后写 `$STATE/state/last-install.env`，保留备份供 `deploy --rollback --yes`。不自动重启服务。
+- `--allow-running`：目标被运行中进程占用时显式允许热替换（只原子替换磁盘包/链接，运行中进程继续用旧镜像；
+  重启/新进程生效）。默认仍拒绝。
+- 回滚：`deploy --rollback --yes` 恢复备份包目录与 bin 文件/链接（目标被占用时同样拒绝）。
 
 ## 成品 npm 包（官方打包规范）
 

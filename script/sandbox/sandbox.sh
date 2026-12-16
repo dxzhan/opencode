@@ -506,8 +506,17 @@ db_stamp() {
   if [ -e "$db" ]; then stat -c '%s %Y' "$db"; else echo absent; fi
 }
 
+# 部署目标（当前 prefix 或现存 npm 包）是否正被运行中进程使用。
+deploy_target_in_use() {
+  local prefix=$1
+  running_uses "$prefix/bin/opencode" && return 0
+  running_uses "$prefix/bin/opencode2" && return 0
+  running_uses "$prefix/lib/node_modules/@opencode/cli/bin/opencode.exe" && return 0
+  return 1
+}
+
 resolve_deploy_prefix() {
-  if [ -n "${OC_SANDBOX_DEPLOY_PREFIX:-}" ]; then printf '%s' "$OC_SANDBOX_DEPLOY_PREFIX"; return; fi
+  if [ -n "${OC_SANDBOX_DEPLOY_PREFIX:-}" ]; then printf '%s' "${OC_SANDBOX_DEPLOY_PREFIX%/}"; return; fi
   local c real prefix
   c=$(command -v opencode 2>/dev/null) || die "PATH 里找不到 opencode（或设 OC_SANDBOX_DEPLOY_PREFIX）"
   real=$(readlink -f "$c")
@@ -515,11 +524,111 @@ resolve_deploy_prefix() {
     */lib/node_modules/@opencode/cli/*)
       prefix=${real%%/lib/node_modules/@opencode/cli/*}
       ;;
+    */bin/opencode|*/bin/opencode.exe)
+      # 官方 curl 安装布局（<prefix>/bin/opencode 单文件）：迁移为该 prefix 下的 npm 全局包，
+      # 使此后 updater 也能按本地包识别；旧二进制会完整备份供 --rollback 恢复。
+      prefix=${real%/bin/*}
+      ;;
     *)
-      die "无法从 $real 推出 npm 全局 prefix（它应来自 npm 安装的 @opencode/cli；可用 OC_SANDBOX_DEPLOY_PREFIX 指定）"
+      die "无法从 $real 推出部署 prefix（需是 npm 全局 @opencode/cli 或 <prefix>/bin/opencode；可用 OC_SANDBOX_DEPLOY_PREFIX 指定）"
       ;;
   esac
+  [ -n "$prefix" ] || die "无法从 $real 推出部署 prefix"
   printf '%s' "$prefix"
+}
+
+# 隔离 HOME/XDG 运行 --version，输出实际结果；期望版本不符或失败返回非 0。
+check_bin_version() { # <bin> <expected-version>
+  local bin=$1 expected=$2 out tmp
+  [ -x "$bin" ] || { printf '缺少可执行文件：%s' "$bin"; return 1; }
+  tmp=$(mktemp -d)
+  out=$(env -i HOME="$tmp" XDG_CONFIG_HOME="$tmp/c" XDG_DATA_HOME="$tmp/d" \
+    XDG_STATE_HOME="$tmp/s" XDG_CACHE_HOME="$tmp/x" PATH=/usr/bin:/bin \
+    "$bin" --version 2>&1) || { rm -rf "$tmp"; printf '%s' "$out"; return 1; }
+  rm -rf "$tmp"
+  printf '%s' "$out"
+  [ "$out" = "opencode v$expected" ]
+}
+
+# 在宿主同文件系统的暂存 prefix 里完成 npm 安装与校验；不碰真实安装目录。
+stage_npm_install() { # <stage-prefix> <platform-tarball> <main-tarball> <expect-bin-sha> <expect-version>
+  local stage=$1 platform=$2 main=$3 expect_sha=$4 expect_ver=$5 log="$STATE/state/deploy-stage.log"
+  mkdir -p "$STATE/state" "$STATE/check/npm-cache"
+  NPM_CONFIG_CACHE="$STATE/check/npm-cache" NPM_CONFIG_UPDATE_NOTIFIER=false \
+    npm install -g --prefix "$stage" --offline --no-audit --no-fund --loglevel=error \
+    "$platform" "$main" >"$log" 2>&1 || { tail -20 "$log" >&2; return 1; }
+  local pkg="$stage/lib/node_modules/@opencode/cli"
+  local plat="$stage/lib/node_modules/@opencode/cli-linux-x64"
+  [ -f "$pkg/package.json" ] || { printf '暂存安装缺 %s/package.json' "$pkg" >&2; return 1; }
+  [ -f "$pkg/bin/opencode.exe" ] || { printf '暂存安装缺 %s/bin/opencode.exe' "$pkg" >&2; return 1; }
+  [ -f "$plat/package.json" ] || { printf '暂存安装缺 %s/package.json' "$plat" >&2; return 1; }
+  local got_ver plat_ver got_sha out
+  got_ver=$(node -e 'console.log(require(process.argv[1]).version)' "$pkg/package.json") || return 1
+  [ "$got_ver" = "$expect_ver" ] || { printf '暂存安装版本=%s，期望 %s' "$got_ver" "$expect_ver" >&2; return 1; }
+  plat_ver=$(node -e 'console.log(require(process.argv[1]).version)' "$plat/package.json") || return 1
+  [ "$plat_ver" = "$expect_ver" ] || { printf '暂存平台包版本=%s，期望 %s' "$plat_ver" "$expect_ver" >&2; return 1; }
+  got_sha=$(sha256sum "$pkg/bin/opencode.exe" | cut -d' ' -f1)
+  [ "$got_sha" = "$expect_sha" ] || { printf '暂存安装二进制 sha 不符（%s）' "$got_sha" >&2; return 1; }
+  out=$(check_bin_version "$stage/bin/opencode" "$expect_ver") \
+    || { printf '暂存安装无法运行：%s' "$out" >&2; return 1; }
+  return 0
+}
+
+# 同文件系统内重命名切换：旧包目录 → 备份目录，暂存包 → 正式目录，最后原子替换 bin 链接。
+apply_prefix_swap() { # <stage-prefix> <prefix> <backup-dir>
+  local stage=$1 prefix=$2 backup=$3
+  local sp="$stage/lib/node_modules/@opencode"
+  local tp="$prefix/lib/node_modules/@opencode"
+  local name
+  mkdir -p "$tp" "$backup/bin" "$prefix/bin"
+  for name in opencode opencode2; do
+    if [ -e "$prefix/bin/$name" ] || [ -L "$prefix/bin/$name" ]; then
+      cp -a "$prefix/bin/$name" "$backup/bin/$name" || return 1
+    fi
+  done
+  for name in cli cli-linux-x64; do
+    if [ -e "$tp/$name" ] || [ -L "$tp/$name" ]; then
+      mv "$tp/$name" "$backup/$name" || return 1
+    fi
+  done
+  for name in cli cli-linux-x64; do
+    [ -d "$sp/$name" ] || return 1
+    mv "$sp/$name" "$tp/$name" || return 1
+  done
+  for name in opencode opencode2; do
+    ln -s "../lib/node_modules/@opencode/cli/bin/opencode.exe" "$prefix/bin/.$name.next.$$" || return 1
+    mv -Tf "$prefix/bin/.$name.next.$$" "$prefix/bin/$name" \
+      || { rm -f "$prefix/bin/.$name.next.$$"; return 1; }
+  done
+  return 0
+}
+
+# 恢复备份目录里的包目录与 bin 链接；当前（失败的）新包移到 .failed-* 便于排查。
+restore_prefix_backup() { # <prefix> <backup-dir>
+  local prefix=$1 backup=$2
+  local tp="$prefix/lib/node_modules/@opencode"
+  local failed="$tp/.failed-$(date +%Y%m%d-%H%M%S)-$$"
+  local name restored=0
+  mkdir -p "$tp" "$prefix/bin"
+  for name in cli cli-linux-x64; do
+    if [ -e "$tp/$name" ] || [ -L "$tp/$name" ]; then
+      mkdir -p "$failed"
+      mv "$tp/$name" "$failed/$name" || return 1
+    fi
+    if [ -e "$backup/$name" ] || [ -L "$backup/$name" ]; then
+      mv "$backup/$name" "$tp/$name" || return 1
+      restored=1
+    fi
+  done
+  for name in opencode opencode2; do
+    if [ -e "$backup/bin/$name" ] || [ -L "$backup/bin/$name" ]; then
+      cp -a "$backup/bin/$name" "$prefix/bin/.$name.prev.$$" || return 1
+      mv -Tf "$prefix/bin/.$name.prev.$$" "$prefix/bin/$name" || return 1
+    elif [ "$restored" = 1 ]; then
+      rm -f "$prefix/bin/$name"
+    fi
+  done
+  return 0
 }
 
 ai_pending() {
@@ -530,6 +639,7 @@ ai_pending() {
 # 用宿主 npm 在临时 prefix 上安装成品包并跑 --version：验证 npm 可用、包可装、可运行。
 host_npm_check() {
   local main=$1 platform=$2 expect_sha=$3 check="$STATE/check/npm-prefix" ver got
+  rm -rf "$check"
   mkdir -p "$check"
   command -v npm >/dev/null 2>&1 || die "宿主 PATH 缺 npm（node 通过 nvm 安装时先 nvm use/default）"
   NPM_CONFIG_CACHE="$STATE/check/npm-cache" NPM_CONFIG_UPDATE_NOTIFIER=false \
@@ -565,8 +675,19 @@ cmd_deploy() {
     local bdir oldver
     bdir=$(env_val "$STATE/state/last-install.env" BACKUP_DIR)
     oldver=$(env_val "$STATE/state/last-install.env" OLD_VERSION)
-    [ -d "$bdir/@opencode/cli" ] || die "备份不存在：$bdir/@opencode/cli"
-    running_uses "$target_bin" && die "拒绝：$target_bin 正被运行中的进程使用（先停服务）"
+    [ -n "$bdir" ] || die "last-install.env 缺 BACKUP_DIR"
+    deploy_target_in_use "$prefix" && die "拒绝：$prefix 的 opencode 正被运行中的进程使用（先停服务）"
+    running_uses "$bdir/cli/bin/opencode.exe" && die "拒绝：$bdir 里的旧版本正被运行中的进程使用（先停服务）"
+    if [ -d "$bdir/cli" ] || [ -d "$bdir/cli-linux-x64" ] || [ -d "$bdir/bin" ]; then
+      restore_prefix_backup "$prefix" "$bdir" || die "回滚失败（备份：$bdir）"
+      local got
+      got=$("$prefix/bin/opencode" --version 2>&1 || true)
+      log "rollback    ✔ $prefix ← $bdir（版本 ${oldver:-?}；实测 $got）"
+      log "被替换版本已移到 $prefix/lib/node_modules/@opencode/.failed-*"
+      return 0
+    fi
+    # 兼容旧格式备份（<backup>/@opencode/cli）
+    [ -d "$bdir/@opencode/cli" ] || die "备份不存在：$bdir/cli 或 $bdir/@opencode/cli"
     local ts now_backup had_top top_platform
     ts=$(date +%Y%m%d-%H%M%S)
     now_backup="$STATE/backups/replaced-$ts/@opencode"
@@ -627,66 +748,66 @@ cmd_deploy() {
   after=$(db_stamp)
   [ "$before" = "$after" ] || die "拒绝：运行成品改动了真实运行库（$before → $after）"
 
-  if running_uses "$target_bin"; then
+  [ -d "$prefix" ] || die "prefix 不存在：$prefix"
+  command -v npm >/dev/null 2>&1 || die "宿主 PATH 缺 npm（node 通过 nvm 安装时先 nvm use/default）"
+  if deploy_target_in_use "$prefix"; then
     if [ "$mode" = check ]; then
-      log "target      ✘ $target_bin 正被运行中的进程使用（安装前需停掉服务/会话后在外部终端执行）"
+      log "target      ✘ $prefix 的 opencode 正被运行中的进程使用（安装前需停掉服务/会话后在外部终端执行）"
       return 1
     fi
     if [ "$allow_running" = 1 ]; then
-      log "allow-run   ⚠ 目标正被运行中进程使用：只替换磁盘上的 npm 包，运行中进程继续用旧镜像；重启后生效"
+      log "allow-run   ⚠ 目标正被运行中进程使用：只原子替换磁盘上的包目录与链接，运行中进程继续用旧镜像；重启后生效"
     else
-      die "拒绝：目标 $target_bin 正被运行中的进程使用（停掉后执行；确需热替换用 --allow-running）"
+      die "拒绝：$prefix 的 opencode 正被运行中的进程使用（停掉后执行；确需热替换用 --allow-running）"
     fi
   fi
-  [ -d "$prefix" ] || die "prefix 不存在：$prefix"
-  command -v npm >/dev/null 2>&1 || die "宿主 PATH 缺 npm（node 通过 nvm 安装时先 nvm use/default）"
   [ "$mode" = check ] && {
     log "target      ✔ $prefix（@opencode/cli，当前未被运行中进程占用）"
     log "check       ✔ 成品包 v$VERSION sha256=${tsha:0:12}；~/.ai 已同步；e2e 通过"
     return 0
   }
 
-  # 备份现有安装（目录级，供 rollback 原样恢复；包含可能存在的顶层平台包）。
-  local ts oldver installed_pkg old_ver
+  # 不用 npm 直接改正在使用的 prefix（FUSE 上移动在用文件会留下 .fuse_hidden/空目录，曾把宿主安装搞坏）：
+  # 先在同文件系统的暂存 prefix 完整安装并校验，再原子重命名切换包目录与 bin 链接；任何一步失败自动回滚。
+  local ts oldver stage
   ts=$(date +%Y%m%d-%H%M%S)
   oldver=$("$prefix/bin/opencode" --version 2>&1 | tail -1 || true)
-  local backup="$STATE/backups/opencode-install-$ts"
-  local top_platform="$prefix/lib/node_modules/@opencode/cli-linux-x64"
-  local had_top_platform=0
-  if [ -d "$pkg_dir" ]; then
-    mkdir -p "$backup/@opencode"
-    cp -a "$pkg_dir" "$backup/@opencode/cli" || die "备份现有安装失败"
+  stage=$(mktemp -d "$prefix/.opencode-deploy-XXXXXX") || die "无法在 $prefix 创建暂存目录（权限？）"
+  if ! stage_npm_install "$stage" "$PLATFORM_TARBALL" "$TARBALL" "$bsha" "$VERSION"; then
+    rm -rf "$stage"
+    die "暂存安装失败（宿主安装未改动）"
   fi
-  if [ -d "$top_platform" ]; then
-    had_top_platform=1
-    cp -a "$top_platform" "$backup/@opencode/cli-linux-x64" || die "备份顶层平台包失败"
-  fi
-  log "backup      → $backup/@opencode/cli（旧版本：${oldver:-?}）"
+  log "stage       ✔ 暂存 prefix 安装并校验通过：@opencode/cli@$VERSION，宿主安装尚未改动"
 
-  # 官方规范安装：npm 跑 postinstall 把平台包二进制链到主包。
-  NPM_CONFIG_CACHE="$STATE/check/npm-cache" NPM_CONFIG_UPDATE_NOTIFIER=false \
-    npm install -g --prefix "$prefix" --offline --no-audit --no-fund --loglevel=error \
-    "$PLATFORM_TARBALL" "$TARBALL" >>"$STATE/state/deploy.log" 2>&1 \
-    || { log "npm 安装日志尾部：" >&2; tail -20 "$STATE/state/deploy.log" >&2; die "npm install 失败（原安装已备份在 $backup）"; }
-  installed_pkg="$pkg_dir/package.json"
-  [ -f "$installed_pkg" ] || die "npm 安装后缺 $installed_pkg"
-  old_ver=$(node -e 'console.log(require(process.argv[1]).version)' "$installed_pkg")
-  [ "$old_ver" = "$VERSION" ] || die "安装后 package.json 版本=$old_ver，期望 $VERSION"
+  local parent="$prefix/lib/node_modules/@opencode"
+  local backup="$parent/.deploy-backup-$ts"
+  if ! apply_prefix_swap "$stage" "$prefix" "$backup"; then
+    restore_prefix_backup "$prefix" "$backup" >/dev/null 2>&1 || true
+    rm -rf "$stage"
+    die "安装切换失败，已自动回滚宿主安装（备份：$backup）"
+  fi
+  rm -rf "$stage"
+
   local installed_sha gotver
   installed_sha=$(sha256sum "$target_bin" | cut -d' ' -f1)
-  [ "$installed_sha" = "$bsha" ] || die "安装后二进制 sha256=${installed_sha:0:12} 与构建产物不符"
-  gotver=$("$prefix/bin/opencode" --version 2>&1 || true)
+  if [ "$installed_sha" != "$bsha" ]; then
+    restore_prefix_backup "$prefix" "$backup" >/dev/null 2>&1 || true
+    die "安装后二进制 sha256=${installed_sha:0:12} 与构建产物不符，已自动回滚"
+  fi
+  if ! gotver=$(check_bin_version "$prefix/bin/opencode" "$VERSION"); then
+    restore_prefix_backup "$prefix" "$backup" >/dev/null 2>&1 || true
+    die "安装后隔离运行校验失败（${gotver:-无输出}），已自动回滚"
+  fi
   cat > "$STATE/state/last-install.env" <<EOF
 PREFIX=$prefix
 BACKUP_DIR=$backup
 OLD_VERSION=$oldver
 NEW_VERSION=$VERSION
 TARBALL=$TARBALL
-HAD_TOP_PLATFORM=$had_top_platform
 INSTALLED_AT=$(date -Is)
 EOF
-  log "install     ✔ npm install -g --prefix $prefix <platform-tarball> <main-tarball>（postinstall 已执行）"
-  log "            $prefix/bin/opencode → @opencode/cli@$VERSION（$gotver）"
+  log "backup      → $backup（旧版本：${oldver:-?}）"
+  log "install     ✔ 原子切换完成：$prefix/bin/opencode → @opencode/cli@$VERSION（$gotver）"
   log "生效        · 重启 opencode 服务/新进程生效（本脚本不重启当前服务）"
   log "回滚        script/sandbox/sandbox.sh deploy --rollback --yes"
 }
@@ -860,7 +981,7 @@ opencode 开发沙箱（代码在宿主，执行在容器）
                                 先 npm 装成品包再跑 workloop 全链路；通过后记可部署凭证
   logs                          最近一次 e2e 的服务日志尾部
   stage [--dir <dir>]            把已验证成品包写入本地更新暂存目录（默认 ~/.local/state/opencode/local-update）
-  deploy [--check|--rollback --yes]  直接 npm install -g 替换宿主 opencode（需 e2e 通过 + ~/.ai 已同步 + 未被占用）
+  deploy [--check|--rollback --yes]  暂存安装 + 原子切换宿主 opencode（需 e2e 通过 + ~/.ai 已同步 + 未被占用）
   deploy --allow-running          显式热替换正在占用的安装（只换磁盘包，不重启旧进程）
   gc [--yes]                    清悬空镜像与构建缓存（防镜像膨胀）
   clean [--yes]                 打印清理清单；--yes 才执行
