@@ -41,6 +41,7 @@ script/sandbox/sandbox.sh ai status|diff         # 查看沙箱 ~/.ai 相对基�
 script/sandbox/sandbox.sh ai push [--yes]        # 把 ~/.ai 改动同步回宿主（先备份、检测冲突）
 script/sandbox/sandbox.sh deploy --check         # 检查产物凭证 + ~/.ai 已同步 + 隔离运行
 script/sandbox/sandbox.sh deploy                 # 外部终端直接替换宿主 opencode（备份/可回滚）
+script/sandbox/sandbox.sh deploy --allow-running  # 显式热替换占用中的包（只换磁盘包，旧进程保持旧镜像）
 script/sandbox/sandbox.sh deploy --rollback --yes
 script/sandbox/sandbox.sh refresh ai|project|all --yes
 script/sandbox/sandbox.sh gc [--yes]             # 清悬空镜像与构建缓存（防镜像膨胀）
@@ -73,6 +74,8 @@ script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
 - 安装：先备份现有 `@opencode/cli` 包目录到 `$STATE/backups/opencode-install-<ts>/`，再执行
   `npm install -g --prefix <prefix> --offline <platform.tgz> <main.tgz>`（postinstall 执行），
   校验安装后 package.json 版本与二进制 sha256；不自动重启服务。
+- `--allow-running`：目标被运行中进程占用时显式允许热替换（像官方 `/update` 一样只换磁盘包，
+  运行中进程继续用旧镜像；重启/新进程生效）。默认仍拒绝。
 - 回滚：`deploy --rollback --yes` 恢复备份包目录（目标被占用时同样拒绝）。
 
 ## 成品 npm 包（官方打包规范）

@@ -544,11 +544,12 @@ host_npm_check() {
 }
 
 cmd_deploy() {
-  local mode=install yes=0
+  local mode=install yes=0 allow_running=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --check) mode=check; shift ;;
       --rollback) mode=rollback; shift ;;
+      --allow-running) allow_running=1; shift ;;
       --yes) yes=1; shift ;;
       *) die "未知参数 $1" ;;
     esac
@@ -631,7 +632,11 @@ cmd_deploy() {
       log "target      ✘ $target_bin 正被运行中的进程使用（安装前需停掉服务/会话后在外部终端执行）"
       return 1
     fi
-    die "拒绝：目标 $target_bin 正被运行中的进程使用（停掉后执行）"
+    if [ "$allow_running" = 1 ]; then
+      log "allow-run   ⚠ 目标正被运行中进程使用：只替换磁盘上的 npm 包，运行中进程继续用旧镜像；重启后生效"
+    else
+      die "拒绝：目标 $target_bin 正被运行中的进程使用（停掉后执行；确需热替换用 --allow-running）"
+    fi
   fi
   [ -d "$prefix" ] || die "prefix 不存在：$prefix"
   command -v npm >/dev/null 2>&1 || die "宿主 PATH 缺 npm（node 通过 nvm 安装时先 nvm use/default）"
@@ -856,6 +861,7 @@ opencode 开发沙箱（代码在宿主，执行在容器）
   logs                          最近一次 e2e 的服务日志尾部
   stage [--dir <dir>]            把已验证成品包写入本地更新暂存目录（默认 ~/.local/state/opencode/local-update）
   deploy [--check|--rollback --yes]  直接 npm install -g 替换宿主 opencode（需 e2e 通过 + ~/.ai 已同步 + 未被占用）
+  deploy --allow-running          显式热替换正在占用的安装（只换磁盘包，不重启旧进程）
   gc [--yes]                    清悬空镜像与构建缓存（防镜像膨胀）
   clean [--yes]                 打印清理清单；--yes 才执行
 
