@@ -381,6 +381,8 @@ const make = Effect.gen(function* () {
   const global = yield* Global.Service
   // 本地更新暂存目录：sandbox.sh stage 写到这里；会话内 /update 从这里安装本地成品包。
   const localUpdateDir = process.env.OPENCODE_LOCAL_UPDATE_DIR ?? path.join(global.state, "local-update")
+  // 官方更新检查接口源；默认官方地址，可用环境变量指向镜像/代理（也用于自动化测试）。
+  const updateOrigin = (process.env.OPENCODE_UPDATE_API_ORIGIN ?? "https://opencode.ai").replace(/\/+$/, "")
   const appProcess = yield* AppProcess.Service
   const flock = yield* EffectFlock.Service
   const installedVersion = yield* Ref.make(OPENCODE_VERSION)
@@ -668,7 +670,7 @@ const make = Effect.gen(function* () {
         fetch(
           core
             ? "https://formulae.brew.sh/api/formula/opencode.json"
-            : `https://opencode.ai/update/api/${encodeURIComponent(OPENCODE_LOCAL ? "latest" : channel)}/${encodeURIComponent(OPENCODE_ARTIFACT)}/${distribution}?current=${encodeURIComponent(OPENCODE_VERSION)}`,
+            : `${updateOrigin}/update/api/${encodeURIComponent(OPENCODE_LOCAL ? "latest" : channel)}/${encodeURIComponent(OPENCODE_ARTIFACT)}/${distribution}?current=${encodeURIComponent(OPENCODE_VERSION)}`,
           {
             signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
           },

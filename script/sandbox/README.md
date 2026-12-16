@@ -129,6 +129,7 @@ script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
     `OPENCODE_LOCAL_UPDATE_AUTOMATION_CHILD=1` 防递归。
   - 同一官方版本只自动尝试一次（`auto.lock` 防并发、`auto-state.json` 记录版本/pid/日志）；
     失败不会每 10 分钟刷屏重试，查看日志修复后删除 `auto-state.json` 即可重试。
+  - 更新接口源默认 `https://opencode.ai`，可用 `OPENCODE_UPDATE_API_ORIGIN` 指向镜像/测试服务。
   - 旧的手动流程仍可用：在 opencode 会话里让 agent 执行下列命令，然后 `/update`。
 - 手动合并流程：
   ```bash
