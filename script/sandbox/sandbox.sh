@@ -186,7 +186,8 @@ cmd_up() {
   local chosen
   chosen=$(resolve_image) || die "无可用镜像（先 image 看候选）"
 
-  mkdir -p "$STATE"/{home,work,assets,state}
+  mkdir -p "$STATE"/{home,work,assets,state,tmp}
+  chmod 1777 "$STATE/tmp"
   cp -a "$ASSETS/." "$STATE/assets/"
 
   if container_exists; then
@@ -209,6 +210,7 @@ cmd_up() {
       -v "$REPO:/src"
       -v "$STATE/home:/home/sandbox"
       -v "$STATE/work:/work"
+      -v "$STATE/tmp:/tmp"
       -v "$STATE/assets:/opt/sandbox:ro"
     )
     if [ -n "$consumer" ]; then
@@ -220,7 +222,7 @@ cmd_up() {
   fi
 
   # 早期现场可能是 root 建的；一次性把沙箱目录归还宿主用户，否则容器内无法自清理。
-  if ! docker exec -u 0 "$CONTAINER" chown -R "$(id -u):$(id -g)" /home/sandbox /work >/dev/null 2>&1; then
+  if ! docker exec -u 0 "$CONTAINER" chown -R "$(id -u):$(id -g)" /home/sandbox /work /tmp >/dev/null 2>&1; then
     log "warn        归属修复失败（/home/sandbox 或 /work 只读？）"
   fi
 

@@ -19,6 +19,7 @@
 | 版本钉住 | 镜像 ID、bun 版本、仓库 HEAD 写进 `state/sandbox.env`，`status` 现算比对 |
 | 模型 | 端到端用 `assets/mock-provider.mjs`：确定性、无 key、无外网。**它只证明编排正确，不证明模型质量** |
 | 判据 | 全部走退出码；缺镜像/缺 bun/缺二进制一律非 0 并说明怎么补，MUST NOT 静默降级 |
+| 缓存外置 | `/src`（构建产物 `dist-local`）、`HOME`/`XDG_*`、`/tmp`（bun 原生模块、node 编译缓存）全挂宿主状态目录，容器可写层不积累缓存（实测 < 1MB） |
 | 清理 | 状态目录默认 `/tmp/opencode/opencode-sandbox`（tmpfs）；`clean` 默认只打印，`--yes` 才删 |
 
 ## 用法
