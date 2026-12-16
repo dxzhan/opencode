@@ -9,6 +9,23 @@ afterEach(() => {
   spyOn(fs, "watch").mockRestore()
 })
 
+test("createStorage shares the release TUI state directory for local builds", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "storage-test-"))
+  spyOn(fs, "watch").mockImplementation(() => ({ close() {}, on() {}, unref() {} }) as never)
+  try {
+    const result = createStorage(dir, "local")
+    const [, update] = result.storage.store("tabs", { initial: { tabs: [] as string[] } })
+    await update((draft) => {
+      draft.tabs.push("ses_test")
+    })
+    expect(fs.readFileSync(path.join(dir, "latest", "tui", "tabs.json"), "utf8")).toContain("ses_test")
+    expect(fs.existsSync(path.join(dir, "local", "tui", "tabs.json"))).toBe(false)
+    result.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test("createStorage degrades gracefully when fs.watch throws (e.g. ENOSPC)", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "storage-test-"))
   // fs.watch throws synchronously when inotify_add_watch fails (e.g. the watch

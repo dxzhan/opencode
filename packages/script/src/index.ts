@@ -20,9 +20,13 @@ if (!semver.satisfies(process.versions.bun, expectedBunVersionRange)) {
 const env = {
   OPENCODE_CHANNEL: process.env["OPENCODE_CHANNEL"],
   OPENCODE_VERSION: process.env["OPENCODE_VERSION"],
+  OPENCODE_LOCAL_BUILD: process.env["OPENCODE_LOCAL_BUILD"],
 }
+// 本地交付构建与官方使用同一通道（latest），只把本地版本标记放进 semver build metadata。
+const LOCAL_BUILD = env.OPENCODE_LOCAL_BUILD === "1"
 const CHANNEL = await (async () => {
   if (env.OPENCODE_CHANNEL) return env.OPENCODE_CHANNEL
+  if (LOCAL_BUILD) return "latest"
   if (env.OPENCODE_VERSION && !env.OPENCODE_VERSION.startsWith("0.0.0-")) return "latest"
   const branch = await $`git branch --show-current`.text().then((x) => x.trim())
   if (!branch) return "detached"
@@ -35,6 +39,7 @@ const IS_PREVIEW = CHANNEL !== "latest"
 // The release workflow's plan job owns release versions; builds only read them.
 const VERSION = (() => {
   if (env.OPENCODE_VERSION) return env.OPENCODE_VERSION
+  if (LOCAL_BUILD) return `${rootPkg.version}+local.${localBuildNumber()}`
   if (!IS_PREVIEW) throw new Error("OPENCODE_VERSION is required for latest-channel builds")
   // Local builds use the official base version plus semver build metadata
   // (for example 2.5.1+local.20261216120641). Semver ignores build metadata for
@@ -43,6 +48,7 @@ const VERSION = (() => {
   if (CHANNEL === "local") return `${rootPkg.version}+local.${localBuildNumber()}`
   return `0.0.0-${CHANNEL}-${previewBuildNumber()}`
 })()
+const LOCAL = LOCAL_BUILD || CHANNEL === "local" || VERSION.includes("+local.")
 
 function localBuildNumber() {
   return new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "")
@@ -75,6 +81,9 @@ export const Script = {
   },
   get preview() {
     return IS_PREVIEW
+  },
+  get local() {
+    return LOCAL
   },
   get team() {
     return team

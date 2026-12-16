@@ -71,9 +71,9 @@ esac
 "#,
             log = sandbox.path("log").display(),
             service = sandbox.path("service.ts").display(),
-            registration = sandbox.path("state/opencode/service-local.json").display(),
+            registration = sandbox.path("state/opencode/service.json").display(),
             data = sandbox.path("data").display(),
-            config = sandbox.path("config/opencode/service-local.json").display(),
+            config = sandbox.path("config/opencode/service.json").display(),
         );
         write_script(&sandbox.path("opencode-ts"), &script);
         Some(sandbox)
@@ -110,13 +110,12 @@ esac
     }
 
     fn registration(&self) -> Option<serde_json::Value> {
-        let text = std::fs::read_to_string(self.path("state/opencode/service-local.json")).ok()?;
+        let text = std::fs::read_to_string(self.path("state/opencode/service.json")).ok()?;
         serde_json::from_str(&text).ok()
     }
 
     fn config(&self) -> serde_json::Value {
-        let text =
-            std::fs::read_to_string(self.path("config/opencode/service-local.json")).unwrap_or_else(|_| "{}".into());
+        let text = std::fs::read_to_string(self.path("config/opencode/service.json")).unwrap_or_else(|_| "{}".into());
         serde_json::from_str(&text).unwrap()
     }
 
@@ -229,9 +228,9 @@ fn invalid_service_config_is_not_overwritten_while_status_and_stop_still_work() 
     let start = sandbox.run(&["service", "start"], &[]);
     assert!(start.status.success(), "{}", text(&start.stderr));
     let url = text(&start.stdout);
-    let registration_before = std::fs::read_to_string(sandbox.path("state/opencode/service-local.json")).unwrap();
+    let registration_before = std::fs::read_to_string(sandbox.path("state/opencode/service.json")).unwrap();
 
-    let file = sandbox.path("config/opencode/service-local.json");
+    let file = sandbox.path("config/opencode/service.json");
     let raw = "{\"hostname\":\"127.0.0.1\",\"port\":\"4096\",\"password\":\"keep-me\",\"env\":{\"KEEP\":\"1\"}}\n";
     std::fs::write(&file, raw).unwrap();
 
@@ -254,7 +253,7 @@ fn invalid_service_config_is_not_overwritten_while_status_and_stop_still_work() 
         assert!(stderr.contains(r#"["port"]"#), "{args:?}: {stderr}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), raw, "{args:?}");
         assert_eq!(
-            std::fs::read_to_string(sandbox.path("state/opencode/service-local.json")).unwrap(),
+            std::fs::read_to_string(sandbox.path("state/opencode/service.json")).unwrap(),
             registration_before,
             "{args:?}"
         );
@@ -383,7 +382,7 @@ fn interop_with_a_typescript_service() {
         ),
     );
     let port = free_port();
-    std::fs::write(sandbox.path("config/opencode/service-local.json"), format!("{{\"port\":{port}}}\n")).unwrap();
+    std::fs::write(sandbox.path("config/opencode/service.json"), format!("{{\"port\":{port}}}\n")).unwrap();
     let ts = |args: &[&str]| {
         let output = Command::new(&wrapper).args(args).output().unwrap();
         assert!(output.status.success(), "ts {args:?}: {}", text(&output.stderr));

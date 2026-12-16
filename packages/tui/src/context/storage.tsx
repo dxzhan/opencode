@@ -51,8 +51,11 @@ export function createStorage(root: string, channel: string, serverKey?: string)
   const entries = new Map<string, { readonly value: Entry<object>; readonly reload: () => void }>()
   const memories = new Map<string, MemoryEntry<object>>()
   const pending = new Set<Promise<void>>()
-  const directory = path.join(root, segment(channel), "tui")
-  const locks = path.join(root, segment(channel), "locks")
+  // Local builds are everyday builds of the official CLI, so they share the release TUI state
+  // (open tabs and layout) instead of creating a separate channel directory.
+  const dataChannel = channel === "local" ? "latest" : channel
+  const directory = path.join(root, segment(dataChannel), "tui")
+  const locks = path.join(root, segment(dataChannel), "locks")
   mkdirSync(directory, { recursive: true })
 
   const storage: Storage = {

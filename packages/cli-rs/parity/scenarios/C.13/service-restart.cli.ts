@@ -18,7 +18,7 @@ export default defineCli({
   setup: async (root) => {
     const state = path.join(root, "home/.local/state/opencode")
     await mkdir(state, { recursive: true })
-    const file = path.join(state, "service-local.json")
+    const file = path.join(state, "service.json")
     Bun.spawn(["bun", path.join(import.meta.dir, "old-service.ts"), file], { stdio: ["ignore", "ignore", "inherit"] })
     for (let tries = 0; !(await Bun.file(file).exists()); tries++) {
       if (tries > 500) throw new Error("the old service did not register")

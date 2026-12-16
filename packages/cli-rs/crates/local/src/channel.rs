@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use crate::lock;
 
 /// The channel when `OPENCODE_CHANNEL` is not set. It shares `service.json` and port `0xC0DE` with
-/// `dev`, `beta`, and `next`, so it finds a released client's service.
+/// `dev`, `beta`, `next`, and `local`, so it finds a released client's service.
 pub const DEFAULT: &str = "latest";
 
 /// The channel and the TUI storage channel.
@@ -32,7 +32,7 @@ impl Channels {
 }
 
 fn shared(channel: &str) -> bool {
-    matches!(channel, "latest" | "dev" | "beta" | "next")
+    matches!(channel, "latest" | "dev" | "beta" | "next" | "local")
 }
 
 /// The registration and service config file name: `service.json` for the shared channels, else
@@ -77,9 +77,6 @@ fn channel_port(channel: &str) -> u16 {
     if shared(channel) {
         return 0xc0de;
     }
-    if channel == "local" {
-        return 0xc0df;
-    }
     let prefix = u32::from_str_radix(&lock::hash(channel)[..8], 16).expect("sha1 hex");
     (10_000 + prefix % 50_000) as u16
 }
@@ -118,6 +115,13 @@ mod tests {
         );
         assert_eq!(channels(&[("OPENCODE_CHANNEL", "beta")]).storage, "beta");
         assert_eq!(channels(&[("OPENCODE_CHANNEL", "")]).channel, "latest");
+        assert_eq!(
+            channels(&[("OPENCODE_CHANNEL", "local")]),
+            Channels { channel: "local".into(), storage: "local".into() }
+        );
+        assert_eq!(filename("local"), "service.json");
+        assert_eq!(default_port("local", false), 0xc0de);
+        assert_eq!(default_port("local", true), 0x70de);
         assert_eq!(filename("a b/ü😀"), "service-a-b----.json");
     }
 }

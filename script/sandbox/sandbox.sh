@@ -397,10 +397,10 @@ cmd_typecheck() {
 
 cmd_build() {
   ensure_running
-  # 与宿主建 local 版一致：channel=local 才会打开实验旗标；--skip-install 防止重拉跨平台包。
+  # 本地交付构建与官方同通道（latest），只以 +local.<时间戳> 标记本地包；--skip-install 防止重拉跨平台包。
   # OPENCODE_SOURCE_PATH 记录宿主源码仓库路径（编进本地包，供官方更新自动化从该目录触发）。
   exec_in /src/packages/cli \
-    "OPENCODE_SOURCE_PATH=$(printf '%q' "$REPO") OPENCODE_CHANNEL=local bun run script/build.ts --single --skip-web-ui --skip-ripgrep --skip-install --outdir=dist-local"
+    "OPENCODE_SOURCE_PATH=$(printf '%q' "$REPO") OPENCODE_LOCAL_BUILD=1 bun run script/build.ts --single --skip-web-ui --skip-ripgrep --skip-install --outdir=dist-local"
 }
 
 cmd_pack() {
@@ -854,7 +854,7 @@ opencode 开发沙箱（代码在宿主，执行在容器）
   run <cmd...>                  在 /src 跑命令
   test [args...]                bun test（默认 packages/core/test）
   typecheck                     bun turbo typecheck
-  build                         OPENCODE_CHANNEL=local 构建到 packages/cli/dist-local
+  build                         OPENCODE_LOCAL_BUILD=1（channel=latest）构建到 packages/cli/dist-local
   pack                          把构建产物打成 npm 成品包 dist 到 work/artifacts（@opencode/cli tarball）
   e2e --scenario <s> [--project <容器内挂载路径>]
                                 先 npm 装成品包再跑 workloop 全链路；通过后记可部署凭证

@@ -168,7 +168,7 @@ struct SavedServiceConfig {
 }
 
 /// Reads the environment saved with `opencode service set env` from the CLI's config directory
-/// beside `registration`'s filename (`service.json` or `service-local.json`), dropping
+/// beside `registration`'s filename (`service.json`), dropping
 /// `XDG_STATE_HOME` so a saved state directory cannot move the registration away from Desktop
 /// (`packages/desktop/src/main/service/service-options.ts:36-48`, `opencode#70010`).
 pub(super) fn saved_service_env(

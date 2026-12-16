@@ -202,10 +202,7 @@ pub async fn resolve(
             ensure_missing(transport.clone(), paths, env, &config, own.clone(), options.on_start, missing).await?
         }
     };
-    // TS's `local` build registers in channel `local`, so it never restarts the shared service. This client's channel
-    // defaults to `latest`, and no TS binary there reports `local`: a `local` build restarts only in channel `local`.
-    let local = options.client_version == "local" && channels.channel != "local";
-    let newer = match options.replace && !local && found.file == own {
+    let newer = match options.replace && found.file == own {
         true => newer_binary(env, &found).await,
         false => None,
     };

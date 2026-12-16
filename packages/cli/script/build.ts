@@ -247,6 +247,7 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
       OPENCODE_SOURCE_PATH: JSON.stringify(process.env.OPENCODE_SOURCE_PATH ?? ""),
       OPENCODE_CLI_NAME: "'opencode'",
       OPENCODE_CHANNEL: `'${Script.channel}'`,
+      OPENCODE_LOCAL: Script.local ? "true" : "false",
       OPENCODE_ARTIFACT: `'cli'`,
       ...(highlights ? { OPENCODE_RELEASE_HIGHLIGHTS: JSON.stringify(highlights) } : {}),
       OPENCODE_LIBC: item.os === "linux" ? `'${item.abi ?? "glibc"}'` : "undefined",

@@ -33,7 +33,7 @@ script/sandbox/sandbox.sh up [--project <path>]  # 复制 ~/.ai 与项目快照�
 script/sandbox/sandbox.sh status                 # 容器、钉住版本、挂载、ai 待同步、e2e 凭证
 script/sandbox/sandbox.sh run "bun -v"           # 在 /src 跑命令
 script/sandbox/sandbox.sh test core test/plugin/workloop.test.ts
-script/sandbox/sandbox.sh build                  # OPENCODE_CHANNEL=local 构建 dist-local
+script/sandbox/sandbox.sh build                  # OPENCODE_LOCAL_BUILD=1（channel=latest）构建 dist-local
 script/sandbox/sandbox.sh pack                   # 官方 pack.ts 产出 npm 主包+平台包（含 postinstall）
 script/sandbox/sandbox.sh e2e --scenario workloop # npm 安装成品包跑全链路，给产物发可部署凭证
 script/sandbox/sandbox.sh stage [--dir <dir>]    # 已验证成品包写入本地更新暂存目录（供 /update）
@@ -97,8 +97,10 @@ script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
 
 ## 本地版本号与官方更新通知
 
-**版本方案**：本地构建版本 = 官方版本 + semver build metadata：
-`<官方版本>+local.<构建时间戳>`，例如 `2.5.1+local.20261216040822`。
+**版本方案**：本地构建与官方发布同通道（channel=latest）、同行为（共享 `opencode.db`、
+`service.json`、端口 0xc0de、TUI `latest` 状态与 `opencode.log`），唯一区别是版本号带 semver build metadata：
+`<官方版本>+local.<构建时间戳>`，例如 `2.5.1+local.20261216040822`，以及由 `OPENCODE_LOCAL` 标记的本地更新能力。
+编译时传入 `OPENCODE_LOCAL_BUILD=1`（见 `sandbox.sh build`），无需也不应再设独立 `OPENCODE_CHANNEL=local` 通道。
 
 > 为什么不是 `2.5.1.1`：npm 与 opencode 的版本解析（`parseReleaseVersion`）都要求严格 semver
 > `major.minor.patch`，四段数字 `2.5.1.1` 会被 npm 拒绝、也无法被 updater 解析。

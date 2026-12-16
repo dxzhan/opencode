@@ -99,8 +99,8 @@ async fn typescript_service_status_sees_a_service_rust_started() {
         std::fs::create_dir_all(isolation.path(dir)).unwrap();
     }
     let port = free_port();
-    // A source build is channel `local`: its service config is `service-local.json`.
-    std::fs::write(isolation.path("config/opencode/service-local.json"), format!("{{\"port\":{port}}}\n")).unwrap();
+    // A source build is channel `local`: it shares the official service config `service.json`.
+    std::fs::write(isolation.path("config/opencode/service.json"), format!("{{\"port\":{port}}}\n")).unwrap();
     let wrapper = isolation.wrapper(&ts_root);
     let state = isolation.path("state/opencode");
     let mut options = Options::new(state.join("service.json"), state.clone(), &TsCommand::new(&wrapper));
@@ -119,7 +119,7 @@ async fn typescript_service_status_sees_a_service_rust_started() {
     eprintln!("typescript `service status`: {printed}");
     stop(pid);
     assert_eq!(started, 1);
-    assert_eq!(ensured.file, state.join("service-local.json"));
+    assert_eq!(ensured.file, state.join("service.json"));
     assert_eq!(ensured.service.endpoint.url, format!("http://127.0.0.1:{port}"));
     assert_eq!(printed, ensured.service.endpoint.url);
 }

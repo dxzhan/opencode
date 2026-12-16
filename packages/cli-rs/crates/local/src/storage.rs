@@ -25,7 +25,7 @@ pub enum Error {
     Io(#[from] io::Error),
 }
 
-/// The storage of one storage channel (`channels.storage`).
+/// The storage of one storage channel (`channels.storage`). Local builds share the release TUI state.
 #[derive(Clone, Debug)]
 pub struct Storage {
     directory: PathBuf,
@@ -35,9 +35,10 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// Opens `<state>/<channel>/tui`, creating it as TypeScript does.
+    /// Opens `<state>/<channel>/tui`, creating it as TypeScript does. Local builds share `latest`.
     pub fn new(state: &Path, channel: &str) -> Result<Self, Error> {
-        let root = state.join(segment(channel)?);
+        let data = if channel == "local" { "latest" } else { channel };
+        let root = state.join(segment(data)?);
         let directory = root.join("tui");
         fs::create_dir_all(&directory)?;
         Ok(Self { directory, locks: root.join("locks"), lock: lock::Options::default(), server: None })
@@ -274,6 +275,15 @@ mod tests {
         assert_eq!(storage.load("count", &json!({})).unwrap(), json!({ "count": 50 }));
         let left: Vec<_> = fs::read_dir(storage.directory()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(left, ["count.json"]);
+    }
+
+    #[test]
+    fn local_storage_shares_the_release_directory() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let storage = Storage::new(state.path(), "local").unwrap();
+        storage.update("tabs", &json!({}), |_| ()).unwrap();
+        assert!(state.path().join("latest/tui/tabs.json").exists());
+        assert!(!state.path().join("local/tui").exists());
     }
 
     // Expected (re-review final pass, the storage bound): a bounded update is measured on what the change makes of the

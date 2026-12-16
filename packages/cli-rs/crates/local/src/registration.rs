@@ -84,7 +84,7 @@ impl Files {
         let mut legacy: Vec<PathBuf> =
             channel::legacy_filename(channel).map(|legacy| paths.state.join(legacy)).into_iter().collect();
         // A preview channel once shared `service.json`.
-        if name != "service.json" && channel != "local" {
+        if name != "service.json" {
             legacy.push(paths.state.join("service.json"));
         }
         Self { file: paths.state.join(name), legacy }
@@ -163,7 +163,7 @@ mod tests {
         let p = paths(dir.path());
         let state = p.state.clone();
         assert_eq!(Files::new(&p, "latest"), Files { file: state.join("service.json"), legacy: vec![] });
-        assert_eq!(Files::new(&p, "local"), Files { file: state.join("service-local.json"), legacy: vec![] });
+        assert_eq!(Files::new(&p, "local"), Files { file: state.join("service.json"), legacy: vec![] });
         assert_eq!(
             Files::new(&p, "dev"),
             Files {

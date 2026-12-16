@@ -7,7 +7,7 @@
 set -euo pipefail
 
 VERSION=${1:?usage: pack-npm.sh <version>}
-export OPENCODE_CHANNEL=local
+export OPENCODE_LOCAL_BUILD=1
 export OPENCODE_VERSION="$VERSION"
 export OPENCODE_PACK_ROOT=/src/packages/cli/dist-local
 export OPENCODE_NPM_DIR=/work/artifacts/npm

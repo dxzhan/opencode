@@ -980,26 +980,14 @@ async fn connect_never_restarts_through_the_binary_the_service_runs() {
     assert!(channel.fixture.running(old));
 }
 
-// TS's `local` build registers in channel `local` and never restarts the shared service. A `local` build here uses the
-// shared service of another version, whatever the binary's version, and restarts as TS's does in channel `local`.
+// TS's `local` build shares `service.json` with released builds, so a local build restarts an older service in the
+// shared channel like any other client.
 #[tokio::test(flavor = "multi_thread")]
-async fn connect_restarts_for_a_local_build_only_in_channel_local() {
+async fn connect_restarts_for_a_local_build_in_the_shared_channel() {
     needs_bun!();
     let mut channel = Channel::new();
     let local = connect::Options { client_version: "local".to_owned(), replace: true, ..connect::Options::default() };
     channel.fixture.registration = channel.paths.state.join("service.json");
-    let shared = channel.fixture.spawn("incompatible", &[]);
-    channel.fixture.wait_for_file(&channel.fixture.registration).await;
-    let (env, spawns) = restarting(&channel, "2.1.0-next.1", "compatible");
-    let latest = Env { channel: None, ..env };
-    assert_eq!(connect::resolve(transport(), &channel.paths, &latest, &local).await.unwrap().version, "1.9.0");
-    assert!(channel.fixture.running(shared));
-    assert_eq!(spawned(&spawns), 0);
-    signal(shared, Signal::KILL);
-    channel.fixture.exited(shared).await;
-    std::fs::remove_file(&channel.fixture.registration).unwrap();
-
-    channel.fixture.registration = channel.paths.state.join("service-local.json");
     let old = channel.fixture.spawn("incompatible", &[]);
     channel.fixture.wait_for_file(&channel.fixture.registration).await;
     let (env, spawns) = restarting(&channel, "2.1.0-next.1", "compatible");
