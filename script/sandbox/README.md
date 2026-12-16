@@ -81,7 +81,8 @@ script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
      `<prefix>/lib/node_modules/@opencode/.deploy-backup-<ts>/`；
   3. 用同文件系统 rename 原子切换包目录与 bin 链接；切换或安装后校验任一步失败立即自动回滚，
      宿主保持原安装可用；
-  4. 成功后写 `$STATE/state/last-install.env`，保留备份供 `deploy --rollback --yes`。不自动重启服务。
+  4. 成功后按 prefix 写 `$STATE/state/last-install-<hash>.env`，保留备份供对应 prefix 的
+     `deploy --rollback --yes`。不自动重启服务。
 - `--allow-running`：目标被运行中进程占用时显式允许热替换（只原子替换磁盘包/链接，运行中进程继续用旧镜像；
   重启/新进程生效）。默认仍拒绝。
 - 回滚：`deploy --rollback --yes` 恢复备份包目录与 bin 文件/链接（目标被占用时同样拒绝）。

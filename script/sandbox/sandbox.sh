@@ -537,6 +537,13 @@ resolve_deploy_prefix() {
   printf '%s' "$prefix"
 }
 
+# 每个部署 prefix 独立记录 last-install（避免多 prefix 时 rollback 拿错备份）。
+last_install_file() {
+  local key
+  key=$(printf '%s' "$1" | sha256sum | cut -c1-16)
+  printf '%s/state/last-install-%s.env' "$STATE" "$key"
+}
+
 # 隔离 HOME/XDG 运行 --version，输出实际结果；期望版本不符或失败返回非 0。
 check_bin_version() { # <bin> <expected-version>
   local bin=$1 expected=$2 out tmp
@@ -671,11 +678,21 @@ cmd_deploy() {
 
   if [ "$mode" = rollback ]; then
     [ "$yes" = 1 ] || die "rollback 会恢复宿主 opencode 安装，需 --yes"
-    [ -f "$STATE/state/last-install.env" ] || die "没有可回滚的安装记录（last-install.env）"
+    local record
+    record=$(last_install_file "$prefix")
+    if [ ! -f "$record" ] && [ -f "$STATE/state/last-install.env" ] \
+      && [ "$(env_val "$STATE/state/last-install.env" PREFIX)" = "$prefix" ]; then
+      record="$STATE/state/last-install.env"
+    fi
+    if [ ! -f "$record" ]; then
+      # STATE 在 /tmp 易重启丢失；退回到 prefix 内最近的备份目录里持久化的 install.env。
+      record=$(ls -1dt "$prefix/lib/node_modules/@opencode"/.deploy-backup-*/install.env 2>/dev/null | head -1 || true)
+    fi
+    [ -f "$record" ] || die "没有可回滚的安装记录（$record）"
     local bdir oldver
-    bdir=$(env_val "$STATE/state/last-install.env" BACKUP_DIR)
-    oldver=$(env_val "$STATE/state/last-install.env" OLD_VERSION)
-    [ -n "$bdir" ] || die "last-install.env 缺 BACKUP_DIR"
+    bdir=$(env_val "$record" BACKUP_DIR)
+    oldver=$(env_val "$record" OLD_VERSION)
+    [ -n "$bdir" ] || die "$record 缺 BACKUP_DIR"
     deploy_target_in_use "$prefix" && die "拒绝：$prefix 的 opencode 正被运行中的进程使用（先停服务）"
     running_uses "$bdir/cli/bin/opencode.exe" && die "拒绝：$bdir 里的旧版本正被运行中的进程使用（先停服务）"
     if [ -d "$bdir/cli" ] || [ -d "$bdir/cli-linux-x64" ] || [ -d "$bdir/bin" ]; then
@@ -693,7 +710,7 @@ cmd_deploy() {
     now_backup="$STATE/backups/replaced-$ts/@opencode"
     mkdir -p "$now_backup"
     top_platform="$prefix/lib/node_modules/@opencode/cli-linux-x64"
-    had_top=$(env_val "$STATE/state/last-install.env" HAD_TOP_PLATFORM)
+    had_top=$(env_val "$record" HAD_TOP_PLATFORM)
     [ -d "$pkg_dir" ] && mv "$pkg_dir" "$now_backup/cli"
     [ -d "$top_platform" ] && mv "$top_platform" "$now_backup/cli-linux-x64"
     mkdir -p "$prefix/lib/node_modules/@opencode"
@@ -798,7 +815,9 @@ cmd_deploy() {
     restore_prefix_backup "$prefix" "$backup" >/dev/null 2>&1 || true
     die "安装后隔离运行校验失败（${gotver:-无输出}），已自动回滚"
   fi
-  cat > "$STATE/state/last-install.env" <<EOF
+  local record
+  record=$(last_install_file "$prefix")
+  cat > "$record" <<EOF
 PREFIX=$prefix
 BACKUP_DIR=$backup
 OLD_VERSION=$oldver
@@ -806,6 +825,7 @@ NEW_VERSION=$VERSION
 TARBALL=$TARBALL
 INSTALLED_AT=$(date -Is)
 EOF
+  cp -f "$record" "$backup/install.env" 2>/dev/null || true
   log "backup      → $backup（旧版本：${oldver:-?}）"
   log "install     ✔ 原子切换完成：$prefix/bin/opencode → @opencode/cli@$VERSION（$gotver）"
   log "生效        · 重启 opencode 服务/新进程生效（本脚本不重启当前服务）"
