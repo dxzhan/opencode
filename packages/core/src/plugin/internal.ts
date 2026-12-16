@@ -121,6 +121,7 @@ import { CommandPlugin } from "./command.js"
 import { IdentityPlugin } from "./identity.js"
 import { ForkNoticePlugin } from "./fork-notice.js"
 import { HomeMemoryPlugin } from "./home-memory.js"
+import { HarnessPlugin } from "@opencode/harness"
 import { PlanPlugin } from "./plan.js"
 import { GoalPlugin } from "./goal.js"
 import { WorkloopPlugin } from "./workloop.js"
@@ -235,6 +236,7 @@ const pre = [
   PlanPlugin.Plugin,
   CommandPlugin.Plugin,
   GoalPlugin.Plugin,
+  HarnessPlugin.Plugin,
   WorkloopPlugin.Plugin,
   SkillPlugin.Plugin,
   VcsHgPlugin.Plugin,

@@ -192,6 +192,7 @@
         "@modelcontextprotocol/server": "2.4.0",
         "@opencode/ai": "workspace:*",
         "@opencode/codemode": "workspace:*",
+        "@opencode/harness": "workspace:*",
         "@opencode/plugin": "workspace:*",
         "@opencode/plugin-browser": "workspace:*",
         "@opencode/pty": "0.6.1",
@@ -313,6 +314,24 @@
       "devDependencies": {
         "@cloudflare/workers-types": "catalog:",
         "@tsconfig/node22": "catalog:",
+        "@types/bun": "catalog:",
+        "@types/node": "catalog:",
+        "@typescript/native": "catalog:",
+        "typescript": "catalog:",
+      },
+    },
+    "packages/harness": {
+      "name": "@opencode/harness",
+      "version": "2.5.1",
+      "dependencies": {
+        "@opencode/ai": "workspace:*",
+        "@opencode/plugin": "workspace:*",
+        "@opencode/schema": "workspace:*",
+        "@opencode/util": "workspace:*",
+        "effect": "catalog:",
+      },
+      "devDependencies": {
+        "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
         "@types/node": "catalog:",
         "@typescript/native": "catalog:",
@@ -1500,6 +1519,8 @@
     "@opencode/data-server": ["@opencode/data-server@workspace:packages/data/server"],
 
     "@opencode/files": ["@opencode/files@workspace:services/files"],
+
+    "@opencode/harness": ["@opencode/harness@workspace:packages/harness"],
 
     "@opencode/http-recorder": ["@opencode/http-recorder@workspace:packages/http-recorder"],
 

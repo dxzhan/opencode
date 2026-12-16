@@ -143,6 +143,7 @@
     "@opencode/pty": "0.6.1",
     "@opencode/ai": "workspace:*",
     "@opencode/codemode": "workspace:*",
+    "@opencode/harness": "workspace:*",
     "@opencode/plugin": "workspace:*",
     "@opencode/plugin-browser": "workspace:*",
     "@opencode/schema": "workspace:*",

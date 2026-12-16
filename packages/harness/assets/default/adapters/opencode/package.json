@@ -1,0 +1,5 @@
+{
+  "type": "module",
+  "private": true,
+  "//": "仅用于让 node/bun 把本目录的 .ts 当 ESM（type-stripping 试点）。不发布、不装依赖。"
+}

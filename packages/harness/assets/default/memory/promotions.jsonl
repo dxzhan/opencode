@@ -1,0 +1,12 @@
+{"date": "2026-09-29", "from": "stacks/REGISTRY.md + 项目 cards", "to": "core-rules.md §十六（缓存键与失效）", "basis": "cpp-qt 多架构构建 + node lockfile + container 镜像 tag 三栈复现", "recurrence": 3}
+{"date": "2026-09-29", "from": "java STACK 编译期≠运行期", "to": "topics/runtime-verification.md", "basis": "Spring @Async bean 缺失（编译全绿启动失败）", "recurrence": 2}
+{"date": "2026-09-29", "from": "TS monorepo type:module 事故", "to": "topics/change-impact.md §十七", "basis": "单文件改动仓库级后果", "recurrence": 2}
+{"date": "2026-09-29", "from": "OWASP + GitGuardian 2023", "to": "topics/credential-hygiene.md", "basis": "58% 泄漏在默认分支之外（外部来源，本机未验证） → 2026-09-29 本机实证：见 evidence/secrets-scan-2026-09.md", "recurrence": 1, "external": false, "verified": true, "superseded_note": "原外部依据保留在 candidates/secrets 与 candidates/self-evolution"}
+{"date": "2026-09-29", "from": "Google/Meta 静默损坏研究", "to": "topics/runtime-verification.md 静默损坏节", "basis": "fsync 对位翻转无效，仅校验和有效（外部来源） → 2026-09-29 本机实证：见 evidence/secrets-scan-2026-09.md", "recurrence": 1, "external": false, "verified": true, "superseded_note": "原外部依据保留在 candidates/secrets 与 candidates/self-evolution"}
+{"date": "2026-09-29", "from": "OWASP 凭据卫生", "to": "topics/credential-hygiene.md", "basis": "3 仓库 19577 commit 实测：只扫 HEAD 会漏；误报率实测 99.4%（高于外部的 30-60%）", "recurrence": 1, "external": false, "verified": true}
+{"date": "2026-09-29", "from": "Google/Meta 静默损坏", "to": "topics/runtime-verification.md 静默损坏节", "basis": "三实验实测复现全部论断；新增 ack 语义与整体拒绝姿态两点", "recurrence": 1, "external": false, "verified": true}
+{"date": "2026-09-29", "from": "3 项目的 bulk/incremental 卡片", "to": "stacks/java/STACK.md", "basis": "1717次→batch=256 提升80倍；MERGE/upsert 天然增量", "recurrence": 3}
+{"date": "2026-09-29", "from": "2 项目的 vite-heartbeat 卡片", "to": "stacks/node/STACK.md", "basis": "dev 插件 setInterval 致空闲 CPU 29%", "recurrence": 2}
+{"date": "2026-09-29", "from": "clan/scripts/check_*.py 契约段", "to": "gates/check-assets.sh 豁免受限枚举", "basis": "自由文本豁免=无豁免（实测：not-installed 注释能让任意缺失路径通过）", "recurrence": 1, "verified": true}
+{"date": "2026-09-29", "from": "某项目 skill 的 description 写法", "to": "gates/check-assets.sh 强制 Use when + Examples", "basis": "description 是唯一触发依据；抽象写法只能靠语义猜测", "recurrence": 1}
+{"date": "2026-09-29", "from": "某项目 80 skill / 28 组重复", "to": "gates/check-assets.sh 重复内容检测", "basis": "复制分发=改一处漏N处", "recurrence": 1}
