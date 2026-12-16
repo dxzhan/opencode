@@ -67,7 +67,9 @@ script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
     prefix 就是 `<prefix>`；
   - 若是官方 curl 安装布局 `<prefix>/bin/opencode`（单文件），迁移为同一 prefix 下的 npm 全局包
     （`<prefix>/lib/node_modules/@opencode/...` + `<prefix>/bin/opencode` 链接），旧二进制完整备份供回滚。
-  - 可用 `OC_SANDBOX_DEPLOY_PREFIX` 覆盖（测试临时 prefix）。
+  - 脚本会自检测 `HOME`、nvm `node/npm`、`bun`、`~/.opencode/bin`、`/data/nodejs/bin` 与运行中
+    `service.json` 对应二进制，因此无需预先 export 任何环境变量即可直接 `script/sandbox/sandbox.sh deploy`。
+    仅测试临时 prefix 时才需要 `OC_SANDBOX_DEPLOY_PREFIX` 覆盖。
 - 部署前硬判据（缺一即拒绝）：
   1. 当前构建产物 sha256 与最近一次 e2e 通过的凭证一致；
   2. 沙箱 `~/.ai` 相对基线无未同步改动（有则先 `ai push --yes`）；

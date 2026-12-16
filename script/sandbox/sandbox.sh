@@ -3,6 +3,35 @@
 # 契约见 script/sandbox/README.md。判据一律退出码；缺项显式报错，不静默降级。
 set -uo pipefail
 
+# 自检测宿主机环境：即使调用者没有 export 任何环境变量，也能找到 HOME / node / npm / bun / opencode。
+if [ -z "${HOME:-}" ]; then
+  HOME=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)
+  [ -n "$HOME" ] || HOME=/
+  export HOME
+fi
+PATH="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+add_path_front() {
+  local d=$1
+  [ -d "$d" ] || return 0
+  case ":$PATH:" in *":$d:"*) return 0 ;; esac
+  PATH="$d:$PATH"
+}
+add_path_back() {
+  local d=$1
+  [ -d "$d" ] || return 0
+  case ":$PATH:" in *":$d:"*) return 0 ;; esac
+  PATH="$PATH:$d"
+}
+_nvm_node_bin=$(ls -1d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1 || true)
+[ -n "$_nvm_node_bin" ] && add_path_front "$_nvm_node_bin"
+add_path_front "$HOME/.opencode/bin"
+add_path_front "$HOME/.local/bin"
+[ -n "${BUN_INSTALL:-}" ] && add_path_front "$BUN_INSTALL/bin"
+add_path_front "$HOME/.bun/bin"
+add_path_back "/data/pnpm/bin"
+add_path_back "/data/nodejs/bin"
+export PATH
+
 SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 REPO="${OC_SANDBOX_REPO:-$(cd "$SELF/../.." && pwd -P)}"
 STATE="${OC_SANDBOX_HOME:-/tmp/opencode/opencode-sandbox}"
@@ -515,26 +544,53 @@ deploy_target_in_use() {
   return 1
 }
 
-resolve_deploy_prefix() {
-  if [ -n "${OC_SANDBOX_DEPLOY_PREFIX:-}" ]; then printf '%s' "${OC_SANDBOX_DEPLOY_PREFIX%/}"; return; fi
-  local c real prefix
-  c=$(command -v opencode 2>/dev/null) || die "PATH 里找不到 opencode（或设 OC_SANDBOX_DEPLOY_PREFIX）"
-  real=$(readlink -f "$c")
+prefix_from_opencode_path() {
+  local real=$1
   case "$real" in
-    */lib/node_modules/@opencode/cli/*)
-      prefix=${real%%/lib/node_modules/@opencode/cli/*}
-      ;;
-    */bin/opencode|*/bin/opencode.exe)
-      # 官方 curl 安装布局（<prefix>/bin/opencode 单文件）：迁移为该 prefix 下的 npm 全局包，
-      # 使此后 updater 也能按本地包识别；旧二进制会完整备份供 --rollback 恢复。
-      prefix=${real%/bin/*}
-      ;;
-    *)
-      die "无法从 $real 推出部署 prefix（需是 npm 全局 @opencode/cli 或 <prefix>/bin/opencode；可用 OC_SANDBOX_DEPLOY_PREFIX 指定）"
-      ;;
+    */lib/node_modules/@opencode/cli/*) printf '%s' "${real%%/lib/node_modules/@opencode/cli/*}" ;;
+    */bin/opencode|*/bin/opencode.exe) printf '%s' "${real%/bin/*}" ;;
+    *) return 1 ;;
   esac
-  [ -n "$prefix" ] || die "无法从 $real 推出部署 prefix"
-  printf '%s' "$prefix"
+}
+
+resolve_deploy_prefix() {
+  if [ -n "${OC_SANDBOX_DEPLOY_PREFIX:-}" ]; then printf '%s' "${OC_SANDBOX_DEPLOY_PREFIX%/}"; return 0; fi
+  local c real prefix="" svc pid exe cand
+  # 1) PATH 里实际生效的 opencode（已自动补齐常用路径）
+  if c=$(command -v opencode 2>/dev/null) && [ -n "$c" ]; then
+    real=$(readlink -f "$c")
+    prefix=$(prefix_from_opencode_path "$real") || prefix=""
+    [ -n "$prefix" ] && { printf '%s' "$prefix"; return 0; }
+  fi
+  # 2) 当前注册的 opencode 服务进程二进制（/proc/<pid>/exe）
+  svc="$HOME/.local/state/opencode/service.json"
+  if [ -f "$svc" ]; then
+    pid=$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).pid||"")}catch{}' "$svc" 2>/dev/null || true)
+    if [ -n "$pid" ] && [ -r "/proc/$pid/exe" ]; then
+      exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+      exe=${exe% (deleted)}
+      if [ -n "$exe" ]; then
+        prefix=$(prefix_from_opencode_path "$exe") || prefix=""
+        [ -n "$prefix" ] && { printf '%s' "$prefix"; return 0; }
+      fi
+    fi
+  fi
+  # 3) 常见安装位置兜底（npm 全局布局或官方 <prefix>/bin/opencode 单文件）
+  for cand in \
+    "$HOME/.opencode/bin/opencode" \
+    "$HOME/.opencode/lib/node_modules/@opencode/cli/bin/opencode.exe" \
+    "/data/nodejs/bin/opencode" \
+    "/data/nodejs/lib/node_modules/@opencode/cli/bin/opencode.exe" \
+    "/usr/local/bin/opencode" \
+    "/opt/homebrew/bin/opencode" \
+    "/usr/bin/opencode" \
+    "$HOME/.local/bin/opencode"; do
+    [ -e "$cand" ] || [ -L "$cand" ] || continue
+    real=$(readlink -f "$cand")
+    prefix=$(prefix_from_opencode_path "$real") || prefix=""
+    [ -n "$prefix" ] && { printf '%s' "$prefix"; return 0; }
+  done
+  die "自动检测不到可部署的 opencode（PATH 与常见安装位置均未发现；可用 OC_SANDBOX_DEPLOY_PREFIX 指定）"
 }
 
 # 每个部署 prefix 独立记录 last-install（避免多 prefix 时 rollback 拿错备份）。
@@ -672,7 +728,7 @@ cmd_deploy() {
     esac
   done
   local prefix
-  prefix=$(resolve_deploy_prefix)
+  prefix=$(resolve_deploy_prefix) || exit $?
   local pkg_dir="$prefix/lib/node_modules/@opencode/cli"
   local target_bin="$pkg_dir/bin/opencode.exe"
 
