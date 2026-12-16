@@ -150,9 +150,10 @@ export function buildLocalAutomationPrompt(input: {
     `你在 ${input.sourceDir} 工作。请自动完成本机本地构建包的官方更新准备，不要向用户提问。`,
     `当前状态：本机安装本地构建 ${input.localVersion}（官方基线 ${input.upstreamVersion}），官方已发布 ${input.officialVersion}。`,
     "目标：把官方新版合并进本仓库源码，构建/测试本地成品包，并把已验证的成品包 stage 到暂存目录；之后由用户在当前 opencode 会话里用 /update 安装（不要自行部署）。",
+    "远端约定：official 是官方上游（只从这里拉取官方代码），origin 是本机定制 fork（本地修改推送到这里）；禁止向 official 推送。",
     "步骤：",
-    "1. 用 git status 检查仓库并保留所有本地修改；不要 git reset --hard、不要 git clean、不要丢弃已有改动。",
-    "2. 运行 git fetch official，并将 official/dev 合并进当前分支。若 official 远程不存在，先检查 git remote -v 选择上游远程。",
+    "1. 用 git status 检查仓库并保留所有本地修改；如有未提交的本地改动先提交，不要 git reset --hard、不要 git clean、不要丢弃已有改动。",
+    "2. 同步官方代码：运行 git pull official dev（如仓库默认 rebase 则用 git pull --no-rebase official dev；只从 official 拉取，禁止从 origin 拉官方代码）。",
     "3. 遇到冲突时保留本地沙箱、本地版本号、官方更新通知、/update 暂存安装与 workloop 改动；解决后完成 merge commit。",
     "4. 依次运行以下命令并确认每步退出码为 0（需要时先 sandbox up）：",
     `   bash ${sandbox} up`,
@@ -161,8 +162,9 @@ export function buildLocalAutomationPrompt(input: {
     `   bash ${sandbox} e2e --scenario workloop`,
     `   bash ${sandbox} stage --dir ${input.stageDir}`,
     "   若 e2e/stage 失败，先修复并重跑；不要绕过检查、不要伪造成功。",
-    "5. 禁止运行 sandbox.sh deploy，禁止停止/重启/杀掉正在运行的 opencode 服务；部署留给用户在会话里 /update 完成。",
-    `6. 完成条件：e2e 通过且 stage 写出 ${path.join(input.stageDir, "manifest.json")}（版本应大于 ${input.localVersion}）。在最终回复里列出实际执行的命令与结果。`,
+    "5. 仅在验证与 stage 成功后，把本地提交推送到定制 fork：git push origin HEAD（分支尚无 upstream 时用 git push -u origin HEAD）；禁止推送到 official。",
+    "6. 禁止运行 sandbox.sh deploy，禁止停止/重启/杀掉正在运行的 opencode 服务；部署留给用户在会话里 /update 完成。",
+    `7. 完成条件：e2e 通过、stage 写出 ${path.join(input.stageDir, "manifest.json")}（版本应大于 ${input.localVersion}）且本地提交已 push 到 origin。在最终回复里列出实际执行的命令与结果。`,
   ].join("\n")
 }
 

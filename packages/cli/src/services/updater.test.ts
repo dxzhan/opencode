@@ -59,8 +59,12 @@ describe("updater", () => {
       officialVersion: "2.5.2",
       stageDir: "/state/local-update",
     })
-    expect(prompt).toContain("git fetch official")
-    expect(prompt).toContain("official/dev")
+    expect(prompt).toContain("git pull official dev")
+    expect(prompt).toContain("official 是官方上游")
+    expect(prompt).toContain("origin 是本机定制 fork")
+    expect(prompt).toContain("git push origin HEAD")
+    expect(prompt).toContain("禁止推送到 official")
+    expect(prompt).not.toContain("origin/dev")
     expect(prompt).toContain("/repo/opencode/script/sandbox/sandbox.sh build")
     expect(prompt).toContain("/repo/opencode/script/sandbox/sandbox.sh pack")
     expect(prompt).toContain("e2e --scenario workloop")

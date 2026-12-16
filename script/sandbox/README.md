@@ -117,7 +117,7 @@ script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
   （在嵌入的源码目录运行；不执行 deploy、不杀/重启运行中的 opencode），流程如下：
   ```
   opencode 收到官方更新提示（本地包，无暂存更新）
-      → spawn 分离进程：opencode run "<merge official/dev → build → pack → e2e → stage>"
+      → spawn 分离进程：opencode run "<git pull official dev → build → pack → e2e → stage → push origin>"
       → 日志：<local-update-dir>/auto-update-<官方版本>.log；状态：auto-state.json（同版本单飞）
       → 成功后暂存 manifest 出现，周期检查转为提示 staged 本地版本
       → 用户在会话里 /update → Update 安装暂存成品包 → 重启
@@ -134,7 +134,10 @@ script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
 - 手动合并流程：
   ```bash
   cd /edata/ai/opencode
-  git fetch official && git merge official/dev    # 解决冲突；package.json 官方版本更新
+  # 远端约定：official = 官方上游；origin = 本机定制 fork（本地提交只推 origin）
+  git pull official dev                            # 只从 official 同步官方代码；解决冲突后提交
+  # ... build → pack → e2e → stage ...
+  git push origin HEAD                             # 本地修改提交到定制 fork（不推 official）
   script/sandbox/sandbox.sh build                 # 新版本编为 <新官方版本>+local.<时间戳>
   script/sandbox/sandbox.sh pack                  # 官方 pack.ts 产出 npm 主包+平台包（含 postinstall）
   script/sandbox/sandbox.sh e2e --scenario workloop
