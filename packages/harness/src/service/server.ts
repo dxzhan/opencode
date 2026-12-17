@@ -5,6 +5,8 @@ import { basename, join, sep } from "node:path"
 import { Effect } from "effect"
 import { openHarnessDbAt, type ServiceEvent } from "../db.js"
 import { createWorkloopStore } from "../workloop/store.js"
+import { WORKLOOP_SESSION_SOURCE } from "../workloop/model-select.js"
+import { normalizeTimelineEvent, normalizeTimelineMessages } from "./session-timeline.js"
 import {
   ackNotifications,
   decideApproval,
@@ -69,6 +71,8 @@ export interface WorkloopServiceServer {
 interface SseClient {
   readonly response: ServerResponse
   readonly directory?: string
+  /** 设置后仅接收该会话的实时时间线事件，避免把全部会话增量广播给每个页面。 */
+  readonly sessionID?: string
 }
 
 interface CollectorTask {
@@ -170,6 +174,10 @@ export async function startWorkloopServiceServer(
   let lastCollector = new Map<string, CollectorTask>()
   const lastMetricAt = new Map<string, number>()
   let closed = false
+  // 主 server `/api/event` 的上游订阅：只做内存转发（脱敏/截断），绝不写入 harness.db。
+  let upstreamAbort: AbortController | undefined
+  let upstreamRunning = false
+  let upstreamRetryTimer: ReturnType<typeof setTimeout> | undefined
   let port = requestedPort
   let url = workloopServiceURL(hostname, port)
   let server: Server | undefined
@@ -204,6 +212,12 @@ export async function startWorkloopServiceServer(
         const target = (data as { directory?: string; all?: boolean }).directory
         if (target !== undefined && target !== client.directory) continue
       }
+      if (event === "session") {
+        // 只给显式订阅会话时间线的连接推送 session 增量；普通刷新连接不接收高频流。
+        if (client.sessionID === undefined) continue
+        const target = (data as { sessionID?: string }).sessionID
+        if (target !== undefined && target !== client.sessionID) continue
+      }
       try {
         client.response.write(payload)
       } catch {
@@ -212,12 +226,143 @@ export async function startWorkloopServiceServer(
     }
   }
 
+  /**
+   * 主 server JSON 只读代理：统一走 service.json 里的 Basic 凭证与超时；上游错误显式返回
+   * { ok:false, status, message }，不把 4xx/5xx 伪装成空数据。
+   */
+  const mainFetchJson = async (
+    path: string,
+    timeoutMs = 10_000,
+  ): Promise<{ ok: true; data: unknown } | { ok: false; status: number; message: string }> => {
+    const registration = readMainServiceRegistration(options.stateDirectory)
+    if (registration === undefined)
+      return { ok: false, status: 503, message: "主 opencode 服务注册信息缺失" }
+    try {
+      const response = await fetch(new URL(path, registration.url), {
+        headers: { ...mainServiceAuthHeaders(registration), accept: "application/json" },
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      const text = await response.text()
+      const parsed = safeParseJson(text)
+      if (!response.ok) {
+        const upstreamMessage =
+          parsed !== null && typeof parsed === "object" && "message" in parsed
+            ? String((parsed as { message?: unknown }).message ?? "")
+            : ""
+        return {
+          ok: false,
+          status: response.status,
+          message: upstreamMessage || `主服务 HTTP ${response.status}`,
+        }
+      }
+      if (parsed === undefined) return { ok: false, status: 502, message: "主服务响应不是合法 JSON" }
+      return { ok: true, data: parsed }
+    } catch (error) {
+      return {
+        ok: false,
+        status: 502,
+        message: `读取主服务失败：${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+  }
+
+  /** 校验会话确实属于当前项目目录，防止通过 directory 参数读取其它项目会话。 */
+  const sessionBelongsToDirectory = async (sessionID: string, directory: string): Promise<boolean> => {
+    const result = await mainFetchJson(`/api/session/${encodeURIComponent(sessionID)}`)
+    if (!result.ok) return false
+    const data =
+      result.data !== null && typeof result.data === "object" && "data" in result.data
+        ? (result.data as { data?: unknown }).data
+        : undefined
+    if (data === null || typeof data !== "object") return false
+    const location = (data as { location?: unknown }).location
+    if (location === null || typeof location !== "object") return false
+    const sessionDirectory = (location as { directory?: unknown }).directory
+    return typeof sessionDirectory === "string" && sessionDirectory.replace(/[\\/]+$/, "") === directory.replace(/[\\/]+$/, "")
+  }
+
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+  /**
+   * 上游事件泵：订阅主 server `/api/event`，把 session.* 事件归一化后经 SSE 推给订阅了
+   * sessionID 的客户端（只内存转发、不落库）。主服务离线/断线时自动退避重连；关闭服务时 abort。
+   */
+  const startUpstreamEvents = () => {
+    if (closed || upstreamRunning || !mainServerOnline) return
+    upstreamRunning = true
+    const run = async () => {
+      while (!closed && mainServerOnline) {
+        const registration = readMainServiceRegistration(options.stateDirectory)
+        if (registration === undefined) break
+        const controller = new AbortController()
+        upstreamAbort = controller
+        try {
+          const response = await fetch(new URL("/api/event", registration.url), {
+            headers: { ...mainServiceAuthHeaders(registration), accept: "text/event-stream" },
+            signal: controller.signal,
+          })
+          if (!response.ok || response.body === null) throw new Error(`HTTP ${response.status}`)
+          const reader = response.body.getReader()
+          const decoder = new TextDecoder()
+          let buffer = ""
+          while (!closed) {
+            const { value, done } = await reader.read()
+            if (done) break
+            buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n")
+            let boundary = buffer.indexOf("\n\n")
+            while (boundary >= 0) {
+              const block = buffer.slice(0, boundary)
+              buffer = buffer.slice(boundary + 2)
+              boundary = buffer.indexOf("\n\n")
+              const dataLines = block
+                .split("\n")
+                .filter((line) => line.startsWith("data:"))
+                .map((line) => line.slice(5).trimStart())
+              if (dataLines.length === 0) continue
+              const parsed = safeParseJson(dataLines.join("\n"))
+              if (parsed === undefined) continue
+              const event = normalizeTimelineEvent(parsed)
+              if (event !== undefined) broadcast("session", event)
+            }
+          }
+        } catch {
+          // 断线/主服务重启/主动 abort 都按退避重连处理，不向浏览器伪造成功事件。
+        } finally {
+          if (upstreamAbort === controller) upstreamAbort = undefined
+        }
+        if (closed || !mainServerOnline) break
+        await sleep(1_000)
+      }
+      upstreamRunning = false
+    }
+    void run().finally(() => {
+      upstreamRunning = false
+      if (!closed && mainServerOnline) {
+        upstreamRetryTimer = setTimeout(() => {
+          upstreamRetryTimer = undefined
+          startUpstreamEvents()
+        }, 1_000)
+      }
+    })
+  }
+
+  const stopUpstreamEvents = () => {
+    if (upstreamRetryTimer !== undefined) {
+      clearTimeout(upstreamRetryTimer)
+      upstreamRetryTimer = undefined
+    }
+    upstreamAbort?.abort()
+    upstreamAbort = undefined
+  }
+
   const refreshMain = async (broadcastChange = true) => {
     const previous = mainServerOnline
     const probe = await probeMainServer(options.stateDirectory)
     mainServerOnline = probe.online
     mainServerReason = probe.reason
     writeState("ready")
+    if (mainServerOnline) startUpstreamEvents()
+    else stopUpstreamEvents()
     if (broadcastChange && previous !== mainServerOnline) {
       db.service.appendEvent({
         projectDirectory: "",
@@ -439,6 +584,223 @@ export async function startWorkloopServiceServer(
       sendJson(response, 200, { projects: await discoverProjects(db) })
       return
     }
+    if (method === "GET" && path === "/api/session/list") {
+      const directory = urlObj.searchParams.get("directory") ?? ""
+      if (!directory) return sendJson(response, 400, { ok: false, message: "缺少 directory" })
+      if (!(await isDiscoveredProject(directory)))
+        return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
+      if (!mainServerOnline)
+        return sendJson(response, 503, { ok: false, message: "主 opencode 服务离线，无法读取会话列表" })
+      const query = new URLSearchParams({
+        "location[directory]": directory,
+        directory,
+        limit: "100",
+        order: "desc",
+      })
+      const [listed, activeResult] = await Promise.all([
+        mainFetchJson(`/api/session?${query.toString()}`),
+        mainFetchJson("/api/session/active"),
+      ])
+      if (!listed.ok) return sendJson(response, listed.status, { ok: false, message: listed.message })
+      const payload = listed.data
+      const rawSessions =
+        payload !== null && typeof payload === "object" && Array.isArray((payload as { data?: unknown }).data)
+          ? ((payload as { data: unknown[] }).data)
+          : []
+      const activeIDs = new Set<string>()
+      if (activeResult.ok && activeResult.data !== null && typeof activeResult.data === "object") {
+        const data = (activeResult.data as { data?: unknown }).data
+        if (data !== null && typeof data === "object") for (const id of Object.keys(data as Record<string, unknown>)) activeIDs.add(id)
+      }
+      const store = createWorkloopStore(db.storage, directory)
+      const tasks = await Effect.runPromise(store.list())
+      const taskBySession = new Map<string, { code: string; title: string; status: string }>()
+      for (const task of tasks) {
+        if (task.sessionID !== undefined)
+          taskBySession.set(task.sessionID, { code: task.code, title: task.title, status: task.status })
+      }
+      const normalizeSession = (raw: unknown, kind: "worker" | "root") => {
+        if (raw === null || typeof raw !== "object") return undefined
+        const session = raw as Record<string, unknown>
+        if (typeof session.id !== "string") return undefined
+        const location = session.location
+        const locDir =
+          location !== null && typeof location === "object"
+            ? (location as { directory?: unknown }).directory
+            : undefined
+        if (typeof locDir === "string" && locDir.replace(/[\\/]+$/, "") !== directory.replace(/[\\/]+$/, ""))
+          return undefined
+        const time = session.time !== null && typeof session.time === "object" ? (session.time as Record<string, unknown>) : {}
+        const metadata = session.metadata !== null && typeof session.metadata === "object" ? (session.metadata as Record<string, unknown>) : {}
+        const model =
+          session.model !== null && typeof session.model === "object"
+            ? (session.model as { providerID?: unknown; id?: unknown; variant?: unknown })
+            : undefined
+        const task = taskBySession.get(session.id)
+        return {
+          id: session.id,
+          kind,
+          title: typeof session.title === "string" ? session.title : "",
+          active: activeIDs.has(session.id),
+          ...(typeof session.parentID === "string" ? { parentID: session.parentID } : {}),
+          ...(typeof session.agent === "string" ? { agent: session.agent } : {}),
+          ...(model !== undefined && typeof model.providerID === "string" && typeof model.id === "string"
+            ? {
+                model: `${model.providerID}/${model.id}${
+                  typeof model.variant === "string" && model.variant !== "default" ? `#${model.variant}` : ""
+                }`,
+              }
+            : {}),
+          updatedAt: typeof time.updated === "number" ? time.updated : 0,
+          createdAt: typeof time.created === "number" ? time.created : 0,
+          ...(typeof metadata.source === "string" ? { source: metadata.source } : {}),
+          ...(task === undefined ? {} : { taskCode: task.code, taskTitle: task.title, taskStatus: task.status }),
+        }
+      }
+      const sessions = rawSessions
+        .map((item) => {
+          if (item === null || typeof item !== "object") return undefined
+          const session = item as Record<string, unknown>
+          const metadata = session.metadata !== null && typeof session.metadata === "object" ? (session.metadata as Record<string, unknown>) : {}
+          const isWorker = metadata.source === WORKLOOP_SESSION_SOURCE
+          if (!isWorker && typeof session.parentID === "string") return undefined
+          const time = session.time !== null && typeof session.time === "object" ? (session.time as Record<string, unknown>) : {}
+          if (time.archived !== undefined) return undefined
+          return normalizeSession(session, isWorker ? "worker" : "root")
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== undefined)
+      const workers = sessions.filter((item) => item.kind === "worker").slice(0, 20)
+      const roots = sessions.filter((item) => item.kind === "root").slice(0, 20)
+      sendJson(response, 200, { ok: true, mainServerOnline: true, sessions: [...workers, ...roots] })
+      return
+    }
+    if (method === "GET" && path === "/api/session/timeline") {
+      const directory = urlObj.searchParams.get("directory") ?? ""
+      const sessionID = urlObj.searchParams.get("sessionID") ?? ""
+      if (!directory || !sessionID) return sendJson(response, 400, { ok: false, message: "缺少 directory/sessionID" })
+      if (!(await isDiscoveredProject(directory)))
+        return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
+      if (!mainServerOnline)
+        return sendJson(response, 503, { ok: false, message: "主 opencode 服务离线，无法读取会话时间线" })
+      if (!(await sessionBelongsToDirectory(sessionID, directory)))
+        return sendJson(response, 404, { ok: false, message: "会话不存在或不属于当前项目" })
+      const limitRaw = Number(urlObj.searchParams.get("limit") ?? "40")
+      const limit = Math.max(1, Math.min(100, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 40))
+      const cursor = urlObj.searchParams.get("cursor")
+      const messageQuery = new URLSearchParams({ limit: String(limit), order: "desc" })
+      if (cursor !== null && cursor !== "") messageQuery.set("cursor", cursor)
+      const [messagesResult, sessionResult, activeResult] = await Promise.all([
+        mainFetchJson(`/api/session/${encodeURIComponent(sessionID)}/message?${messageQuery.toString()}`),
+        mainFetchJson(`/api/session/${encodeURIComponent(sessionID)}`),
+        mainFetchJson("/api/session/active"),
+      ])
+      if (!messagesResult.ok) return sendJson(response, messagesResult.status, { ok: false, message: messagesResult.message })
+      const payload = messagesResult.data
+      const rawMessages =
+        payload !== null && typeof payload === "object" && Array.isArray((payload as { data?: unknown }).data)
+          ? ((payload as { data: unknown[] }).data)
+          : []
+      const cursorValue =
+        payload !== null && typeof payload === "object" && (payload as { cursor?: unknown }).cursor !== null && typeof (payload as { cursor?: unknown }).cursor === "object"
+          ? ((payload as { cursor: { previous?: unknown; next?: unknown } }).cursor)
+          : {}
+      const messages = normalizeTimelineMessages(rawMessages).reverse()
+      const info =
+        sessionResult.ok &&
+        sessionResult.data !== null &&
+        typeof sessionResult.data === "object" &&
+        "data" in sessionResult.data
+          ? ((sessionResult.data as { data?: Record<string, unknown> }).data ?? {})
+          : {}
+      const active =
+        activeResult.ok &&
+        activeResult.data !== null &&
+        typeof activeResult.data === "object" &&
+        (activeResult.data as { data?: unknown }).data !== null &&
+        typeof (activeResult.data as { data?: unknown }).data === "object" &&
+        sessionID in ((activeResult.data as { data: Record<string, unknown> }).data)
+      const model =
+        info.model !== null && typeof info.model === "object"
+          ? (info.model as { providerID?: unknown; id?: unknown; variant?: unknown })
+          : undefined
+      sendJson(response, 200, {
+        ok: true,
+        session: {
+          id: sessionID,
+          title: typeof info.title === "string" ? info.title : "",
+          active,
+          ...(typeof info.agent === "string" ? { agent: info.agent } : {}),
+          ...(model !== undefined && typeof model.providerID === "string" && typeof model.id === "string"
+            ? {
+                model: `${model.providerID}/${model.id}${
+                  typeof model.variant === "string" && model.variant !== "default" ? `#${model.variant}` : ""
+                }`,
+              }
+            : {}),
+          updatedAt:
+            info.time !== null && typeof info.time === "object" && typeof (info.time as { updated?: unknown }).updated === "number"
+              ? (info.time as { updated: number }).updated
+              : 0,
+        },
+        messages,
+        cursor: {
+          ...(typeof cursorValue.previous === "string" ? { previous: cursorValue.previous } : {}),
+          ...(typeof cursorValue.next === "string" ? { next: cursorValue.next } : {}),
+        },
+        hasMore: typeof cursorValue.next === "string",
+      })
+      return
+    }
+    if (method === "POST" && path === "/api/session/raw") {
+      if (!requireWriteAuth(request, response)) return
+      if (!mainServerOnline) return sendJson(response, 503, { ok: false, message: "主 opencode 服务离线，无法读取原文" })
+      const body = safeParseJson((await readBody(request)) ?? "")
+      if (body === null || typeof body !== "object") return sendJson(response, 400, { ok: false, message: "非法 JSON" })
+      const input = body as Record<string, unknown>
+      const directory = typeof input.directory === "string" ? input.directory : ""
+      const sessionID = typeof input.sessionID === "string" ? input.sessionID : ""
+      const messageID = typeof input.messageID === "string" ? input.messageID : ""
+      if (!directory || !sessionID || !messageID)
+        return sendJson(response, 400, { ok: false, message: "需要 directory/sessionID/messageID" })
+      if (!(await isDiscoveredProject(directory)))
+        return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
+      if (!(await sessionBelongsToDirectory(sessionID, directory)))
+        return sendJson(response, 404, { ok: false, message: "会话不存在或不属于当前项目" })
+      const raw = await mainFetchJson(
+        `/api/session/${encodeURIComponent(sessionID)}/message/${encodeURIComponent(messageID)}`,
+      )
+      if (!raw.ok) {
+        db.service.appendAudit({
+          projectDirectory: directory,
+          actor: "web",
+          action: "session.raw_view",
+          target: messageID,
+          result: "rejected",
+          detail: { message: raw.message },
+        })
+        return sendJson(response, raw.status, { ok: false, message: raw.message })
+      }
+      db.service.appendAudit({
+        projectDirectory: directory,
+        actor: "web",
+        action: "session.raw_view",
+        target: messageID,
+        result: "ok",
+        detail: { sessionID },
+      })
+      const rawPayload =
+        raw.data !== null &&
+        typeof raw.data === "object" &&
+        "data" in raw.data
+          ? (raw.data as { data?: unknown }).data
+          : raw.data
+      sendJson(response, 200, {
+        ok: true,
+        message: rawPayload,
+        notice: "本机原文查看：未做截断/脱敏，仅在本机查看，请勿复制敏感信息。",
+      })
+      return
+    }
     if (method === "GET" && path === "/api/snapshot") {
       const directory = urlObj.searchParams.get("directory") ?? ""
       if (!directory) return sendJson(response, 400, { ok: false, message: "缺少 directory" })
@@ -563,16 +925,26 @@ export async function startWorkloopServiceServer(
     }
     if (method === "GET" && path === "/api/stream") {
       const directory = urlObj.searchParams.get("directory") ?? undefined
+      const sessionID = urlObj.searchParams.get("sessionID") ?? undefined
       response.writeHead(200, {
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-cache, no-transform",
         connection: "keep-alive",
         "x-content-type-options": "nosniff",
       })
-      const client: SseClient = { response, ...(directory === undefined ? {} : { directory }) }
+      const client: SseClient = {
+        response,
+        ...(directory === undefined ? {} : { directory }),
+        ...(sessionID === undefined || sessionID === "" ? {} : { sessionID }),
+      }
       clients.add(client)
       response.write(
-        `event: hello\ndata: ${JSON.stringify({ version: options.version, mainServerOnline, now: Date.now() })}\n\n`,
+        `event: hello\ndata: ${JSON.stringify({
+          version: options.version,
+          mainServerOnline,
+          now: Date.now(),
+          ...(client.sessionID === undefined ? {} : { sessionID: client.sessionID }),
+        })}\n\n`,
       )
       const keepalive = setInterval(() => {
         try {
@@ -759,6 +1131,7 @@ export async function startWorkloopServiceServer(
     clearInterval(collectorTimer)
     clearInterval(probeTimer)
     clearInterval(pruneTimer)
+    stopUpstreamEvents()
     for (const client of clients) {
       try {
         client.response.end()

@@ -73,6 +73,26 @@ textarea.editor { width:100%; min-height:300px; resize:vertical; font:12px/1.5 u
 .chart { width:100%; height:140px; background:#0c1014; border:1px solid var(--border); border-radius:6px; }
 .split { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
 @media (max-width: 900px) { .split { grid-template-columns:1fr; } }
+.session-toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:8px; }
+.timeline-wrap { max-height:68vh; overflow:auto; border:1px solid var(--border); border-radius:6px; background:#0b0f13; padding:8px; }
+.msg { border:1px solid #26313d; border-radius:6px; margin-bottom:8px; padding:8px; background:#111820; }
+.msg.user { border-color:#2b5a83; } .msg.assistant { border-color:#2f4f3b; } .msg.system { border-color:#4a445a; } .msg.tool { border-color:#4b4028; }
+.msg-head { display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-size:12px; color:var(--muted); margin-bottom:4px; }
+.msg-head b { color:var(--text); }
+.msg pre { margin:4px 0; white-space:pre-wrap; word-break:break-word; font:12px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+.msg pre.collapsed { max-height:160px; overflow:hidden; position:relative; mask-image:linear-gradient(to bottom, #000 70%, transparent); }
+.msg pre.expanded { max-height:none; }
+.msg .reasoning { color:#a9b8c9; border-left:2px solid #334; padding-left:8px; }
+.msg .msg-error { color:#ffb4ae; }
+.msg-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+.msg-actions button { font-size:11px; padding:2px 6px; }
+details.tool-call { border:1px solid #303b48; border-radius:5px; margin:5px 0; padding:4px 6px; background:#0e151c; }
+details.tool-call summary { cursor:pointer; color:#cfe6ff; white-space:pre-wrap; word-break:break-word; }
+details.tool-call .tool-body { margin-top:5px; }
+details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; border:1px solid var(--border); border-radius:4px; padding:6px; }
+.live-box { border:1px dashed #5a6b7d; border-radius:6px; padding:6px 8px; margin-top:8px; background:#0e141a; }
+.live-box pre { white-space:pre-wrap; word-break:break-word; margin:3px 0; }
+.paused-banner { margin-bottom:6px; padding:5px 8px; border:1px solid #7d6a2c; border-radius:5px; color:#f2cc60; background:#2a2415; font-size:12px; }
 </style>
 </head>
 <body>
@@ -86,6 +106,7 @@ textarea.editor { width:100%; min-height:300px; resize:vertical; font:12px/1.5 u
 </header>
 <nav class="tabs" id="tabs">
   <button data-tab="dag" class="active">DAG 总览</button>
+  <button data-tab="sessions">实时会话</button>
   <button data-tab="autonomy">自主循环</button>
   <button data-tab="events">事件与心跳</button>
   <button data-tab="approvals">审批与通知</button>
@@ -105,7 +126,10 @@ textarea.editor { width:100%; min-height:300px; resize:vertical; font:12px/1.5 u
     projects: [], directory: "", tab: "dag", snapshot: null, detail: null, health: null,
     observability: null, config: null, evaluations: [], selectedEvaluation: null,
     search: "", statusFilter: "all", zoom: 1, panX: 0, panY: 0, stream: null,
-    configDraft: { loopProject: null, pipeline: null }, reloadTimer: null, loading: false
+    configDraft: { loopProject: null, pipeline: null }, reloadTimer: null, loading: false,
+    sessions: [], sessionID: "", session: null, sessionStream: null, sessionReloadTimer: null,
+    timeline: { messages: [], cursor: {}, hasMore: false, loading: false, loaded: false },
+    autoScroll: true, pausedScroll: false, expanded: {}, live: {}, liveOrder: []
   };
   var $ = function (id) { return document.getElementById(id); };
   function esc(v) {
@@ -235,6 +259,274 @@ textarea.editor { width:100%; min-height:300px; resize:vertical; font:12px/1.5 u
         if (data.mainServerOnline !== undefined && state.health) state.health.mainServer.online = data.mainServerOnline;
       }
     }).catch(function () {});
+  }
+  function resetSessionState() {
+    if (state.sessionStream) { state.sessionStream.close(); state.sessionStream = null; }
+    if (state.sessionReloadTimer) { clearTimeout(state.sessionReloadTimer); state.sessionReloadTimer = null; }
+    state.sessions = []; state.sessionID = ""; state.session = null;
+    state.timeline = { messages: [], cursor: {}, hasMore: false, loading: false, loaded: false };
+    state.live = {}; state.liveOrder = []; state.expanded = {};
+  }
+  function loadSessionList() {
+    if (!state.directory) { state.sessions = []; return Promise.resolve(); }
+    return api("/api/session/list?directory=" + encodeURIComponent(state.directory)).then(function (data) {
+      if (data && data.ok) {
+        state.sessions = data.sessions || [];
+        var exists = state.sessions.some(function (s) { return s.id === state.sessionID; });
+        if (!state.sessionID || !exists) {
+          var preferred = state.sessions.filter(function (s) { return s.kind === "worker" && s.active; })[0] ||
+            state.sessions.filter(function (s) { return s.active; })[0] || state.sessions[0];
+          state.sessionID = preferred ? preferred.id : "";
+          state.timeline = { messages: [], cursor: {}, hasMore: false, loading: false, loaded: false };
+          state.live = {}; state.liveOrder = [];
+        }
+      } else if (data && data.message) {
+        state.sessions = [];
+        toast(data.message, "err");
+      }
+    }).catch(function () { state.sessions = []; });
+  }
+  function connectSessionStream() {
+    if (state.sessionStream) { state.sessionStream.close(); state.sessionStream = null; }
+    if (!state.sessionID) return;
+    var es = new EventSource("/api/stream?sessionID=" + encodeURIComponent(state.sessionID));
+    state.sessionStream = es;
+    es.addEventListener("session", function (ev) {
+      var data;
+      try { data = JSON.parse(ev.data); } catch (e) { return; }
+      if (!data || data.sessionID !== state.sessionID) return;
+      handleSessionEvent(data);
+    });
+    es.addEventListener("hello", function (ev) {
+      try {
+        var d = JSON.parse(ev.data);
+        if (state.health && d.mainServerOnline !== undefined) { state.health.mainServer.online = d.mainServerOnline; setReadonlyBanner(); }
+      } catch (e) {}
+    });
+  }
+  function liveKey(event) {
+    var kind = event.type.indexOf("reasoning") >= 0 ? "reasoning" : event.type.indexOf("tool.input") >= 0 ? "tool-input" : "text";
+    return kind + ":" + (event.assistantMessageID || event.messageID || "?") + ":" + (event.toolID || event.ordinal || "0");
+  }
+  function handleSessionEvent(event) {
+    var type = event.type || "";
+    var isDelta = type === "session.text.delta" || type === "session.reasoning.delta" ||
+      type === "session.tool.input.delta" || type === "session.compaction.delta";
+    if (isDelta) {
+      var key = liveKey(event);
+      if (!state.live[key]) {
+        state.live[key] = {
+          kind: type.indexOf("reasoning") >= 0 ? "推理流" : type.indexOf("tool.input") >= 0 ? ("工具输入流 " + (event.toolID || "")) : type.indexOf("compaction") >= 0 ? "压缩流" : "输出流",
+          sessionID: event.sessionID, messageID: event.assistantMessageID || event.messageID, text: ""
+        };
+        state.liveOrder.push(key);
+      }
+      state.live[key].text += event.delta || "";
+      if (state.live[key].text.length > 12000) state.live[key].text = state.live[key].text.slice(-12000);
+      updateLiveBox();
+      scrollTimelineToBottom();
+      return;
+    }
+    if (type === "session.text.ended" || type === "session.reasoning.ended" ||
+      type === "session.tool.input.ended" || type === "session.tool.called" ||
+      type === "session.tool.progress" || type === "session.tool.success" || type === "session.tool.failed" ||
+      type === "session.step.ended" || type === "session.step.failed" ||
+      type === "session.execution.started" || type === "session.execution.succeeded" ||
+      type === "session.execution.failed" || type === "session.execution.interrupted" ||
+      type === "session.inbox.delivered" || type === "session.shell.started" || type === "session.shell.ended" ||
+      type === "session.compaction.ended" || type === "session.compaction.failed" ||
+      type === "session.retry.scheduled" || type === "session.created" || type === "session.renamed") {
+      if (type === "session.execution.started" || type === "session.execution.succeeded" ||
+        type === "session.execution.failed" || type === "session.execution.interrupted") {
+        if (state.session) state.session.active = type === "session.execution.started";
+      }
+      clearTimeout(state.sessionReloadTimer);
+      state.sessionReloadTimer = setTimeout(function () { state.sessionReloadTimer = null; loadTimeline(true); }, 220);
+      return;
+    }
+    if (type === "session.text.started" || type === "session.reasoning.started" || type === "session.tool.input.started") {
+      var k = liveKey(event);
+      if (!state.live[k]) {
+        state.live[k] = {
+          kind: type.indexOf("reasoning") >= 0 ? "推理流" : type.indexOf("tool.input") >= 0 ? ("工具输入流 " + (event.name || event.toolID || "")) : "输出流",
+          sessionID: event.sessionID, messageID: event.assistantMessageID || event.messageID, text: ""
+        };
+        state.liveOrder.push(k);
+      }
+      updateLiveBox();
+    }
+  }
+  function updateLiveBox() {
+    var box = $("live-box");
+    if (!box) return;
+    var keys = state.liveOrder;
+    if (!keys.length) { box.style.display = "none"; box.innerHTML = ""; return; }
+    box.style.display = "block";
+    box.innerHTML = '<div class="small muted">实时流（增量，完成后合并进时间线）</div>' + keys.map(function (k) {
+      var item = state.live[k];
+      return '<div><span class="small muted">' + esc(item.kind) + '</span><pre>' + esc(item.text) + '</pre></div>';
+    }).join("");
+  }
+  function scrollTimelineToBottom() {
+    if (!state.autoScroll || state.pausedScroll) return;
+    var wrap = $("timeline-wrap");
+    if (wrap) wrap.scrollTop = wrap.scrollHeight;
+  }
+  function loadTimeline(quiet, olderCursor) {
+    if (!state.directory || !state.sessionID) { state.timeline = { messages: [], cursor: {}, hasMore: false, loading: false, loaded: true }; return Promise.resolve(); }
+    var url = "/api/session/timeline?directory=" + encodeURIComponent(state.directory) +
+      "&sessionID=" + encodeURIComponent(state.sessionID) + "&limit=40" +
+      (olderCursor ? "&cursor=" + encodeURIComponent(olderCursor) : "");
+    if (!quiet || olderCursor) state.timeline.loading = true;
+    return api(url).then(function (data) {
+      state.timeline.loading = false;
+      if (!data || !data.ok) {
+        state.timeline.loaded = true;
+        if (data && data.message && !olderCursor) toast(data.message, "err");
+        renderSessions();
+        return;
+      }
+      state.session = data.session || state.session;
+      if (olderCursor) {
+        var existing = state.timeline.messages || [];
+        var seen = {};
+        existing.forEach(function (m) { seen[m.id] = true; });
+        var older = (data.messages || []).filter(function (m) { return !seen[m.id]; });
+        state.timeline.messages = older.concat(existing);
+        state.timeline.cursor = data.cursor || {};
+        state.timeline.hasMore = data.hasMore === true;
+      } else {
+        state.timeline.messages = data.messages || [];
+        state.timeline.cursor = data.cursor || {};
+        state.timeline.hasMore = data.hasMore === true;
+        state.timeline.loaded = true;
+        state.live = {}; state.liveOrder = [];
+      }
+      renderSessions();
+    }).catch(function () {
+      state.timeline.loading = false;
+      state.timeline.loaded = true;
+      renderSessions();
+    });
+  }
+  function renderSessions() {
+    var mainArea = $("main-area");
+    if (!mainArea) return;
+    if (!state.health || !state.health.mainServer || state.health.mainServer.online === false) {
+      mainArea.innerHTML = '<div class="card"><h2>实时会话</h2><div class="banner" style="display:block">主 opencode 服务离线或尚未探测完成，无法读取会话与实时输出；恢复在线后会自动重新连接。</div></div>';
+      return;
+    }
+    if (!state.sessions.length) {
+      mainArea.innerHTML = '<div class="card"><h2>实时会话</h2><div class="muted small">尚未发现 workloop worker 或最近活跃根会话。</div></div>';
+      return;
+    }
+    var workers = state.sessions.filter(function (s) { return s.kind === "worker"; });
+    var roots = state.sessions.filter(function (s) { return s.kind !== "worker"; });
+    function opt(s) {
+      var label = (s.kind === "worker" ? "[worker] " : "[root] ") + (s.active ? "● " : "○ ") + (s.title || s.id) +
+        (s.taskCode ? " · " + s.taskCode + " " + (s.taskStatus || "") : "") + " · " + s.id.slice(-8);
+      return '<option value="' + esc(s.id) + '"' + (s.id === state.sessionID ? " selected" : "") + '>' + esc(label) + '</option>';
+    }
+    var selectHtml = '<option value="">选择会话…</option>' +
+      '<optgroup label="Workloop workers">' + workers.map(opt).join("") + '</optgroup>' +
+      '<optgroup label="最近活跃根会话">' + roots.map(opt).join("") + '</optgroup>';
+    var meta = state.session ? ('<span class="badge ' + (state.session.active ? "warn" : "") + '">' + esc(state.session.active ? "运行中" : "空闲") + '</span> ' +
+      '<span class="small muted">' + esc((state.session.agent || "—") + " · " + (state.session.model || "—")) + '</span>') : "";
+    var msgs = state.timeline.messages || [];
+    var listHtml = msgs.map(renderTimelineMessage).join("") || '<div class="muted small">该会话暂无消息。</div>';
+    var liveHtml = '<div id="live-box" class="live-box" style="' + (state.liveOrder.length ? "display:block" : "display:none") + '">' +
+      state.liveOrder.map(function (k) { var item = state.live[k]; return '<div><span class="small muted">' + esc(item.kind) + '</span><pre>' + esc(item.text) + '</pre></div>'; }).join("") + '</div>';
+    var pausedHtml = state.pausedScroll ? '<div class="paused-banner">自动滚动已暂停（可手动滚动查看历史）；点击“继续自动滚动”恢复。</div>' : "";
+    mainArea.innerHTML = '<div class="card"><div class="session-toolbar">' +
+      '<label class="small muted">会话 <select id="session-select">' + selectHtml + '</select></label>' + meta +
+      '<button id="session-refresh">刷新</button>' +
+      '<label class="small"><input type="checkbox" id="auto-scroll"' + (state.autoScroll ? " checked" : "") + '> 自动滚动</label>' +
+      '<button id="pause-scroll">' + (state.pausedScroll ? "继续自动滚动" : "暂停滚动") + '</button>' +
+      '<span class="small muted">' + msgs.length + ' 条消息' + (state.timeline.hasMore ? ' · 可加载更早' : '') + '</span>' +
+      '</div>' + pausedHtml +
+      '<div id="timeline-wrap" class="timeline-wrap">' +
+      (state.timeline.hasMore ? '<div class="toolbar"><button id="load-older" data-write>' + (state.timeline.loading ? "加载中…" : "加载更早消息") + '</button></div>' : "") +
+      listHtml + liveHtml + '</div></div>';
+    bindSessions();
+    scrollTimelineToBottom();
+  }
+  function renderCollapsible(text, kind, key, title) {
+    if (!text) return "";
+    var expanded = state.expanded[key] === true;
+    var longText = text.length > 700;
+    var cls = longText ? ("collapsed" + (expanded ? " expanded" : "")) : "";
+    return '<div class="small muted">' + esc(title) + '</div><pre class="' + cls + '" data-expand-key="' + esc(key) + '">' + esc(text) + '</pre>' +
+      (longText ? '<div class="msg-actions"><button data-toggle-expand="' + esc(key) + '">' + (expanded ? "收起" : "展开完整文本") + '</button></div>' : "");
+  }
+  function renderTimelineMessage(m) {
+    var cls = m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : m.role === "tool" ? "tool" : "system";
+    var label = m.role === "user" ? "用户" : m.role === "assistant" ? "助手" : m.role === "tool" ? "工具" : "系统";
+    var head = '<div class="msg-head"><b>' + esc(label) + '</b><span class="tag">' + esc(m.type || m.rawType || "") + '</span>' +
+      (m.agent ? '<span>' + esc(m.agent) + '</span>' : "") + (m.model ? '<span>' + esc(m.model) + '</span>' : "") +
+      (m.at ? '<span>' + esc(fmtTime(m.at)) + '</span>' : "") + (m.status ? '<span class="tag">' + esc(m.status) + '</span>' : "") +
+      (m.truncated ? '<span class="tag">已截断</span>' : "") + '</div>';
+    var body = "";
+    if (m.text) body += renderCollapsible(m.text, "text", m.id + ":text", "文本");
+    if (m.reasoning) body += '<div class="reasoning">' + renderCollapsible(m.reasoning, "reasoning", m.id + ":reasoning", "推理") + '</div>';
+    if (m.error) body += '<pre class="msg-error">' + esc(m.error) + '</pre>';
+    if (m.tools && m.tools.length) {
+      body += m.tools.map(function (t) {
+        var detail = "";
+        if (t.input) detail += '<div class="small muted">输入</div><pre>' + esc(t.input) + '</pre>';
+        if (t.output) detail += '<div class="small muted">输出</div><pre>' + esc(t.output) + '</pre>';
+        if (t.error) detail += '<div class="small muted">错误</div><pre class="msg-error">' + esc(t.error) + '</pre>';
+        if (!detail) detail = '<div class="small muted">暂无详情</div>';
+        return '<details class="tool-call"><summary>' + esc(t.summary) + (t.truncated ? ' <span class="tag">已截断</span>' : '') + '</summary>' +
+          '<div class="tool-body">' + detail + '</div></details>';
+      }).join("");
+    }
+    var actions = '<div class="msg-actions"><button data-raw-message="' + esc(m.id) + '">本机查看原文（需确认）</button></div>';
+    return '<div class="msg ' + cls + '">' + head + body + actions + '</div>';
+  }
+  function bindSessions() {
+    var select = $("session-select");
+    if (select) select.onchange = function () {
+      state.sessionID = select.value;
+      state.timeline = { messages: [], cursor: {}, hasMore: false, loading: false, loaded: false };
+      state.live = {}; state.liveOrder = []; state.expanded = {};
+      connectSessionStream();
+      if (state.sessionID) loadTimeline(false);
+      else renderSessions();
+    };
+    var refresh = $("session-refresh"); if (refresh) refresh.onclick = function () { loadSessionList().then(function () { return loadTimeline(false); }); };
+    var auto = $("auto-scroll"); if (auto) auto.onchange = function () { state.autoScroll = auto.checked; if (auto.checked) { state.pausedScroll = false; scrollTimelineToBottom(); renderSessions(); } };
+    var pause = $("pause-scroll"); if (pause) pause.onclick = function () { state.pausedScroll = !state.pausedScroll; renderSessions(); };
+    var older = $("load-older"); if (older) older.onclick = function () { if (state.timeline.cursor && state.timeline.cursor.next) loadTimeline(true, state.timeline.cursor.next); };
+    Array.prototype.forEach.call(document.querySelectorAll("[data-toggle-expand]"), function (btn) {
+      btn.onclick = function () {
+        var key = btn.getAttribute("data-toggle-expand");
+        state.expanded[key] = !state.expanded[key];
+        renderSessions();
+      };
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-raw-message]"), function (btn) {
+      btn.onclick = function () { openRawMessage(btn.getAttribute("data-raw-message")); };
+    });
+    var wrap = $("timeline-wrap");
+    if (wrap) wrap.addEventListener("scroll", function () {
+      var nearBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 40;
+      if (nearBottom && state.pausedScroll) { state.pausedScroll = false; }
+    });
+  }
+  function openRawMessage(messageID) {
+    if (!window.confirm("确认在本机查看该消息的未脱敏原文吗？原文可能包含敏感信息，仅限本机查看。")) return;
+    fetch("/api/session/raw", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-wl-csrf": CSRF },
+      body: JSON.stringify({ directory: state.directory, sessionID: state.sessionID, messageID: messageID })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, json: j }; }); }).then(function (res) {
+      if (!res.ok || !res.json || !res.json.ok) { toast((res.json && res.json.message) || "读取原文失败", "err"); return; }
+      openDialog('<h3>本机原文查看 · ' + esc(messageID) + '</h3>' +
+        '<div class="banner" style="display:block">' + esc(res.json.notice || "未脱敏原文，仅本机查看") + '</div>' +
+        '<pre class="log" style="max-height:60vh">' + esc(JSON.stringify(res.json.message, null, 2)) + '</pre>' +
+        '<div class="row"><button id="raw-close">关闭</button></div>');
+      var close = $("raw-close"); if (close) close.onclick = closeDialog;
+    }).catch(function (e) { toast("读取原文失败: " + e, "err"); });
   }
   function loadDetail(code) {
     if (!state.directory || !code) { state.detail = null; return Promise.resolve(); }
@@ -600,6 +892,14 @@ textarea.editor { width:100%; min-height:300px; resize:vertical; font:12px/1.5 u
       editor("loop-project.toml", "loopProject", state.config.loopProject) +
       editor("pipeline.toml", "pipeline", state.config.pipeline);
   }
+  function enterSessionsTab() {
+    if (!state.directory) { renderSessions(); return; }
+    return loadSessionList().then(function () {
+      if (!state.sessionID) { renderSessions(); return; }
+      connectSessionStream();
+      return loadTimeline(false);
+    }).catch(function () { renderSessions(); });
+  }
   function render() {
     setReadonlyBanner();
     var tabs = document.querySelectorAll("#tabs button");
@@ -609,6 +909,7 @@ textarea.editor { width:100%; min-height:300px; resize:vertical; font:12px/1.5 u
       return;
     }
     if (state.tab === "dag") { renderDag(); return; }
+    if (state.tab === "sessions") { renderSessions(); return; }
     if (state.tab === "autonomy") {
       $("main-area").innerHTML = renderAutonomy();
       bindAutonomy();
@@ -669,16 +970,43 @@ textarea.editor { width:100%; min-height:300px; resize:vertical; font:12px/1.5 u
   $("project-select").addEventListener("change", function (e) {
     state.directory = e.target.value; state.selected = null; state.detail = null; state.config = null;
     state.configDraft.loopProject = null; state.configDraft.pipeline = null; state.search = ""; state.statusFilter = "all";
-    connectStream(); reloadAll();
+    resetSessionState();
+    connectStream(); reloadAll().then(function () { if (state.tab === "sessions") enterSessionsTab(); });
   });
-  $("btn-refresh").addEventListener("click", function () { reloadAll(true); });
+  $("btn-refresh").addEventListener("click", function () {
+    if (state.tab === "sessions") loadSessionList().then(function () { return loadTimeline(false); });
+    else reloadAll(true);
+  });
   $("btn-new-task").addEventListener("click", openNewTaskDialog);
   Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) {
-    b.addEventListener("click", function () { state.tab = b.getAttribute("data-tab"); if (state.tab === "config") loadConfig(false).then(render); else render(); });
+    b.addEventListener("click", function () {
+      var next = b.getAttribute("data-tab");
+      state.tab = next;
+      if (next !== "sessions" && state.sessionStream) { state.sessionStream.close(); state.sessionStream = null; }
+      if (state.tab === "config") loadConfig(false).then(render);
+      else if (state.tab === "sessions") enterSessionsTab();
+      else render();
+    });
   });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeDialog(); });
   loadProjects().then(function () { return reloadAll(); });
-  setInterval(function () { if (!document.hidden && state.tab !== "config") reloadAll(true); }, 5000);
+  setInterval(function () {
+    if (document.hidden) return;
+    if (state.tab === "sessions") {
+      api("/api/health").then(function (h) {
+        if (!h || !h.ok) return;
+        var wasOnline = state.health && state.health.mainServer && state.health.mainServer.online;
+        state.health = h;
+        setReadonlyBanner();
+        var online = h.mainServer && h.mainServer.online;
+        if (online && !state.sessionStream && state.sessionID) connectSessionStream();
+        if (online && !state.timeline.loaded && state.sessionID) loadTimeline(false);
+        if (online && !state.sessionID && wasOnline !== true) enterSessionsTab();
+      }).catch(function () {});
+      return;
+    }
+    if (state.tab !== "config") reloadAll(true);
+  }, 5000);
 })();
 </script>
 </body>

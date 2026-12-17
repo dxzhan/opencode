@@ -32,7 +32,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs"
-import { join, resolve, sep } from "node:path"
+import { basename, join, resolve, sep } from "node:path"
 import { Effect, Result } from "effect"
 
 /**
@@ -586,6 +586,54 @@ export function listEvaluationReports(dataDirectory: string) {
       }
     })
   return entries.sort((a, b) => b.generatedAt - a.generatedAt).slice(0, 100)
+}
+
+/**
+ * 读取单个评估报告（供 TUI RPC 复用）：限制单层报告目录名、拒绝符号链接与目录逃逸，
+ * 只读 `evaluation-report.json/.md`；失败显式返回 ok=false，不伪装空报告。
+ */
+export function readEvaluationReport(
+  dataDirectory: string,
+  name: string,
+):
+  | { readonly ok: true; readonly name: string; readonly json: unknown; readonly markdown: string | null }
+  | { readonly ok: false; readonly message: string } {
+  if (!name || basename(name) !== name) return { ok: false, message: "非法报告名" }
+  const root = evaluationsDirectory(dataDirectory)
+  const dir = join(root, name)
+  const dirStat = (() => {
+    try {
+      return lstatSync(dir)
+    } catch {
+      return undefined
+    }
+  })()
+  if (dirStat === undefined) return { ok: false, message: "报告不存在" }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return { ok: false, message: "非法报告目录" }
+  const rootReal = existsSync(root) ? realpathSync(root) : undefined
+  const dirReal = realpathSync(dir)
+  if (rootReal === undefined || dirReal === rootReal || !dirReal.startsWith(rootReal + sep))
+    return { ok: false, message: "报告目录越界" }
+  const readReportFile = (path: string): string | undefined => {
+    try {
+      const stat = lstatSync(path)
+      if (stat.isSymbolicLink() || !stat.isFile()) return undefined
+      return readFileSync(path, "utf8")
+    } catch {
+      return undefined
+    }
+  }
+  const jsonText = readReportFile(join(dir, "evaluation-report.json"))
+  const markdownText = readReportFile(join(dir, "evaluation-report.md"))
+  let json: unknown = null
+  if (jsonText !== undefined) {
+    try {
+      json = JSON.parse(jsonText)
+    } catch {
+      json = null
+    }
+  }
+  return { ok: true, name, json, markdown: markdownText ?? null }
 }
 
 export function memoryLayoutFor(dataDirectory: string, directory: string) {

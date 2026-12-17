@@ -25,6 +25,11 @@ import {
 } from "./approval.js"
 import { maintainHarnessDb, openHarnessDbAt } from "./db.js"
 import { listHarnessDocs, readHarnessDoc } from "./docs.js"
+import { readWorkloopConfig, writeWorkloopConfig, type WorkloopConfigFile } from "./service/config-store.js"
+import {
+  listEvaluationReports,
+  readEvaluationReport,
+} from "./service/store.js"
 import {
   deleteProjectMemory,
   extractProjectAiMemory,
@@ -688,6 +693,47 @@ export const Plugin = define({
                       ? { ok: true, message: `已取消任务 ${cancelled.success.code}` }
                       : { ok: false, message: errorText(cancelled.failure) }
                   }
+                  if (input.action === "add_task") {
+                    const code = input.code?.trim()
+                    if (!code) return { ok: false, message: "add_task 需要 code" }
+                    const brief = input.brief?.trim() || input.title?.trim() || code
+                    const added = yield* Effect.result(
+                      store.add({
+                        code,
+                        title: input.title?.trim() || code,
+                        brief,
+                        origin: "tui",
+                        ...(input.priority === undefined ? {} : { priority: input.priority }),
+                        ...(input.dependsOn === undefined ? {} : { dependsOn: input.dependsOn }),
+                        ...(input.agent === undefined ? {} : { agent: input.agent }),
+                        ...(input.model === undefined ? {} : { model: input.model }),
+                        ...(input.maxAttempts === undefined ? {} : { maxAttempts: input.maxAttempts }),
+                      }),
+                    )
+                    return Result.isSuccess(added)
+                      ? { ok: true, message: `已创建任务 ${added.success.code}` }
+                      : { ok: false, message: errorText(added.failure) }
+                  }
+                  if (input.action === "update_task") {
+                    const code = input.code?.trim()
+                    if (!code) return { ok: false, message: "update_task 需要 code" }
+                    const current = yield* Effect.result(store.byCode(code))
+                    if (!Result.isSuccess(current)) return { ok: false, message: errorText(current.failure) }
+                    if (current.success.status !== "pending" && current.success.status !== "blocked") {
+                      return { ok: false, message: `仅 pending/blocked 任务可编辑（当前 ${current.success.status}）` }
+                    }
+                    const patch: Record<string, unknown> = {}
+                    if (input.title?.trim()) patch.title = input.title.trim()
+                    if (input.brief?.trim()) patch.brief = input.brief
+                    if (input.priority !== undefined) patch.priority = input.priority
+                    if (input.dependsOn !== undefined) patch.dependsOn = input.dependsOn
+                    if (input.agent !== undefined) patch.agent = input.agent
+                    if (input.model !== undefined) patch.model = input.model
+                    const updated = yield* Effect.result(store.update(current.success, patch as never))
+                    return Result.isSuccess(updated)
+                      ? { ok: true, message: `已更新任务 ${updated.success.code}` }
+                      : { ok: false, message: errorText(updated.failure) }
+                  }
                   if (input.action === "pause_autonomy") {
                     const state = yield* readAutonomyState(storage, directory)
                     yield* writeAutonomyState(storage, directory, pauseAutonomyState(state, Date.now()))
@@ -750,6 +796,82 @@ export const Plugin = define({
               ok: true,
               message: `${approval.kind} ${approval.status} (${approval.id})`,
             }
+          }).pipe(Effect.orDie),
+        config: () =>
+          Effect.sync(() => ({
+            loopProject: readWorkloopConfig(global.data, directory, "loop-project"),
+            pipeline: readWorkloopConfig(global.data, directory, "pipeline"),
+          })).pipe(Effect.orDie),
+        saveConfig: (input) =>
+          Effect.gen(function* () {
+            const outcome = yield* lock.withPermit(
+              Effect.sync(() =>
+                writeWorkloopConfig(
+                  harnessDb,
+                  global.data,
+                  directory,
+                  {
+                    file: input.file as WorkloopConfigFile,
+                    content: input.content,
+                    ...(input.expectedHash === undefined ? {} : { expectedHash: input.expectedHash }),
+                  },
+                  "tui",
+                ),
+              ),
+            ).pipe(
+              Effect.catchCause((cause) =>
+                Effect.succeed({ ok: false, message: `save config failed: ${Cause.pretty(cause)}` }),
+              ),
+            )
+            if (outcome.ok) yield* changed()
+            return outcome
+          }).pipe(Effect.orDie),
+        observability: () =>
+          Effect.sync(() => {
+            const now = Date.now()
+            const since = now - 6 * 60 * 60 * 1000
+            const events = harnessDb.service
+              .listEvents({ projectDirectory: directory, since, limit: 200 })
+              .map((event) => ({
+                id: event.id,
+                at: event.at,
+                kind: event.kind,
+                level: event.level,
+                message: event.message,
+                ...(event.taskCode === undefined ? {} : { taskCode: event.taskCode }),
+              }))
+            const audits = harnessDb.service
+              .listAudit({ projectDirectory: directory, since, limit: 150 })
+              .map((audit) => ({
+                id: audit.id,
+                at: audit.at,
+                actor: audit.actor,
+                action: audit.action,
+                result: audit.result,
+                ...(audit.target === undefined ? {} : { target: audit.target }),
+              }))
+            const metrics = harnessDb.service
+              .listMetrics({ projectDirectory: directory, since, limit: 1_000 })
+              .slice(-300)
+              .map((metric) => ({
+                id: metric.id,
+                at: metric.at,
+                name: metric.name,
+                value: metric.value,
+              }))
+            const evaluations = listEvaluationReports(global.data).map((report) => ({
+              name: report.name,
+              generatedAt: report.generatedAt,
+              hasMarkdown: report.hasMarkdown,
+              hasJson: report.hasJson,
+            }))
+            return { generatedAt: now, events, audits, metrics, evaluations }
+          }).pipe(Effect.orDie),
+        evaluation: (input) =>
+          Effect.sync(() => {
+            const result = readEvaluationReport(global.data, input.name)
+            if (!result.ok) return { ok: false, message: result.message }
+            return { ok: true, name: result.name, markdown: result.markdown, json: result.json }
           }).pipe(Effect.orDie),
       })
       .pipe(Effect.orDie)

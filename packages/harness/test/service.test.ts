@@ -155,6 +155,7 @@ describe("workloop service HTTP API", () => {
       mainServerProbeMs: 50,
     })
     let mockServer: ReturnType<typeof createServer> | undefined
+    let sseResponse: import("node:http").ServerResponse | undefined
     try {
       expect((await readWorkloopServiceState(stateDir))?.status).toBe("ready")
       const html = await fetch(server.url + "/").then((r) => r.text())
@@ -201,11 +202,133 @@ describe("workloop service HTTP API", () => {
       })
       expect(offline.status).toBe(503)
 
-      // 起一个模拟主 server，验证在线后写操作可用
+      // 起一个模拟主 server，验证在线后写操作可用，并验证只读会话时间线代理不落 harness.db。
       mockServer = createServer((request, response) => {
-        if (request.url === "/api/info") {
+        const reqURL = new URL(request.url ?? "/", "http://127.0.0.1")
+        if (reqURL.pathname === "/api/info") {
           response.writeHead(200, { "content-type": "application/json" })
           response.end(JSON.stringify({ version: "test", pid: process.pid, urls: [] }))
+          return
+        }
+        if (reqURL.pathname === "/api/event") {
+          response.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" })
+          response.write(": connected\n\n")
+          sseResponse = response
+          request.on("close", () => {
+            if (sseResponse === response) sseResponse = undefined
+          })
+          return
+        }
+        if (reqURL.pathname === "/api/session") {
+          response.writeHead(200, { "content-type": "application/json" })
+          response.end(
+            JSON.stringify({
+              data: [
+                {
+                  id: "ses_worker",
+                  title: "Worker session",
+                  location: { directory: projectDir },
+                  metadata: { source: "opencode.harness.workloop", taskID: "t1" },
+                  agent: "build",
+                  model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+                  time: { created: 1_000, updated: 5_000 },
+                },
+                {
+                  id: "ses_root",
+                  title: "Root session",
+                  location: { directory: projectDir },
+                  time: { created: 2_000, updated: 4_000 },
+                },
+                {
+                  id: "ses_child",
+                  title: "Child session",
+                  parentID: "ses_root",
+                  location: { directory: projectDir },
+                  time: { created: 3_000, updated: 3_000 },
+                },
+                {
+                  id: "ses_other",
+                  title: "Other project",
+                  location: { directory: "/other/project" },
+                  time: { created: 3_000, updated: 6_000 },
+                },
+              ],
+              cursor: {},
+            }),
+          )
+          return
+        }
+        if (reqURL.pathname === "/api/session/active") {
+          response.writeHead(200, { "content-type": "application/json" })
+          response.end(JSON.stringify({ data: { ses_worker: { type: "running" } } }))
+          return
+        }
+        if (reqURL.pathname === "/api/session/ses_worker") {
+          response.writeHead(200, { "content-type": "application/json" })
+          response.end(
+            JSON.stringify({
+              data: {
+                id: "ses_worker",
+                title: "Worker session",
+                location: { directory: projectDir },
+                agent: "build",
+                model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "default" },
+                time: { created: 1_000, updated: 5_000 },
+              },
+            }),
+          )
+          return
+        }
+        if (reqURL.pathname === "/api/session/ses_worker/message") {
+          response.writeHead(200, { "content-type": "application/json" })
+          response.end(
+            JSON.stringify({
+              data: [
+                {
+                  id: "msg_2",
+                  type: "assistant",
+                  agent: "build",
+                  model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+                  time: { created: 2_000 },
+                  content: [
+                    { type: "text", text: "final answer api_key=supersecret" },
+                    {
+                      type: "tool",
+                      id: "call_1",
+                      name: "shell",
+                      state: {
+                        status: "completed",
+                        input: { command: "cat secret.txt", api_key: "supersecret" },
+                        content: [{ type: "text", text: "output token=supersecret" }],
+                      },
+                    },
+                  ],
+                },
+                {
+                  id: "msg_1",
+                  type: "user",
+                  time: { created: 1_000 },
+                  text: "please inspect",
+                  files: [],
+                },
+              ],
+              cursor: { next: "older-cursor" },
+            }),
+          )
+          return
+        }
+        if (reqURL.pathname === "/api/session/ses_worker/message/msg_2") {
+          response.writeHead(200, { "content-type": "application/json" })
+          response.end(JSON.stringify({ data: { id: "msg_2", raw: "api_key=supersecret" } }))
+          return
+        }
+        if (reqURL.pathname === "/api/session/ses_other") {
+          response.writeHead(200, { "content-type": "application/json" })
+          response.end(
+            JSON.stringify({
+              data: { id: "ses_other", title: "Other", location: { directory: "/other/project" } },
+            }),
+          )
           return
         }
         response.writeHead(404)
@@ -223,6 +346,98 @@ describe("workloop service HTTP API", () => {
         }
         return current.mainServer?.online === true ? current : undefined
       })
+
+      // 只读会话时间线代理：只列当前项目的 worker+根会话，消息脱敏/倒序还原，原文需 CSRF 并写审计。
+      const sessionList = (await fetch(
+        server.url + "/api/session/list?directory=" + encodeURIComponent(projectDir),
+      ).then((r) => r.json())) as {
+        ok: boolean
+        sessions: Array<{ id: string; kind: string; active: boolean; model?: string }>
+      }
+      expect(sessionList.ok).toBe(true)
+      expect(sessionList.sessions.map((s) => `${s.kind}:${s.id}`)).toEqual([
+        "worker:ses_worker",
+        "root:ses_root",
+      ])
+      expect(sessionList.sessions.find((s) => s.id === "ses_worker")).toMatchObject({
+        active: true,
+        model: "opencode-go/deepseek-v4.1-flash",
+      })
+      const timelineResponse = await fetch(
+        server.url +
+          "/api/session/timeline?directory=" +
+          encodeURIComponent(projectDir) +
+          "&sessionID=ses_worker&limit=10",
+      )
+      const timeline = (await timelineResponse.json()) as {
+        ok: boolean
+        messages: Array<{ id: string; type: string; text?: string; tools?: Array<{ summary: string; input?: string; output?: string }> }>
+        hasMore: boolean
+        cursor: { next?: string }
+      }
+      expect(timelineResponse.status).toBe(200)
+      expect(timeline.messages.map((m) => m.id)).toEqual(["msg_1", "msg_2"])
+      expect(timeline.messages[1]?.text).not.toContain("supersecret")
+      expect(timeline.messages[1]?.tools?.[0]?.summary).toContain("shell")
+      expect(timeline.messages[1]?.tools?.[0]?.input).not.toContain("supersecret")
+      expect(timeline.messages[1]?.tools?.[0]?.output).not.toContain("supersecret")
+      expect(timeline.hasMore).toBe(true)
+      expect(timeline.cursor.next).toBe("older-cursor")
+      // 其它项目会话不能通过 directory 参数读取
+      const crossProject = await fetch(
+        server.url +
+          "/api/session/timeline?directory=" +
+          encodeURIComponent(projectDir) +
+          "&sessionID=ses_other",
+      )
+      expect(crossProject.status).toBe(404)
+      // 原文查看必须带 CSRF，且返回未脱敏原文并写审计
+      const rawNoCsrf = await fetch(server.url + "/api/session/raw", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ directory: projectDir, sessionID: "ses_worker", messageID: "msg_2" }),
+      })
+      expect(rawNoCsrf.status).toBe(403)
+      const raw = await fetch(server.url + "/api/session/raw", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-wl-csrf": server.csrfToken },
+        body: JSON.stringify({ directory: projectDir, sessionID: "ses_worker", messageID: "msg_2" }),
+      })
+      const rawBody = (await raw.json()) as { ok: boolean; message: { raw: string }; notice: string }
+      expect(raw.status).toBe(200)
+      expect(rawBody.ok).toBe(true)
+      expect(rawBody.message.raw).toBe("api_key=supersecret")
+      expect(rawBody.notice).toContain("本机原文")
+
+      // SSE 实时增量：上游主 server 推送 session.text.delta 后，订阅该 sessionID 的客户端收到脱敏增量。
+      const streamAbort = new AbortController()
+      const streamResponse = await fetch(server.url + "/api/stream?sessionID=ses_worker", {
+        signal: streamAbort.signal,
+      })
+      expect(streamResponse.status).toBe(200)
+      const reader = streamResponse.body!.getReader()
+      const decoder = new TextDecoder()
+      // 等上游连接建立后推送一条带 secret 的增量事件
+      await waitFor(async () => (sseResponse === undefined ? undefined : true))
+      sseResponse!.write(
+        `data: ${JSON.stringify({
+          id: "evt_1",
+          created: 7_000,
+          type: "session.text.delta",
+          data: { sessionID: "ses_worker", assistantMessageID: "msg_2", ordinal: 0, delta: "hello token=supersecret " },
+        })}\n\n`,
+      )
+      let chunkText = ""
+      const deadline = Date.now() + 3_000
+      while (Date.now() < deadline && !chunkText.includes("event: session")) {
+        const { value, done } = await reader.read()
+        if (done) break
+        chunkText += decoder.decode(value, { stream: true })
+      }
+      streamAbort.abort()
+      expect(chunkText).toContain("event: session")
+      expect(chunkText).toContain("hello token=")
+      expect(chunkText).not.toContain("supersecret")
 
       const retry = await fetch(server.url + "/api/control", {
         method: "POST",
@@ -280,8 +495,10 @@ describe("workloop service HTTP API", () => {
       expect(
         obs.audits.some((item) => item.action === "control.retry" && item.result === "ok"),
       ).toBe(true)
+      expect(obs.audits.some((item) => item.action === "session.raw_view" && item.result === "ok")).toBe(true)
       expect(obs.events.some((item) => item.kind === "config.updated")).toBe(true)
     } finally {
+      sseResponse?.end()
       await server.close()
       await new Promise<void>((resolve) => (mockServer ? mockServer.close(() => resolve()) : resolve()))
     }

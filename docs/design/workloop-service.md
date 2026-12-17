@@ -6,7 +6,9 @@
 
 - 新增独立的 workloop Web 管理台服务，随 `opencode service` 启动、重启、停止。
 - 详细观测与操作迁移到 Web：DAG 交互图、任务详情与流水线证据日志、自主循环/心跳/事件/指标趋势、审批/通知、评估报告、配置编辑与写操作控制台。
-- TUI 只保留极简感知：侧边栏/prompt 状态栏摘要（running/blocked/未开始计数、当前任务、未读/审批数量）与 `/workloop` 极简 DAG/列表；按 `o` 打开 Web 管理台，不再在 TUI 承载日志/证据/写操作。
+- **TUI 与 Web 功能对等（2026-12-17 用户更正）**：TUI 是日常主入口，不再精简为仅基本状态；`/workloop` 提供 Tasks/Live/Approvals/Events/Config 视图与写操作控制，Web 为互补/可视化增强。
+- **实时模型交互输出**：Web/TUI 都展示会话消息与工具调用（类 TUI 时间线，工具默认折叠摘要、可展开完整并自动脱敏），支持流式增量、历史回放/分页加载、自动滚动与暂停、单条截断展开、`本机查看原文` 二次确认。数据经主 opencode server API/events SSE 读取，不复制进 `harness.db`。
+- **同源入口**：`opencode serve` 将 `/workloop` 同源反代到独立工作台服务（保留 SSE/CSRF/Origin 校验并重写 Host/Origin/HTML 路径），独立端口 `49375` 仍可直连兜底。
 - 不修改官方 `opencode.db`；新增的观测/审计/采样表只放在独立 `harness.db`（自有迁移 v3、保留策略与清理）。
 - 不把运行态写入项目目录；配置只写全局记忆目录；日志只读任务 evidence 声明的路径。
 
@@ -53,35 +55,48 @@
   - `GET /api/observability?directory=&hours=`：事件/审计/指标采样/主服务状态。
   - `GET /api/config?directory=`：loop-project.toml 与 pipeline.toml 内容、来源/目标路径、hash、校验摘要。
   - `GET /api/evaluations`、`GET /api/evaluation?name=`：读取约定目录 `<global.data>/harness/evaluation/reports/*` 的真实报告；无报告时显示空状态。
-  - `GET /api/stream?directory=`：SSE（hello/refresh/event/ping），任务/通知/写操作/主服务状态变化触发前端刷新，另有 5s 轮询兜底。
+  - `GET /api/session/list?directory=`：经主 server `/api/session` + `/api/session/active` 列出当前项目的 workloop worker 与最近活跃根会话（过滤其它目录/子会话/归档，并映射任务 code/状态）；主服务离线时 503。
+  - `GET /api/session/timeline?directory=&sessionID=&limit=&cursor=`：校验会话属于项目后代理主 server `/api/session/:id/message`；服务端统一脱敏、截断并标记 `truncated`，按时间正序返回消息与分页 cursor。
+  - `POST /api/session/raw`：本机查看原文（需 CSRF+Origin 且主服务在线；写 `session.raw_view` 审计）；默认时间线永不直接输出未脱敏内容。
+  - `GET /api/stream?directory=&sessionID=`：SSE（hello/refresh/event/session/ping）。`session` 增量来自服务内上游订阅主 server `/api/event`，只对指定 `sessionID` 推送脱敏/截断后的 `session.*` 事件（文本/推理/工具输入 delta、工具完成/失败、执行状态等），仅内存转发不落库；SSE 断线由客户端重连并重载时间线。
 - 写操作（需 CSRF+Origin+主服务在线）：
   - `POST /api/control`：`add_task`、`update_task`（仅 pending/blocked 编辑 title/brief/priority/dependsOn）、`retry`、`cancel`（running 先通过主 server `/api/session/:id/interrupt` 中断，失败则拒绝取消并返回 409）、`pause_autonomy`、`resume_autonomy`、`reset_autonomy`、`ack_notification`、`ack_all`、`decide_approval`。
   - `PUT /api/config`：严格校验 `loop-project.toml`（`parseAutonomyConfig`）或 `pipeline.toml`（`parsePipeline`）→ expectedHash 防并发覆盖 → 备份旧文件到 `<global.data>/harness/workloop/config-backups/` → 临时文件原子 rename → 审计+事件。
   - `POST /api/evaluation/run`：评估内核未接入阶段明确返回 501 未启用错误（不伪装成功），写拒绝审计。
 
-## 6. Web 页面信息架构（首版）
+## 6. Web 页面信息架构（首版 + 实时会话）
 
 顶部：项目切换（所有发现项目，严格分区）、主服务在线/降级只读徽标、版本、刷新、新建任务。
 导航页签：
 1. **DAG 总览**：轻量 SVG 拓扑图（依赖分层、贝塞尔边、状态颜色、点击节点/列表选中、缩放/拖拽/重置、搜索、状态过滤）；执行中/阻塞/未开始/完成分组摘要；右侧任务详情（brief、依赖、attempts、session、blocked/retry、证据列表、日志查看、retry/cancel/edit）。
-2. **自主循环**：状态/配置摘要/configError/suspended reason/manualPaused/心跳/最近自动任务；暂停/恢复/重置按钮；running/blocked 趋势图。
-3. **事件与心跳**：事件时间线、写操作审计、状态/心跳趋势图。
-4. **审批与通知**：审批列表（approve/deny 二次确认）、通知列表（单条确认/全部确认）。
-5. **评估报告**：读取真实报告目录并查看 Markdown/JSON；触发按钮为骨架（501 显式提示）。
-6. **配置**：loop-project.toml/pipeline.toml 结构化摘要+原始编辑，校验状态、冲突 hash、保存前确认与自动备份/审计提示。
+2. **实时会话**：会话下拉（Workloop workers + 最近活跃根会话，显示运行状态/模型/任务映射）；时间线展示用户/助手/推理/工具调用，工具默认折叠摘要、点击展开输入/输出/错误；长文本折叠可展开；流式增量面板与完成边界后自动合并；支持自动滚动/暂停滚动、加载更早消息、单条截断提示与“本机查看原文（需确认）”；默认全部自动脱敏。
+3. **自主循环**：状态/配置摘要/configError/suspended reason/manualPaused/心跳/最近自动任务；暂停/恢复/重置按钮；running/blocked 趋势图。
+4. **事件与心跳**：事件时间线、写操作审计、状态/心跳趋势图。
+5. **审批与通知**：审批列表（approve/deny 二次确认）、通知列表（单条确认/全部确认）。
+6. **评估报告**：读取真实报告目录并查看 Markdown/JSON；触发按钮为骨架（501 显式提示）。
+7. **配置**：loop-project.toml/pipeline.toml 结构化摘要+原始编辑，校验状态、冲突 hash、保存前确认与自动备份/审计提示。
 
-## 7. TUI 极简调整
+## 7. TUI 功能对等（日常主入口）
 
 - 侧边栏：Workloop 标题 + 自主状态 + 心跳 age + 当前 running 任务一行 + 最多 2 条 blocked + running/blocked/pending/done 计数 + unread/approvals 计数 + `/workloop · o web`。
-- Prompt 底部状态栏：单行摘要（状态标记 + 当前任务/阻塞/队列/attention 计数），点击或按 `o` 打开 Web。
-- `/workloop` 面板：仅顶部状态/统计 + 极简 DAG/列表（`v` 切换）+ `o open web console`；移除详情、证据、日志、候选、审批/通知详情与写操作按键。
+- Prompt 底部状态栏：单行摘要（状态标记 + 当前任务/阻塞/队列/attention 计数），点击打开 `/workloop`。
+- `/workloop` 多页签（`1..5` 切换）：
+  1. **Tasks**：DAG/列表（`v` 切换）+ `j/k` 选中 + 右侧任务详情（brief/依赖/元数据/证据/日志 `l`）；`n` 新建、`e` 编辑 pending/blocked、`t` 重试、`x` 取消（危险动作确认）。
+  2. **Live**：worker 与最近活跃根会话列表（`j/k` 切换）+ 实时时间线；直接消费主 opencode client 的 session data store（主 server API/events SSE），消息/推理/工具调用实时更新；工具默认折叠摘要，`m` 展开脱敏后的完整 input/output；`g` 加载更早消息。
+  3. **Approvals**：审批/通知合并列表（`j/k` 选择，`a` 批准、`d` 拒绝、`c` 确认单条、`b` 全部确认，均确认/审计后经 RPC 落库）。
+  4. **Events**：自主循环详情 + `p/u/z` 暂停/恢复/重置 + 事件/审计/指标摘要 + 评估报告列表与查看（`j/k`、`e`）。
+  5. **Config**：loop-project.toml / pipeline.toml 校验状态、来源/目标与原文；`j/k` 选择、`e` 编辑保存（走严格校验/hash/备份/审计；复杂多行编辑推荐 `o` 打开 Web）。
+- 所有数据仍来自独立 `harness.db` 与主 server 会话 API；TUI 不写项目目录、不碰官方数据库。
 
 ## 8. 兼容/回滚/测试
 
 - 新增 `@opencode/harness/service` 导出与 CLI `@opencode/harness` 依赖（workspace）；`service-config` 新增可选 `workloopPort`，旧 `service.json` 无需迁移。
 - 回滚：`OPENCODE_WORKLOOP_DISABLED=1` 可禁用子进程；服务状态文件可删除；harness.db v3 迁移只增表，旧代码（v2）遇到更高 user_version 会拒绝降级打开（按既有规则显式报错而非静默破坏）；deploy 包保留前版本备份。
 - 测试：
-  - `packages/harness/test/service.test.ts`：v3 表迁移/读写/保留清理；HTTP 读接口、CSRF 拒绝、主服务离线 503 降级、模拟主服务上线后写操作/审计/事件、配置校验+备份+hash 冲突、评估 501、state 文件生命周期。
+  - `packages/harness/test/service.test.ts`：v3 表迁移/读写/保留清理；HTTP 读接口、CSRF 拒绝、主服务离线 503 降级、模拟主服务上线后写操作/审计/事件、配置校验+备份+hash 冲突、评估 501、会话列表/时间线代理与脱敏/跨项目拒绝/原文审计、SSE 增量转发、state 文件生命周期。
+  - `packages/harness/test/session-timeline.test.ts`：脱敏、截断标记、工具摘要/错误、未知消息降级、实时 delta/工具事件归一化。
   - `packages/tui/test/feature-plugins/workloop-open.test.ts`：状态文件/健康探测/打开失败显式提示。
-  - TUI 极简视图与 DAG 单元/视图测试更新；`bun run check` 与 harness/tui/cli typecheck 为门禁。
-- 后续（待用户继续完善）：真实评估内核/触发、结构化表单双向同步、更多图表时间范围/过滤、服务转发认证策略（若未来需要非本机访问）。
+  - `packages/tui/test/feature-plugins/workloop.view.test.tsx`：TUI 对等页面与写操作、Live 实时脱敏/工具折叠展开、Events/Config/评估查看。
+  - `packages/cli/test/workloop-proxy.test.ts`：`/workloop` 同源反代 HTML 路径重写、Host/Origin 重写与 Authorization 剥离、JSON/CSRF/SSE 透传、非法 Origin 403、离线 503。
+  - 性能/优化纪律：任何性能优化必须先在优化点建立可复现 before 基线，实施后对比 after 证明正向，先跑受影响测试集通过后再跑全量测试集；不得以未测量的“优化”作为结论。`bun run check` 与 harness/tui/cli typecheck 为门禁。
+- 后续（待用户继续完善）：真实评估内核/触发、结构化表单双向同步、更多图表时间范围/过滤、服务转发认证策略（若未来需要非本机访问）、每任务终态教训闭环。

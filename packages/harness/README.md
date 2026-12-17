@@ -39,7 +39,7 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - 候选准入四要素（`Candidate` schema）：`workloop:*` 自动候选必须带 `evidence/acceptance/impact/fingerprint`，`store.add` 缺项直接 `E_WORKLOOP_INPUT` 拒绝。
    - 流水线配置优先读全局抽取副本 `<global.data>/files/memory/projects/<project>/harness/superagent/pipeline.toml`，兼容旧项目 `.ai/`；运行日志统一写全局 `<global.data>/harness/workloop/runs/<project>/`，不再往项目目录写运行期状态。
    - 已通过的阶段在重试时跳过；`pipeline.toml` 必须至少声明一个 `[stage.<code>]`，空流水线直接 `E_CONFIG_MISSING_KEY` 拒绝，避免无证据空转完成；失败归因只看本次失败证据，历史失败不会把后续环境/worker 错误误判为内容失败；多模型回退等仍待演进。
-   - TUI 原生进度与交互（精简）：`/workloop` 命令（或命令面板 `Workloop tasks`）打开极简面板，顶部展示自主循环有效状态（active/paused/suspended/safe_mode/config_error）、心跳 tick/新鲜度、配置错误与挂起原因、未读通知数、待审批数与统计；任务按 DAG 依赖层或列表展示（`v` 切换）、`r` 刷新、`o` 打开 Web 管理台、`esc` 返回，进行中优先高亮并显示 phase/lastProgress/阻塞归因/自动重试 ETA。任务重试/取消、自主暂停/恢复/重置、通知确认、审批决策与详情/证据/日志查看统一在 Web 管理台完成；`workloop` 工具与服务端 RPC 仍暴露完整读写/投影 API。TUI 直接复用 `@opencode/harness/service/state` 校验并读取 `<state>/workloop-service.json`，状态文件损坏/过期时显式报错，不另写宽松解析或误连默认端口。
+   - TUI 与 Web 功能对等（TUI 日常主入口）：`/workloop` 命令（或命令面板 `Workloop tasks`）打开多页签面板：Tasks（DAG/列表 `v` + 右侧任务详情 brief/证据/日志 + `j/k` 选择、新建/编辑/重试/取消）、Live（worker 与最近活跃根会话切换 + 主 server API/events SSE 实时会话时间线，工具默认折叠、`m` 展开脱敏后的输入/输出、`g` 加载更早）、Approvals（审批批准/拒绝 + 通知确认/全部确认）、Events（自主状态 p/u/z、事件/审计/指标、评估报告查看）、Config（loop-project/pipeline 校验摘要与编辑保存）。顶部继续展示自主循环有效状态、心跳 tick/新鲜度、配置错误与挂起原因、未读通知数、待审批数与统计；`r` 刷新、`o` 打开 Web 管理台、`esc` 返回。写操作经 RPC `control`/`ack`/`decideApproval`/`saveConfig` 显式执行；TUI 直接复用 `@opencode/harness/service/state` 校验并读取 `<state>/workloop-service.json`，状态文件损坏/过期时显式报错，不另写宽松解析或误连默认端口。
    - TUI 常驻感知：会话侧边栏 `Workloop` 区块与 prompt 底部状态指示仅在项目有活动/未读/待审批时出现，展示 running/blocked/pending/done、当前运行任务耗时、自主状态与最近通知；共享 `WorkloopFeed` 2s 轮询 + `changed` 事件推送，新未读通知只对基线之后的新增项弹一次 toast（已读/历史不重复），评估页面外无额外后台。
    - TUI 读取/交互的服务端 RPC 定义与纯投影位于 `src/workloop/api.ts` / `src/workloop/projection.ts`（`opencode.harness.workloop`：`snapshot` 返回任务摘要/统计/autonomy/未读通知/待审批；`detail` 返回任务详情与证据；`control` 执行 retry/cancel/pause_autonomy/resume_autonomy/reset_autonomy；`ack` 确认通知；`decideApproval` 决策审批；`changed` 在任务/通知/审批变更时通知）；TUI 侧独立文件 `packages/tui/src/feature-plugins/system/workloop.tsx`/`workloop-feed.ts`/`workloop-data.ts` 仅做最小 builtin 接线，不新增官方 DB schema/migration。
    - 模型/套餐提示去重：TUI 全局通知对 `provider.free-limit|go-limit|go-access|go-active` 不做 `Session failed` toast（由会话内联 `UsageLimitNotice` 说明），避免其它项目遗留 free 模型自动化会话每 5 分钟全局弹出 “Switch to an OpenCode Go model”，干扰已使用 Go 模型的当前会话。
@@ -89,10 +89,11 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
 13. **Workloop Web 管理台服务（`src/service/`）**
    - 独立子进程 `opencode workloop-service`（默认 `127.0.0.1:49375`，可 `service set workloopPort`/`OPENCODE_WORKLOOP_PORT` 覆盖），由 `opencode serve --service` 内 supervisor 随 `opencode service` 启动/停止/重试（1s→30s 退避、parent PID 监护、状态 `<state>/workloop-service.json` 0600 原子写），主 server 离线时管理台降级只读；`OPENCODE_WORKLOOP_DISABLED=1` 可关闭。
    - 用户入口：`opencode workloop status [--json]`、`opencode workloop open [--print]`；TUI 按 `o` 打开（读状态文件+探测 `/api/health`，不可用显式提示）。
-   - 内嵌中文单页管理台（无前端构建）：DAG SVG 交互总览/搜索/过滤/缩放拖拽、任务详情与证据日志查看、新建/基础编辑/retry/cancel、自主循环 pause/resume/reset、事件/审计/趋势图、审批 approve/deny、通知 ack/ack all、评估报告目录读取与骨架触发（未启用明确 501）、`loop-project.toml`/`pipeline.toml` 原始编辑+校验+hash 冲突+自动备份+审计。
-   - 安全：仅 loopback；本机免登录但写请求强制 CSRF token（`X-WL-CSRF`）+ Origin 校验；危险动作二次确认+`harness_service_audit` 审计；日志只读 evidence 声明路径；不写项目目录、不碰官方 DB。
+   - 内嵌中文单页管理台（无前端构建）：DAG SVG 交互总览/搜索/过滤/缩放拖拽、任务详情与证据日志查看、新建/基础编辑/retry/cancel、自主循环 pause/resume/reset、事件/审计/趋势图、审批 approve/deny、通知 ack/ack all、评估报告目录读取与骨架触发（未启用明确 501）、`loop-project.toml`/`pipeline.toml` 原始编辑+校验+hash 冲突+自动备份+审计；**实时会话页签**展示 workloop worker 与最近活跃根会话选择、类 TUI 消息/推理/工具调用时间线（默认脱敏、工具折叠可展开、长文本折叠可展开、流式增量面板、自动滚动/暂停、加载更早、单条截断标记与“本机查看原文”二次确认）。
+   - 安全：仅 loopback；本机免登录但写请求强制 CSRF token（`X-WL-CSRF`）+ Origin 校验；危险动作二次确认+`harness_service_audit` 审计；日志只读 evidence 声明路径；不写项目目录、不碰官方 DB；会话时间线经主 server API/events SSE 读取，脱敏/截断仅内存投影，不复制会话内容进 harness.db。
    - harness.db v3 自有表：`harness_service_event`/`harness_service_audit`/`harness_service_metric`（迁移+保留清理；默认 30d/180d/14d）。
-   - TUI 精简：侧边栏/prompt 状态栏仅保留摘要计数与当前任务/阻塞；`/workloop` 只保留极简 DAG/列表与 `o` Web 入口，详细日志/证据/写操作全部在 Web。
+   - 同源入口：`opencode serve` 把 `/workloop` 反代到 workloop service（保留 SSE/CSRF、重写 HTML `/api/` 前缀与 Host/Origin、剥离主服务 Authorization；非法 Origin 403、离线 503），独立端口仍可直接访问。
+   - TUI 功能对等：侧边栏/prompt 状态栏保留摘要；`/workloop` 恢复多页签（Tasks/Live/Approvals/Events/Config）与完整详情/实时时间线/写操作/配置校验，TUI 为日常主入口。
 
 ## 旧 SuperAgent 能力迁移盘点
 

@@ -115,7 +115,17 @@ describe("native workloop TUI projection", () => {
 
   test("exposes a portable workloop RPC definition with read and control methods", () => {
     expect(Definition.id).toBe("opencode.harness.workloop")
-    expect(Object.keys(Definition.methods).sort()).toEqual(["ack", "control", "decideApproval", "detail", "snapshot"])
+    expect(Object.keys(Definition.methods).sort()).toEqual([
+      "ack",
+      "config",
+      "control",
+      "decideApproval",
+      "detail",
+      "evaluation",
+      "observability",
+      "saveConfig",
+      "snapshot",
+    ])
     expect(Object.keys(Definition.events)).toEqual(["changed"])
     expect(Definition.methods.snapshot.input["~standard"].vendor).toBe("effect")
     expect(Definition.events.changed.schema["~standard"].vendor).toBe("effect")

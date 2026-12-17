@@ -204,8 +204,23 @@ export type ChangedEvent = typeof ChangedEvent.Type
  * 动作不修改 loop-project.toml，不写项目目录；结果以 ControlResult 明确回报。
  */
 export const ControlInput = Schema.Struct({
-  action: Schema.Literals(["retry", "cancel", "pause_autonomy", "resume_autonomy", "reset_autonomy"]),
+  action: Schema.Literals([
+    "retry",
+    "cancel",
+    "pause_autonomy",
+    "resume_autonomy",
+    "reset_autonomy",
+    "add_task",
+    "update_task",
+  ]),
   code: Schema.optionalKey(Schema.String),
+  title: Schema.optionalKey(Schema.String),
+  brief: Schema.optionalKey(Schema.String),
+  priority: Schema.optionalKey(Schema.Finite),
+  dependsOn: Schema.optionalKey(Schema.Array(Schema.String)),
+  agent: Schema.optionalKey(Schema.String),
+  model: Schema.optionalKey(Schema.String),
+  maxAttempts: Schema.optionalKey(Schema.Finite),
 }).annotate({ identifier: "Workloop.ControlInput" })
 export type ControlInput = typeof ControlInput.Type
 
@@ -227,6 +242,100 @@ export const DecideApprovalInput = Schema.Struct({
   note: Schema.optionalKey(Schema.String),
 }).annotate({ identifier: "Workloop.DecideApprovalInput" })
 export type DecideApprovalInput = typeof DecideApprovalInput.Type
+
+/** TUI 配置/观测/评估读模型：与 Web 管理台共享同一套 service 数据源，TUI 不再只读极简摘要。 */
+export const ConfigView = Schema.Struct({
+  file: Schema.Literals(["loop-project", "pipeline"]),
+  exists: Schema.Boolean,
+  sourcePath: Schema.String,
+  targetPath: Schema.String,
+  legacySource: Schema.Boolean,
+  content: Schema.String,
+  sha256: Schema.String,
+  valid: Schema.Boolean,
+  validationError: Schema.optionalKey(Schema.String),
+  parsed: Schema.optionalKey(Schema.Unknown),
+}).annotate({ identifier: "Workloop.ConfigView" })
+export type ConfigView = typeof ConfigView.Type
+
+export const ConfigSnapshot = Schema.Struct({
+  loopProject: ConfigView,
+  pipeline: ConfigView,
+}).annotate({ identifier: "Workloop.ConfigSnapshot" })
+export type ConfigSnapshot = typeof ConfigSnapshot.Type
+
+export const SaveConfigInput = Schema.Struct({
+  file: Schema.Literals(["loop-project", "pipeline"]),
+  content: Schema.String,
+  expectedHash: Schema.optionalKey(Schema.String),
+}).annotate({ identifier: "Workloop.SaveConfigInput" })
+export type SaveConfigInput = typeof SaveConfigInput.Type
+
+export const SaveConfigResult = Schema.Struct({
+  ok: Schema.Boolean,
+  message: Schema.String,
+  backupPath: Schema.optionalKey(Schema.String),
+  sourcePath: Schema.optionalKey(Schema.String),
+  targetPath: Schema.optionalKey(Schema.String),
+  sha256: Schema.optionalKey(Schema.String),
+  validationError: Schema.optionalKey(Schema.String),
+}).annotate({ identifier: "Workloop.SaveConfigResult" })
+export type SaveConfigResult = typeof SaveConfigResult.Type
+
+export const ObservabilityView = Schema.Struct({
+  generatedAt: Schema.Finite,
+  events: Schema.Array(
+    Schema.Struct({
+      id: Schema.Finite,
+      at: Schema.Finite,
+      kind: Schema.String,
+      level: Schema.String,
+      message: Schema.String,
+      taskCode: Schema.optionalKey(Schema.String),
+    }),
+  ),
+  audits: Schema.Array(
+    Schema.Struct({
+      id: Schema.Finite,
+      at: Schema.Finite,
+      actor: Schema.String,
+      action: Schema.String,
+      result: Schema.String,
+      target: Schema.optionalKey(Schema.String),
+    }),
+  ),
+  metrics: Schema.Array(
+    Schema.Struct({
+      id: Schema.Finite,
+      at: Schema.Finite,
+      name: Schema.String,
+      value: Schema.Finite,
+    }),
+  ),
+  evaluations: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      generatedAt: Schema.Finite,
+      hasMarkdown: Schema.Boolean,
+      hasJson: Schema.Boolean,
+    }),
+  ),
+}).annotate({ identifier: "Workloop.ObservabilityView" })
+export type ObservabilityView = typeof ObservabilityView.Type
+
+export const EvaluationInput = Schema.Struct({
+  name: Schema.String,
+}).annotate({ identifier: "Workloop.EvaluationInput" })
+export type EvaluationInput = typeof EvaluationInput.Type
+
+export const EvaluationDetail = Schema.Struct({
+  ok: Schema.Boolean,
+  message: Schema.optionalKey(Schema.String),
+  name: Schema.optionalKey(Schema.String),
+  markdown: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  json: Schema.optionalKey(Schema.Unknown),
+}).annotate({ identifier: "Workloop.EvaluationDetail" })
+export type EvaluationDetail = typeof EvaluationDetail.Type
 
 /**
  * TUI 读取/交互的原生 workloop RPC 定义：服务端插件按 Location 注册。
@@ -255,6 +364,22 @@ export const Definition = Rpc.define({
     decideApproval: {
       input: Schema.toStandardSchemaV1(DecideApprovalInput),
       output: Schema.toStandardSchemaV1(ControlResult),
+    },
+    config: {
+      input: Schema.toStandardSchemaV1(Schema.Struct({})),
+      output: Schema.toStandardSchemaV1(ConfigSnapshot),
+    },
+    saveConfig: {
+      input: Schema.toStandardSchemaV1(SaveConfigInput),
+      output: Schema.toStandardSchemaV1(SaveConfigResult),
+    },
+    observability: {
+      input: Schema.toStandardSchemaV1(Schema.Struct({})),
+      output: Schema.toStandardSchemaV1(ObservabilityView),
+    },
+    evaluation: {
+      input: Schema.toStandardSchemaV1(EvaluationInput),
+      output: Schema.toStandardSchemaV1(EvaluationDetail),
     },
   },
   events: {
