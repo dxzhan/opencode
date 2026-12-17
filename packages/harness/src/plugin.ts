@@ -70,7 +70,7 @@ import {
   type FailureKind,
 } from "./workloop/retry.js"
 import { guardWorkloopToolCall } from "./workloop/guard.js"
-import { createWorkloopStore, type WorkloopStore } from "./workloop/store.js"
+import { createWorkloopStore, selectReadyTasks, type WorkloopStore } from "./workloop/store.js"
 
 /**
  * 原生 harness 插件主入口（单点接入 OpenCode core，尽量不污染上游）。
@@ -577,20 +577,17 @@ export const Plugin = define({
             const tasks = yield* baseStore.list().pipe(Effect.orDie)
             const base = projectSnapshot(tasks, directory, now)
             const autonomy = yield* autonomyView()
-            const notifications = yield* notificationStore
-              .list({ limit: 20 })
-              .pipe(Effect.catchCause(() => Effect.succeed([])))
-            const unread = yield* notificationStore
-              .list({ unreadOnly: true })
-              .pipe(Effect.catchCause(() => Effect.succeed([])))
+            const notificationSummary = yield* notificationStore
+              .summary(20)
+              .pipe(Effect.catchCause(() => Effect.succeed({ notifications: [], unread: 0 })))
             const approvals = yield* approvalStore
               .list()
               .pipe(Effect.catchCause(() => Effect.succeed([])))
             return {
               ...base,
               autonomy,
-              notifications: [...notifications],
-              unreadNotifications: unread.length,
+              notifications: [...notificationSummary.notifications],
+              unreadNotifications: notificationSummary.unread,
               pendingApprovals: approvals.filter((item) => item.status === "pending" && item.expiresAt > now),
             }
           }).pipe(Effect.orDie),
@@ -2146,10 +2143,8 @@ export const Plugin = define({
         Effect.catchCause(() => Effect.succeed(initialAutonomyState())),
       )
       const stats = taskStats(heartbeatTasks)
-      const readyCount = yield* baseStore.ready(now).pipe(
-        Effect.map((ready) => ready.length),
-        Effect.catchCause(() => Effect.succeed(0)),
-      )
+      // 复用本拍已读取的任务快照计算 ready 数，避免心跳阶段再触发一次全量 store.ready 扫描。
+      const readyCount = selectReadyTasks(heartbeatTasks, now).length
       yield* writeHeartbeat(storage, directory, {
         schemaVersion: 1,
         at: now,

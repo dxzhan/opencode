@@ -143,21 +143,45 @@ export function createApprovalStore(storage: StorageDomain, directory: string) {
   const write = (approval: Approval) =>
     storage.set(`${prefix}${approval.id}`, JSON.stringify(approval))
 
+  /** 在已扫描到的审批快照上原地结算过期项并写回，供 request/check 共用单次扫描。 */
+  const expireInPlace = (approvals: Approval[], now: number) =>
+    Effect.gen(function* () {
+      const expired: Approval[] = []
+      for (let index = 0; index < approvals.length; index += 1) {
+        const item = approvals[index]!
+        if (item.status !== "pending" || item.expiresAt > now) continue
+        const next: Approval = {
+          ...item,
+          status: "denied",
+          decidedAt: now,
+          decidedBy: "expiry",
+          decisionNote: `default=${item.defaultAction}`,
+        }
+        yield* write(next)
+        approvals[index] = next
+        expired.push(next)
+      }
+      return expired
+    })
+
+  const scopeFor = (input: ApprovalScope): ApprovalScope => ({
+    ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
+    ...(input.taskCode === undefined ? {} : { taskCode: input.taskCode }),
+  })
+
   const request = (input: RequestApprovalInput) =>
     Effect.gen(function* () {
-      const kind = policyFor(input.kind).kind
+      const policy = policyFor(input.kind)
+      const kind = policy.kind
       const now = input.now ?? Date.now()
-      const policy = policyFor(kind)
       const ttlMs = input.ttlMs ?? policy.ttlMs
       if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
         return yield* Effect.fail(new CodedError("E_APPROVAL_INPUT", `ttlMs 必须是正数: ${ttlMs}`, 2))
       }
-      yield* expire(now)
+      // 一次全量扫描内完成过期结算与同 scope 未决复用，避免原实现 expire + scan 两次扫描。
       const approvals = yield* scan()
-      const scope: ApprovalScope = {
-        ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
-        ...(input.taskCode === undefined ? {} : { taskCode: input.taskCode }),
-      }
+      yield* expireInPlace(approvals, now)
+      const scope = scopeFor(input)
       const pending = approvals.find(
         (item) => item.kind === kind && item.status === "pending" && matchesScope(item, scope),
       )
@@ -212,20 +236,7 @@ export function createApprovalStore(storage: StorageDomain, directory: string) {
   const expire = (now = Date.now()) =>
     Effect.gen(function* () {
       const approvals = yield* scan()
-      const expired: Approval[] = []
-      for (const item of approvals) {
-        if (item.status !== "pending" || item.expiresAt > now) continue
-        const next: Approval = {
-          ...item,
-          status: "denied",
-          decidedAt: now,
-          decidedBy: "expiry",
-          decisionNote: `default=${item.defaultAction}`,
-        }
-        yield* write(next)
-        expired.push(next)
-      }
-      return expired
+      return yield* expireInPlace(approvals, now)
     })
 
   const decide = (id: string, decision: ApprovalDecision, note?: string, now = Date.now()) =>
@@ -248,29 +259,39 @@ export function createApprovalStore(storage: StorageDomain, directory: string) {
   /** Gate one action: pass on an approved record, otherwise create/reuse a pending approval. */
   const check = (input: CheckApprovalInput) =>
     Effect.gen(function* () {
-      const kind = policyFor(input.kind).kind
+      const policy = policyFor(input.kind)
+      const kind = policy.kind
       const now = input.now ?? Date.now()
-      yield* expire(now)
-      const scope: ApprovalScope = {
-        ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
-        ...(input.taskCode === undefined ? {} : { taskCode: input.taskCode }),
-      }
-      const approved = yield* findApproved(kind, scope)
+      // 单次扫描完成过期结算、approved 匹配、pending 复用/新建；原来最多 5 次全量 scan。
+      const approvals = yield* scan()
+      yield* expireInPlace(approvals, now)
+      const scope = scopeFor(input)
+      const approved = approvals.findLast(
+        (item) => item.kind === kind && item.status === "approved" && matchesScope(item, scope),
+      )
       if (approved) {
         return { allowed: true, kind, approvalId: approved.id, approval: approved, created: false } satisfies ApprovalCheck
       }
-      const pending = yield* findPending(kind, scope, now)
+      const pending = approvals.find(
+        (item) =>
+          item.kind === kind && item.status === "pending" && item.expiresAt > now && matchesScope(item, scope),
+      )
       if (pending) {
         return { allowed: false, kind, approvalId: pending.id, approval: pending, created: false } satisfies ApprovalCheck
       }
-      const { approval } = yield* request({
+      const approval: Approval = {
+        id: crypto.randomUUID(),
         kind,
-        ...(input.action === undefined ? {} : { action: input.action }),
-        ...(input.reason === undefined ? {} : { reason: input.reason }),
+        status: "pending",
+        defaultAction: policy.defaultAction,
+        ...(input.action === undefined ? {} : { action: redactSecrets(input.action) }),
+        ...(input.reason === undefined ? {} : { reason: redactSecrets(input.reason) }),
         ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
         ...(input.taskCode === undefined ? {} : { taskCode: input.taskCode }),
-        now,
-      })
+        requestedAt: now,
+        expiresAt: now + policy.ttlMs,
+      }
+      yield* write(approval)
       return { allowed: false, kind, approvalId: approval.id, approval, created: true } satisfies ApprovalCheck
     })
 

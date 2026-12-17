@@ -95,6 +95,18 @@ export function createNotificationStore(storage: StorageDomain, directory: strin
       }),
     )
 
+  /**
+   * 一次扫描同时产出最新 N 条通知与全部未读数：
+   * TUI snapshot 原来分别 list({limit:20}) 与 list({unreadOnly:true}) 导致每次轮询两次全量 scan。
+   */
+  const summary = (limit = 20) =>
+    scan().pipe(
+      Effect.map((notifications) => ({
+        notifications: notifications.slice(0, Math.max(0, limit)),
+        unread: notifications.filter((item) => item.readAt === undefined).length,
+      })),
+    )
+
   const ack = (id: string, now = Date.now()) =>
     Effect.gen(function* () {
       const notifications = yield* scan()
@@ -119,7 +131,7 @@ export function createNotificationStore(storage: StorageDomain, directory: strin
       return updated
     })
 
-  return { directory, scan, list, add, ack, ackAll }
+  return { directory, scan, list, summary, add, ack, ackAll }
 }
 
 export type NotificationStore = ReturnType<typeof createNotificationStore>

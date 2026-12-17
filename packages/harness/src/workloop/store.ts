@@ -46,6 +46,82 @@ function drop<T extends object, K extends keyof T>(obj: T, ...keys: K[]): Omit<T
   return copy as Omit<T, K>
 }
 
+const failedStatuses = new Set<TaskStatus>(["blocked", "cancelled", "skipped"])
+
+/**
+ * 纯函数：从任务快照选出 ready 任务（priority desc、createdAt asc、id 字典序）。
+ * 依赖状态映射只构建一次，避免原来在 filter 内为每个任务重复建 Map 的 O(n²) 开销。
+ */
+export function selectReadyTasks(tasks: ReadonlyArray<Task>, now = Date.now()): Task[] {
+  const byCode = new Map(tasks.map((task) => [task.code, task] as const))
+  return tasks
+    .filter((task) => {
+      if (task.status !== "pending") return false
+      if (task.nextAutoAt !== undefined && task.nextAutoAt > now) return false
+      return task.dependsOn.every((dep) => byCode.get(dep)?.status === "done")
+    })
+    .sort((a, b) => b.priority - a.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+}
+
+/**
+ * 纯函数：一次反向邻接表 + 队列求出所有需要因上游失败而 skipped 的 pending 任务。
+ * 原实现每轮重建 Map 并全表扫描到不动点，深度依赖链在逆序存储下是 O(n²)；
+ * 这里每个任务/依赖边只处理常数次，同时保留“dependsOn 声明顺序中的第一个失败上游”作为 blockedReason。
+ */
+export function findUpstreamSkips(tasks: ReadonlyArray<Task>, now: number): Task[] {
+  const statusByCode = new Map(tasks.map((task) => [task.code, task.status] as const))
+  const dependentsByCode = new Map<string, number[]>()
+  for (let index = 0; index < tasks.length; index += 1) {
+    const task = tasks[index]!
+    if (task.status !== "pending") continue
+    for (const dep of task.dependsOn) {
+      const dependents = dependentsByCode.get(dep)
+      if (dependents === undefined) dependentsByCode.set(dep, [index])
+      else dependents.push(index)
+    }
+  }
+
+  const skippedIndexes = new Set<number>()
+  const queue: string[] = []
+  for (const task of tasks) {
+    if (failedStatuses.has(task.status)) queue.push(task.code)
+  }
+  const processedCodes = new Set<string>()
+  while (queue.length > 0) {
+    const code = queue.pop()!
+    if (processedCodes.has(code)) continue
+    processedCodes.add(code)
+    const dependents = dependentsByCode.get(code)
+    if (dependents === undefined) continue
+    for (const index of dependents) {
+      if (skippedIndexes.has(index)) continue
+      skippedIndexes.add(index)
+      const skippedCode = tasks[index]!.code
+      statusByCode.set(skippedCode, "skipped")
+      queue.push(skippedCode)
+    }
+  }
+
+  const skipped: Task[] = []
+  for (let index = 0; index < tasks.length; index += 1) {
+    if (!skippedIndexes.has(index)) continue
+    const task = tasks[index]!
+    const upstream = task.dependsOn.find((dep) => {
+      const status = statusByCode.get(dep)
+      return status !== undefined && failedStatuses.has(status)
+    })
+    if (upstream === undefined) continue
+    skipped.push({
+      ...drop(task, "nextAutoAt", "blockedReason"),
+      status: "skipped",
+      blockedReason: `upstream_failed:${upstream}`,
+      finishedAt: now,
+      updatedAt: now,
+    })
+  }
+  return skipped
+}
+
 export function createWorkloopStore(storage: StorageDomain, directory: string) {
   const prefix = prefixFor(directory)
 
@@ -71,40 +147,14 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
 
   const list = () => scan().pipe(Effect.map((tasks) => tasks.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))))
 
-  const failedStatuses = new Set<TaskStatus>(["blocked", "cancelled", "skipped"])
-
   /**
-   * 失败上游传播：反复扫描直到不动点，把依赖 blocked/cancelled/skipped 的 pending 任务标 skipped。
-   * 边界：只处理 pending；running/done 不回溯改写；每次写库后更新内存 map，支持一整条链一次传播。
-   * 坑点：这是基于当前任务快照的内存不动点；若并发新增依赖会由 add 的入口检查补上 skipped。
+   * 失败上游传播：把依赖 blocked/cancelled/skipped 的 pending 任务标 skipped。
+   * 边界：只处理 pending；running/done 不回溯改写；基于当前任务快照求闭包，后继写回由调用方随后可见。
+   * 坑点：若并发新增依赖会由 add 的入口检查补上 skipped；依赖闭包由 findUpstreamSkips 一次算出。
    */
   const propagateSkips = (tasks: ReadonlyArray<Task>, now: number) =>
     Effect.gen(function* () {
-      const all = [...tasks]
-      let changed = true
-      while (changed) {
-        changed = false
-        const byCode = new Map(all.map((task) => [task.code, task] as const))
-        for (let index = 0; index < all.length; index += 1) {
-          const task = all[index]!
-          if (task.status !== "pending") continue
-          const upstream = task.dependsOn.find((dep) => {
-            const status = byCode.get(dep)?.status
-            return status !== undefined && failedStatuses.has(status)
-          })
-          if (upstream === undefined) continue
-          const skipped: Task = {
-            ...drop(task, "nextAutoAt", "blockedReason"),
-            status: "skipped",
-            blockedReason: `upstream_failed:${upstream}`,
-            finishedAt: now,
-            updatedAt: now,
-          }
-          yield* write(skipped)
-          all[index] = skipped
-          changed = true
-        }
-      }
+      for (const skipped of findUpstreamSkips(tasks, now)) yield* write(skipped)
     })
 
   const resolve = (tasks: ReadonlyArray<Task>, ref: string) => {
@@ -210,21 +260,7 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
    * ready 判据：pending + 未到 nextAutoAt + 所有前置任务状态严格为 done。
    * 注意：cancelled/skipped 不算满足；后继会被 propagateSkips 标 skipped，而不是被错误放行。
    */
-  const isReady = (task: Task, tasks: ReadonlyArray<Task>, now: number) => {
-    if (task.status !== "pending") return false
-    if (task.nextAutoAt !== undefined && task.nextAutoAt > now) return false
-    const byCode = new Map(tasks.map((item) => [item.code, item]))
-    return task.dependsOn.every((dep) => byCode.get(dep)?.status === "done")
-  }
-
-  const ready = (now = Date.now()) =>
-    scan().pipe(
-      Effect.map((tasks) =>
-        tasks
-          .filter((task) => isReady(task, tasks, now))
-          .sort((a, b) => b.priority - a.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id)),
-      ),
-    )
+  const ready = (now = Date.now()) => scan().pipe(Effect.map((tasks) => selectReadyTasks(tasks, now)))
 
   /**
    * 认领下一个 ready 任务（按 priority desc、createdAt asc、id 字典序，保证确定性）。
@@ -234,9 +270,7 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
   const claimNext = (now = Date.now(), leaseMs = DEFAULT_WORKER_LEASE_MS) =>
     Effect.gen(function* () {
       const tasks = yield* scan()
-      const next = tasks
-        .filter((task) => isReady(task, tasks, now))
-        .sort((a, b) => b.priority - a.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id))[0]
+      const next = selectReadyTasks(tasks, now)[0]
       if (!next) return undefined
       // 认领即进入 dispatched：清掉上一轮会话/停滞状态，但保留 recoveryAttempts 作为跨重派的审计累计。
       const claimed: Task = {
@@ -260,19 +294,22 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
     Effect.gen(function* () {
       const normalizedPatch =
         patch.dependsOn === undefined ? patch : { ...patch, dependsOn: [...new Set(patch.dependsOn)] }
-      if (normalizedPatch.dependsOn !== undefined) {
-        const tasks = yield* scan()
-        assertDag(tasks, task.code, normalizedPatch.dependsOn)
-      }
+      const needsDagCheck = normalizedPatch.dependsOn !== undefined
       const now = Date.now()
       const next: Task = { ...task, ...normalizedPatch, updatedAt: now }
+      const needsPropagation = next.status === "blocked" || next.status === "cancelled" || next.status === "skipped"
+      if (!needsDagCheck && !needsPropagation) {
+        yield* write(next)
+        return next
+      }
+      // 一次全量扫描同时服务 DAG 校验与失败传播，避免同一 update 内重复 scan。
+      const tasks = yield* scan()
+      if (needsDagCheck) assertDag(tasks, task.code, normalizedPatch.dependsOn!)
       yield* write(next)
-      if (next.status === "blocked" || next.status === "cancelled" || next.status === "skipped") {
-        const tasks = yield* scan()
-        yield* propagateSkips(
-          tasks.map((item) => (item.id === next.id ? next : item)),
-          now,
-        )
+      if (needsPropagation) {
+        const replaced = tasks.map((item) => (item.id === next.id ? next : item))
+        if (!tasks.some((item) => item.id === next.id)) replaced.push(next)
+        yield* propagateSkips(replaced, now)
       }
       return next
     })
@@ -319,28 +356,24 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
     )
 
   const cancel = (code: string) =>
-    byCode(code).pipe(
-      Effect.flatMap((task) => {
-        if (task.status === "done") return Effect.fail(new CodedError("E_WORKLOOP_TRANSITION", "已完成任务不能取消", 1))
-        const now = Date.now()
-        const next: Task = {
-          ...drop(task, "nextAutoAt", "leaseExpiresAt", "heartbeatAt"),
-          status: "cancelled",
-          finishedAt: now,
-          updatedAt: now,
-        }
-        return write(next).pipe(
-          Effect.flatMap(() => scan()),
-          Effect.flatMap((tasks) =>
-            propagateSkips(
-              tasks.map((item) => (item.id === next.id ? next : item)),
-              now,
-            ),
-          ),
-          Effect.as(next),
-        )
-      }),
-    )
+    Effect.gen(function* () {
+      const tasks = yield* scan()
+      const task = resolve(tasks, code)
+      if (task.status === "done") return yield* Effect.fail(new CodedError("E_WORKLOOP_TRANSITION", "已完成任务不能取消", 1))
+      const now = Date.now()
+      const next: Task = {
+        ...drop(task, "nextAutoAt", "leaseExpiresAt", "heartbeatAt"),
+        status: "cancelled",
+        finishedAt: now,
+        updatedAt: now,
+      }
+      yield* write(next)
+      yield* propagateSkips(
+        tasks.map((item) => (item.id === next.id ? next : item)),
+        now,
+      )
+      return next
+    })
 
   /**
    * 失败自动重排队（有界重试/worker 重派共用）：回到 pending 并写 nextAutoAt，清掉会话与租约，
