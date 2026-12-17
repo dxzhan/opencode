@@ -44,6 +44,7 @@ export const TaskSummary = Schema.Struct({
   recoveryAttempts: Schema.optionalKey(Schema.Finite),
   lastRecoveryAction: Schema.optionalKey(Schema.String),
   lastRecoveryAt: Schema.optionalKey(Schema.Finite),
+  recoveryInterruptAt: Schema.optionalKey(Schema.Finite),
   sessionID: Schema.optionalKey(Schema.String),
   blockedReason: Schema.optionalKey(Schema.String),
   blockedKind: Schema.optionalKey(Schema.String),
@@ -123,6 +124,24 @@ export const AutonomyHeartbeatView = Schema.Struct({
 }).annotate({ identifier: "Workloop.AutonomyHeartbeatView" })
 export type AutonomyHeartbeatView = typeof AutonomyHeartbeatView.Type
 
+export const WorkloopControlStateView = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  mode: Schema.Literals(["enabled", "paused", "stopped"]),
+  updatedAt: Schema.Finite,
+  updatedBy: Schema.optionalKey(Schema.String),
+  reason: Schema.optionalKey(Schema.String),
+  invalid: Schema.optionalKey(Schema.Boolean),
+}).annotate({ identifier: "Workloop.ControlState" })
+export type WorkloopControlStateView = typeof WorkloopControlStateView.Type
+
+export const WorkloopControlView = Schema.Struct({
+  global: WorkloopControlStateView,
+  project: WorkloopControlStateView,
+  effective: Schema.Literals(["enabled", "paused", "stopped"]),
+  reason: Schema.String,
+}).annotate({ identifier: "Workloop.ControlView" })
+export type WorkloopControlView = typeof WorkloopControlView.Type
+
 export const AutonomyView = Schema.Struct({
   configured: Schema.Boolean,
   status: Schema.String,
@@ -130,6 +149,7 @@ export const AutonomyView = Schema.Struct({
   state: AutonomyStateView,
   heartbeat: Schema.optionalKey(AutonomyHeartbeatView),
   configError: Schema.optionalKey(Schema.String),
+  control: Schema.optionalKey(WorkloopControlView),
 }).annotate({ identifier: "Workloop.AutonomyView" })
 export type AutonomyView = typeof AutonomyView.Type
 
@@ -177,6 +197,7 @@ export const TaskDetail = Schema.Struct({
   recoveryAttempts: Schema.optionalKey(Schema.Finite),
   lastRecoveryAction: Schema.optionalKey(Schema.String),
   lastRecoveryAt: Schema.optionalKey(Schema.Finite),
+  recoveryInterruptAt: Schema.optionalKey(Schema.Finite),
   createdAt: Schema.Finite,
   updatedAt: Schema.Finite,
   startedAt: Schema.optionalKey(Schema.Finite),
@@ -212,6 +233,7 @@ export const ControlInput = Schema.Struct({
     "reset_autonomy",
     "add_task",
     "update_task",
+    "set_control",
   ]),
   code: Schema.optionalKey(Schema.String),
   title: Schema.optionalKey(Schema.String),
@@ -221,6 +243,9 @@ export const ControlInput = Schema.Struct({
   agent: Schema.optionalKey(Schema.String),
   model: Schema.optionalKey(Schema.String),
   maxAttempts: Schema.optionalKey(Schema.Finite),
+  scope: Schema.optionalKey(Schema.Literals(["global", "project"])),
+  mode: Schema.optionalKey(Schema.Literals(["enabled", "paused", "stopped"])),
+  reason: Schema.optionalKey(Schema.String),
 }).annotate({ identifier: "Workloop.ControlInput" })
 export type ControlInput = typeof ControlInput.Type
 

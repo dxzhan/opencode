@@ -38,16 +38,24 @@ function context(
   },
 ) {
   const calls = {
-    control: [] as Array<{ action: string; code?: string }>,
+    control: [] as Array<{ action: string; code?: string; scope?: string; mode?: string }>,
     ack: [] as Array<{ id?: string; all?: boolean }>,
     decideApproval: [] as Array<{ id: string; decision: string }>,
+    snapshots: 0,
+    details: 0,
     toasts: [] as Array<{ title?: string; message: string; variant?: string }>,
   }
   const commands: Array<{ bind?: string; enabled?: boolean | (() => boolean); run: () => unknown }> = []
   const rpc = {
-    snapshot: async () => snapshot,
-    detail: async () => detail,
-    control: async (input: { action: string; code?: string }) => {
+    snapshot: async () => {
+      calls.snapshots += 1
+      return snapshot
+    },
+    detail: async () => {
+      calls.details += 1
+      return detail
+    },
+    control: async (input: { action: string; code?: string; scope?: string; mode?: string }) => {
       calls.control.push(input)
       return { ok: true, message: `${input.action} ok` }
     },
@@ -602,6 +610,91 @@ test("workloop DAG view groups tasks by dependency layer and shows executing/blo
     const listFrame = app.captureCharFrame()
     expect(listFrame).toContain("Tasks (5) · list")
     expect(listFrame).not.toContain("DAG by dependency layer")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("workloop manual refresh reloads snapshot+detail with visible toast and switch keys send set_control", async () => {
+  const wall = Date.now()
+  const snapshot: WorkloopSnapshot = {
+    directory: "/project",
+    generatedAt: wall,
+    stats: { pending: 0, running: 0, done: 0, blocked: 1, cancelled: 0, skipped: 0 },
+    tasks: [
+      {
+        id: "b",
+        code: "WL-SELF-PERFORMANCE-R2",
+        title: "自主迭代：性能优化",
+        status: "blocked",
+        priority: 80,
+        dependsOn: [],
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: wall - 10_000,
+        updatedAt: wall - 1_000,
+        blockedReason: "interrupted by the user",
+      },
+    ],
+    autonomy: {
+      configured: true,
+      status: "active",
+      state: { schemaVersion: 1, noCandidateTicks: 0 },
+      control: {
+        global: { schemaVersion: 1, mode: "enabled", updatedAt: 0 },
+        project: { schemaVersion: 1, mode: "enabled", updatedAt: 0 },
+        effective: "enabled",
+        reason: "enabled",
+      },
+    },
+  }
+  const detail: TaskDetail = {
+    id: "b",
+    code: "WL-SELF-PERFORMANCE-R2",
+    title: "自主迭代：性能优化",
+    brief: "optimize workloop hot path",
+    directory: "/project",
+    status: "blocked",
+    priority: 80,
+    dependsOn: [],
+    attempts: 1,
+    maxAttempts: 2,
+    createdAt: wall - 10_000,
+    updatedAt: wall - 1_000,
+    blockedReason: "interrupted by the user",
+    evidence: [],
+  }
+  const harness = context(snapshot, detail)
+  const app = await testRender(
+    () => <WorkloopPage context={harness.context} onClose={() => {}} pollMs={0} />,
+    { width: 130, height: 42 },
+  )
+  try {
+    await flush(app)
+    const beforeSnapshots = harness.calls.snapshots
+    const beforeDetails = harness.calls.details
+    harness.commands.find((command) => command.bind === "r")?.run()
+    await flush(app)
+    await flush(app)
+    expect(harness.calls.snapshots).toBeGreaterThan(beforeSnapshots)
+    expect(harness.calls.details).toBeGreaterThan(beforeDetails)
+    expect(`${harness.calls.toasts.at(-1)?.title} ${harness.calls.toasts.at(-1)?.message}`).toContain("已刷新")
+
+    // 项目/全局 workloop 开关按键明确调用 set_control（停止前经 confirm）。
+    harness.commands.find((command) => command.bind === "s")?.run()
+    await flush(app)
+    harness.commands.find((command) => command.bind === "h")?.run()
+    await flush(app)
+    harness.commands.find((command) => command.bind === "shift+s")?.run()
+    await flush(app)
+    harness.commands.find((command) => command.bind === "shift+y")?.run()
+    await flush(app)
+    expect(harness.calls.control.slice(-4)).toEqual([
+      { action: "set_control", scope: "project", mode: "stopped" },
+      { action: "set_control", scope: "project", mode: "paused" },
+      { action: "set_control", scope: "global", mode: "stopped" },
+      { action: "set_control", scope: "global", mode: "enabled" },
+    ])
   } finally {
     app.renderer.destroy()
   }

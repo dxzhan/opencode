@@ -15,6 +15,12 @@ import {
   type AutonomyState,
   type WorkloopHeartbeat,
 } from "../workloop/autonomy.js"
+import {
+  readWorkloopControlView,
+  workloopControlMessage,
+  writeWorkloopControl,
+  type WorkloopControlMode,
+} from "../workloop/control.js"
 import { projectTaskDetail, projectSnapshot, projectTaskSummary, taskStats } from "../workloop/projection.js"
 import { createWorkloopStore } from "../workloop/store.js"
 import { parseAutonomyConfig } from "../workloop/autonomy.js"
@@ -188,6 +194,7 @@ export async function projectSnapshotView(
   const tasks = await Effect.runPromise(store.list())
   const base = projectSnapshot(tasks, directory, now)
   const autonomy = readAutonomyView(db, directory, dataDirectory)
+  const control = await Effect.runPromise(readWorkloopControlView(db.storage, directory))
   const notificationStore = createNotificationStore(db.storage, directory)
   const approvals = await Effect.runPromise(
     createApprovalStore(db.storage, directory)
@@ -204,7 +211,13 @@ export async function projectSnapshotView(
     stats: base.stats,
     autonomy: {
       configured: autonomy.configured,
-      status: autonomy.status,
+      status:
+        autonomy.configError !== undefined
+          ? "config_error"
+          : control.effective !== "enabled"
+            ? control.effective
+            : autonomy.status,
+      control,
       ...(autonomy.config === undefined
         ? {}
         : {
@@ -394,6 +407,15 @@ export async function mutateTask(
     if (current.status !== "pending" && current.status !== "blocked") {
       return { ok: false, message: `仅 pending/blocked 任务可编辑（当前 ${current.status}）` }
     }
+    if (input.title !== undefined && typeof input.title !== "string") return { ok: false, message: "title 必须是字符串" }
+    if (input.brief !== undefined && typeof input.brief !== "string") return { ok: false, message: "brief 必须是字符串" }
+    if (input.priority !== undefined && typeof input.priority !== "number") return { ok: false, message: "priority 必须是数字" }
+    if (input.dependsOn !== undefined && !Array.isArray(input.dependsOn))
+      return { ok: false, message: "dependsOn 必须是字符串数组" }
+    if (input.agent !== undefined && typeof input.agent !== "string") return { ok: false, message: "agent 必须是字符串" }
+    if (input.model !== undefined && typeof input.model !== "string") return { ok: false, message: "model 必须是字符串" }
+    if (input.maxAttempts !== undefined && typeof input.maxAttempts !== "number")
+      return { ok: false, message: "maxAttempts 必须是数字" }
     const patch: Record<string, unknown> = {}
     if (typeof input.title === "string" && input.title.trim() !== "") patch.title = input.title.trim()
     if (typeof input.brief === "string" && input.brief.trim() !== "") patch.brief = input.brief
@@ -401,11 +423,63 @@ export async function mutateTask(
     if (Array.isArray(input.dependsOn)) {
       patch.dependsOn = input.dependsOn.filter((item): item is string => typeof item === "string")
     }
+    if (typeof input.agent === "string" && input.agent.trim() !== "") patch.agent = input.agent.trim()
+    if (typeof input.model === "string" && input.model.trim() !== "") patch.model = input.model.trim()
+    if (typeof input.maxAttempts === "number") patch.maxAttempts = input.maxAttempts
+    if (Object.keys(patch).length === 0) {
+      return { ok: false, message: "update_task 至少需要 title/brief/priority/dependsOn/agent/model/maxAttempts 之一" }
+    }
     const task = await Effect.runPromise(store.update(current, patch as never))
     return { ok: true, message: `已更新任务 ${task.code}`, task: projectTaskSummary(task) }
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : String(error) }
   }
+}
+
+export async function setWorkloopControl(
+  db: HarnessDb,
+  input: {
+    readonly scope: "global" | "project"
+    readonly directory?: string
+    readonly mode: WorkloopControlMode
+    readonly actor: string
+    readonly reason?: string
+  },
+): Promise<{ ok: boolean; message: string }> {
+  try {
+    if (input.scope === "project" && (!input.directory || input.directory.trim() === ""))
+      return { ok: false, message: "项目开关需要 directory" }
+    await Effect.runPromise(
+      writeWorkloopControl(db.storage, {
+        scope: input.scope,
+        ...(input.scope === "project" ? { directory: input.directory! } : {}),
+        mode: input.mode,
+        updatedBy: input.actor,
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
+      }),
+    )
+    return { ok: true, message: `${workloopControlMessage(input.mode)}（${input.scope === "global" ? "全局" : input.directory}）` }
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** 停止 workloop 时把指定项目 running 任务退回 pending，返回原 sessionID 列表供 HTTP 层中断主 server 会话。 */
+export async function requeueRunningTasksForStop(
+  db: HarnessDb,
+  directory: string,
+): Promise<Array<{ readonly code: string; readonly sessionID?: string }>> {
+  const store = createWorkloopStore(db.storage, directory)
+  const tasks = await Effect.runPromise(store.list())
+  const interrupted: Array<{ code: string; sessionID?: string }> = []
+  for (const task of tasks) {
+    if (task.status !== "running") continue
+    interrupted.push({ code: task.code, ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }) })
+    await Effect.runPromise(
+      store.requeueTask(task, { nextAutoAt: Date.now(), now: Date.now() }),
+    ).catch(() => undefined)
+  }
+  return interrupted
 }
 
 export async function setAutonomyState(

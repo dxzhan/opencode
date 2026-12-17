@@ -8,6 +8,7 @@
 - 详细观测与操作迁移到 Web：DAG 交互图、任务详情与流水线证据日志、自主循环/心跳/事件/指标趋势、审批/通知、评估报告、配置编辑与写操作控制台。
 - **TUI 与 Web 功能对等（2026-12-17 用户更正）**：TUI 是日常主入口，不再精简为仅基本状态；`/workloop` 提供 Tasks/Live/Approvals/Events/Config 视图与写操作控制，Web 为互补/可视化增强。
 - **实时模型交互输出**：Web/TUI 都展示会话消息与工具调用（类 TUI 时间线，工具默认折叠摘要、可展开完整并自动脱敏），支持流式增量、历史回放/分页加载、自动滚动与暂停、单条截断展开、`本机查看原文` 二次确认。数据经主 opencode server API/events SSE 读取，不复制进 `harness.db`。
+- **Workloop 开关键（防无限运行）**：全局与项目级 `enabled | paused | stopped` 状态存 harness.db KV，取最严格生效；`paused` 停止新派发与自主补货（运行中 worker 允许收尾结算），`stopped` 停止并中断运行中 worker、任务退回 pending。CLI `opencode workloop control --mode ... [--global]`、Web 顶部徽标与自主循环页开关、TUI `h/s/y`（项目）/`shift+h/s/y`（全局）以及 RPC `control action=set_control` 全部走同一状态；`OPENCODE_WORKLOOP_DISABLED=1` 可作环境级兜底。损坏控制状态按 paused 安全侧处理。
 - **同源入口**：`opencode serve` 将 `/workloop` 同源反代到独立工作台服务（保留 SSE/CSRF/Origin 校验并重写 Host/Origin/HTML 路径），独立端口 `49375` 仍可直连兜底。
 - 不修改官方 `opencode.db`；新增的观测/审计/采样表只放在独立 `harness.db`（自有迁移 v3、保留策略与清理）。
 - 不把运行态写入项目目录；配置只写全局记忆目录；日志只读任务 evidence 声明的路径。

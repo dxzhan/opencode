@@ -145,11 +145,14 @@ export function WorkloopPage(props: {
   const [showToolDetails, setShowToolDetails] = createSignal(false)
   const [logText, setLogText] = createSignal<string>()
   const [logPath, setLogPath] = createSignal<string>()
+  const [refreshing, setRefreshing] = createSignal(false)
+  const [lastRefreshedAt, setLastRefreshedAt] = createSignal(Date.now())
 
   const tasks = createMemo(() => sortTasks(snapshot()?.tasks ?? []))
   const dag = createMemo(() => buildWorkloopDag(snapshot()?.tasks ?? []))
   const autonomy = createMemo(() => snapshot()?.autonomy)
   const autonomyInfo = createMemo(() => autonomySummary(autonomy()))
+  const control = createMemo(() => snapshot()?.autonomy?.control)
   const unread = createMemo(() => unreadNotifications(snapshot()))
   const approvals = createMemo(() => pendingApprovals(snapshot()))
   const notifications = createMemo(() => snapshot()?.notifications ?? [])
@@ -452,6 +455,53 @@ export function WorkloopPage(props: {
     })
     toast("Workloop", result.message, result.ok ? "success" : "error")
   }
+  /** 手动 r 刷新：按当前页签刷新全部相关数据（snapshot/详情/sessions/观测/配置/评估），并给出明确 toast/时间反馈。 */
+  const refreshAll = async () => {
+    if (refreshing()) return
+    setRefreshing(true)
+    try {
+      await feed.refresh()
+      if (tab() === "tasks") {
+        const task = selectedTask()
+        if (task !== undefined) await feed.loadDetail(task.code)
+      } else if (tab() === "sessions") {
+        await refreshSessions()
+        const row = selectedSession()
+        if (row !== undefined) await dataAccess().session?.message?.sync?.(row.id).catch(() => undefined)
+      } else if (tab() === "events") {
+        await feed.loadObservability()
+        const report = selectedEvaluation()
+        if (report !== undefined) await feed.loadEvaluation(report.name)
+      } else if (tab() === "config") {
+        await feed.loadConfig()
+      }
+      setLastRefreshedAt(Date.now())
+      if (error() !== undefined) {
+        toast("Workloop 刷新失败", error() ?? "unknown error", "error")
+      } else {
+        const suffix = tab() === "tasks" && selectedTask() !== undefined ? ` · ${selectedTask()!.code}` : ""
+        toast("Workloop 已刷新", `${formatTime(lastRefreshedAt())} · ${tasks().length} 个任务${suffix}`, "info")
+      }
+    } catch (cause) {
+      toast("Workloop 刷新失败", cause instanceof Error ? cause.message : String(cause), "error")
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  const setWorkloopMode = async (scope: "project" | "global", mode: "enabled" | "paused" | "stopped") => {
+    if (
+      mode === "stopped" &&
+      !(await confirm(
+        `Stop ${scope === "global" ? "GLOBAL" : "project"} workloop?`,
+        "Running workers in scope will be interrupted and requeued as pending.",
+      ))
+    )
+      return
+    const result = await feed.control({ action: "set_control", scope, mode })
+    toast("Workloop", result.message, result.ok ? "success" : "error")
+  }
+
   const pauseAutonomy = async () => {
     const result = await feed.control({ action: "pause_autonomy" })
     toast("Autonomy", result.message, result.ok ? "success" : "error")
@@ -525,7 +575,7 @@ export function WorkloopPage(props: {
   props.context.keymap.layer(() => ({
     commands: [
       { bind: "escape", title: "Back", group: "Workloop", run: props.onClose },
-      { bind: "r", title: "Refresh workloop", group: "Workloop", run: () => void feed.refresh() },
+      { bind: "r", title: "Refresh workloop", group: "Workloop", run: () => void refreshAll() },
       { bind: "1", title: "Workloop tasks tab", group: "Workloop", run: () => setTab("tasks") },
       { bind: "2", title: "Workloop live sessions tab", group: "Workloop", run: () => setTab("sessions") },
       { bind: "3", title: "Workloop approvals tab", group: "Workloop", run: () => setTab("approvals") },
@@ -575,6 +625,12 @@ export function WorkloopPage(props: {
       { bind: "d", title: "Deny selected approval", group: "Workloop", run: () => void decideSelectedApproval("deny") },
       { bind: "c", title: "Acknowledge selected notification", group: "Workloop", run: () => void ackSelected() },
       { bind: "b", title: "Acknowledge all notifications", group: "Workloop", run: () => void ackAll() },
+      { bind: "h", title: "Pause project workloop", group: "Workloop", run: () => void setWorkloopMode("project", "paused") },
+      { bind: "s", title: "Stop project workloop", group: "Workloop", run: () => void setWorkloopMode("project", "stopped") },
+      { bind: "y", title: "Enable project workloop", group: "Workloop", run: () => void setWorkloopMode("project", "enabled") },
+      { bind: "shift+h", title: "Pause global workloop", group: "Workloop", run: () => void setWorkloopMode("global", "paused") },
+      { bind: "shift+s", title: "Stop global workloop", group: "Workloop", run: () => void setWorkloopMode("global", "stopped") },
+      { bind: "shift+y", title: "Enable global workloop", group: "Workloop", run: () => void setWorkloopMode("global", "enabled") },
       { bind: "o", title: "Open workloop web console", group: "Workloop", run: () => void openWeb() },
     ],
   }))
@@ -987,8 +1043,15 @@ export function WorkloopPage(props: {
                 </text>
               )}
             </Show>
+            <Show when={control()}>
+              {(ctrl) => (
+                <text fg={ctrl().effective === "stopped" ? theme().text.feedback.error.base : ctrl().effective === "paused" ? theme().text.feedback.warning.base : theme().text.muted} wrapMode="word">
+                  {`control: effective=${ctrl().effective} · global=${ctrl().global.mode} · project=${ctrl().project.mode} · ${ctrl().reason}`}
+                </text>
+              )}
+            </Show>
             <text fg={theme().text.faint} wrapMode="word">
-              p pause autonomy · u resume autonomy · z reset autonomy
+              h pause / s stop / y enable (project) · shift+h/s/y (global) · p/u/z autonomy
             </text>
           </box>
           <scrollbox flexGrow={1} contentOptions={{ minHeight: 0 }}>
@@ -1137,11 +1200,13 @@ export function WorkloopPage(props: {
             </text>
           </Show>
           <text fg={theme().text.muted} wrapMode="none">
-            {`tick ${loading() ? "refreshing…" : "ready"} · ${directory()}`}
+            {`tick ${refreshing() || loading() ? "refreshing…" : "ready"} · ${directory()}`}
           </text>
         </box>
         <text fg={theme().text.muted} wrapMode="none">
-          o web · esc back
+          {refreshing()
+            ? "refreshing…"
+            : `${control()?.effective === "stopped" ? "■" : control()?.effective === "paused" ? "⏸" : "▶"} workloop:${control()?.effective ?? "enabled"} · updated ${formatTime(lastRefreshedAt())} · o web · esc back`}
         </text>
       </box>
 
@@ -1203,7 +1268,7 @@ export function WorkloopPage(props: {
 
       <box flexShrink={0} paddingTop={1}>
         <text fg={theme().text.muted} wrapMode="none">
-          {`1 tasks · 2 live · 3 approvals · 4 events · 5 config · j/k select · o web · r refresh · esc back`}
+          {`1 tasks · 2 live · 3 approvals · 4 events · 5 config · r refresh · h/s/y project switch · shift+h/s/y global · o web · esc back`}
         </text>
       </box>
     </box>

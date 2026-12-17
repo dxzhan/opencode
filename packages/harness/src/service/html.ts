@@ -100,6 +100,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
   <h1>Workloop 管理台</h1>
   <label class="small muted">项目 <select id="project-select"></select></label>
   <span id="server-badge" class="badge">连接中…</span>
+  <span id="control-badge" class="badge">workloop: …</span>
   <span class="badge">v${version}</span>
   <button id="btn-refresh">刷新</button>
   <button id="btn-new-task" class="primary">新建任务</button>
@@ -211,6 +212,18 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     var badge = $("server-badge");
     badge.className = "badge " + (online ? "ok" : "warn");
     badge.textContent = online ? "主服务在线" : "主服务离线 · 只读";
+    var controlBadge = $("control-badge");
+    if (controlBadge) {
+      var ctrl = state.snapshot && state.snapshot.autonomy && state.snapshot.autonomy.control;
+      if (ctrl) {
+        var modeLabel = { enabled: "运行中", paused: "已暂停", stopped: "已停止" }[ctrl.effective] || ctrl.effective;
+        controlBadge.className = "badge " + (ctrl.effective === "stopped" ? "err" : ctrl.effective === "paused" ? "warn" : "ok");
+        controlBadge.textContent = "workloop: " + modeLabel + (ctrl.effective !== "enabled" ? "（" + ctrl.reason + "）" : "");
+      } else {
+        controlBadge.className = "badge";
+        controlBadge.textContent = "workloop: —";
+      }
+    }
     var disable = online === false;
     Array.prototype.forEach.call(document.querySelectorAll("[data-write]"), function (el) { el.disabled = disable; });
   }
@@ -821,7 +834,24 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     var cfg = a.config || {};
     var st = a.state || {};
     var hb = a.heartbeat;
-    return '<div class="card"><h2>自主循环状态：' + esc(a.status) + '</h2>' +
+    var ctrl = a.control || { global: { mode: "enabled" }, project: { mode: "enabled" }, effective: "enabled", reason: "enabled" };
+    function controlRow(scope, label, state) {
+      var mode = (state && state.mode) || "enabled";
+      var btns = ["enabled", "paused", "stopped"].map(function (target) {
+        var text = { enabled: "启用", paused: "暂停", stopped: "停止" }[target];
+        var cls = target === "stopped" ? "danger" : target === "enabled" ? "primary" : "";
+        var active = mode === target ? " style=\"outline:2px solid var(--accent)\"" : "";
+        return '<button data-write class="' + cls + '"' + active + ' data-control-scope="' + scope + '" data-control-mode="' + target + '">' + text + '</button>';
+      }).join("");
+      return '<div class="list-row"><span><b>' + esc(label) + '</b> · 当前 ' + esc(mode) +
+        (state && state.reason ? ' <span class="small muted">(' + esc(state.reason) + ')</span>' : '') +
+        '<br><span class="small muted">' + (scope === "global" ? "影响所有项目/会话" : "仅影响当前项目") + '</span></span><span class="row">' + btns + '</span></div>';
+    }
+    var controlCard = '<div class="card"><div class="row" style="justify-content:space-between"><h2>Workloop 开关（防止无限运行）</h2>' +
+      '<span class="badge ' + (ctrl.effective === "stopped" ? "err" : ctrl.effective === "paused" ? "warn" : "ok") + '">生效：' + esc(ctrl.effective) + '</span></div>' +
+      '<div class="small muted" style="margin-bottom:8px">暂停：不再派发新任务/不自动补货，运行中 worker 允许收尾；停止：立即中断当前项目/全局运行中 worker 并退回 pending，恢复需点“启用”。生效模式取全局/项目/环境变量中最严格者。当前原因：' + esc(ctrl.reason || "enabled") + '</div>' +
+      controlRow("global", "全局开关", ctrl.global) + controlRow("project", "项目开关", ctrl.project) + '</div>';
+    return controlCard + '<div class="card"><h2>自主循环状态：' + esc(a.status) + '</h2>' +
       '<div class="kv"><div class="k">configured</div><div>' + esc(a.configured) + '</div>' +
       '<div class="k">config status</div><div>' + esc(cfg.status || "—") + '</div>' +
       '<div class="k">config file</div><div>' + esc(cfg ? "loop-project.toml" : "未配置") + '</div>' +
@@ -931,6 +961,18 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     var pause = $("auto-pause"); if (pause) pause.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "pause_autonomy" }, "确认暂停自主补货？"); };
     var resume = $("auto-resume"); if (resume) resume.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "resume_autonomy" }, "确认恢复自主补货？"); };
     var reset = $("auto-reset"); if (reset) reset.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "reset_autonomy" }, "确认重置自主补货运行态（清除挂起/SAFE/计数）？"); };
+    Array.prototype.forEach.call(document.querySelectorAll("[data-control-scope]"), function (b) {
+      b.onclick = function () {
+        var scope = b.getAttribute("data-control-scope");
+        var mode = b.getAttribute("data-control-mode");
+        var label = scope === "global" ? "全局" : "当前项目";
+        var action = { enabled: "启用", paused: "暂停", stopped: "停止" }[mode] || mode;
+        var warn = mode === "stopped"
+          ? "确认" + action + label + " workloop？将中断运行中 worker 并退回 pending。"
+          : "确认" + action + label + " workloop？";
+        writeRequest("/api/control", "POST", { directory: state.directory, action: "set_control", scope: scope, mode: mode }, warn);
+      };
+    });
   }
   function bindApprovals() {
     Array.prototype.forEach.call(document.querySelectorAll("[data-approve]"), function (b) {

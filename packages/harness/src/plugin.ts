@@ -76,9 +76,20 @@ import {
   writeAutonomyState,
   writeHeartbeat,
 } from "./workloop/autonomy.js"
+import {
+  readWorkloopControlView,
+  workloopControlMessage,
+  writeWorkloopControl,
+  type WorkloopControlView,
+} from "./workloop/control.js"
 import { DEFAULT_WORKER_LEASE_MS, leaseDeadline } from "./workloop/lease.js"
 import { createLoopLeaseController } from "./workloop/loop-lease.js"
-import { decideWorkerMonitor, type WorkerMonitorNotice, type WorkerProbe } from "./workloop/monitor.js"
+import {
+  decideWorkerMonitor,
+  isExpectedRecoveryInterrupt,
+  type WorkerMonitorNotice,
+  type WorkerProbe,
+} from "./workloop/monitor.js"
 import { resolveTaskModel, WORKLOOP_SESSION_SOURCE } from "./workloop/model-select.js"
 import { loadPipeline, runTaskStagesAsync } from "./workloop/pipeline.js"
 import { Task, type StageEvidence } from "./workloop/model.js"
@@ -586,6 +597,18 @@ export const Plugin = define({
      * 构造 TUI 展示所需的自主循环投影：配置解析失败不抛出，而是显式标 status=config_error + configError，
      * 让用户直接看到锚点问题（例如旧服务版本不认 round_deadline_ms），而不是黑盒沉默或只出现在日志里。
      */
+    const readControl = () =>
+      readWorkloopControlView(storage, directory, hostEnvironment()).pipe(
+        Effect.catchCause(() =>
+          Effect.succeed<WorkloopControlView>({
+            global: { schemaVersion: 1, mode: "paused", updatedAt: 0, invalid: true, reason: "control read failed" },
+            project: { schemaVersion: 1, mode: "enabled", updatedAt: 0 },
+            effective: "paused",
+            reason: "control read failed (safe paused)",
+          }),
+        ),
+      )
+
     const autonomyView = () =>
       Effect.gen(function* () {
         const state = yield* readAutonomyState(storage, directory).pipe(
@@ -594,6 +617,7 @@ export const Plugin = define({
         const heartbeat = yield* readHeartbeat(storage, directory).pipe(
           Effect.catchCause(() => Effect.succeed(undefined)),
         )
+        const control = yield* readControl()
         let config: ReturnType<typeof loadAutonomyConfig> = undefined
         let configError: string | undefined
         try {
@@ -603,6 +627,7 @@ export const Plugin = define({
         }
         const effective = (() => {
           if (configError !== undefined) return "config_error"
+          if (control.effective === "stopped" || control.effective === "paused") return control.effective
           if (config === undefined) {
             if (state.manualPaused === true) return "paused"
             if (state.suspendedAt !== undefined) return "suspended"
@@ -617,6 +642,7 @@ export const Plugin = define({
         return {
           configured: config !== undefined,
           status: effective,
+          control,
           ...(config === undefined
             ? {}
             : {
@@ -739,10 +765,44 @@ export const Plugin = define({
                     if (input.dependsOn !== undefined) patch.dependsOn = input.dependsOn
                     if (input.agent !== undefined) patch.agent = input.agent
                     if (input.model !== undefined) patch.model = input.model
+                    if (input.maxAttempts !== undefined) patch.maxAttempts = input.maxAttempts
+                    if (Object.keys(patch).length === 0) {
+                      return { ok: false, message: "update_task 至少需要 title/brief/priority/dependsOn/agent/model/maxAttempts 之一" }
+                    }
                     const updated = yield* Effect.result(store.update(current.success, patch as never))
                     return Result.isSuccess(updated)
                       ? { ok: true, message: `已更新任务 ${updated.success.code}` }
                       : { ok: false, message: errorText(updated.failure) }
+                  }
+                  if (input.action === "set_control") {
+                    const mode = input.mode
+                    if (mode === undefined) return { ok: false, message: "set_control 需要 mode=enabled|paused|stopped" }
+                    const scope = input.scope ?? "project"
+                    yield* writeWorkloopControl(storage, {
+                      scope,
+                      ...(scope === "project" ? { directory } : {}),
+                      mode,
+                      updatedBy: "tui",
+                      ...(input.reason === undefined ? {} : { reason: input.reason }),
+                    })
+                    if (mode === "stopped") {
+                      const tasks = yield* store.list()
+                      for (const task of tasks.filter((item) => item.status === "running")) {
+                        const sid = task.sessionID
+                        yield* store
+                          .requeueTask(task, { nextAutoAt: Date.now(), now: Date.now() })
+                          .pipe(Effect.catchCause(() => Effect.void))
+                        if (sid !== undefined) {
+                          yield* ctx.session
+                            .interrupt({ sessionID: sid as never, resume: false })
+                            .pipe(
+                              Effect.timeoutOption(WORKER_CONTROL_TIMEOUT),
+                              Effect.catchCause(() => Effect.void),
+                            )
+                        }
+                      }
+                    }
+                    return { ok: true, message: workloopControlMessage(mode) }
                   }
                   if (input.action === "pause_autonomy") {
                     const state = yield* readAutonomyState(storage, directory)
@@ -1953,6 +2013,7 @@ export const Plugin = define({
       const decision = decideFailureRetry({
         task,
         evidence: evidenceHistory,
+        currentEvidence,
         ...(pipeline === undefined ? {} : { pipeline }),
         now,
       })
@@ -1999,7 +2060,8 @@ export const Plugin = define({
     /**
      * 任务结算：只有 pipeline 阶段全部 pass 才写 done；失败交给 failTask 做有界重试/阻塞。
      * 结算前后都校验 loop lease fence，防止假死恢复的旧实例覆盖新实例的任务状态。
-     * 使用异步 pipeline：子进程等待与日志写入期间不阻塞事件循环。
+     * 使用异步 pipeline：子进程等待与日志写入期间不阻塞事件循环；周期进度回调续租+刷新心跳
+     * （phase=settle），避免 dev/test/doc 总时长超过 loop lease TTL 时被误判接管而丢弃结算。
      */
     const settle = (task: Task) =>
       Effect.gen(function* () {
@@ -2007,7 +2069,11 @@ export const Plugin = define({
           try {
             return {
               ok: true as const,
-              value: await runTaskStagesAsync(task, { projectRoot: directory, dataDirectory: global.data }),
+              value: await runTaskStagesAsync(task, {
+                projectRoot: directory,
+                dataDirectory: global.data,
+                onProgress: () => pulseLoopProgress("settle"),
+              }),
             }
           } catch (error) {
             return { ok: false as const, message: error instanceof Error ? error.message : String(error) }
@@ -2029,6 +2095,7 @@ export const Plugin = define({
             blockedKind: undefined,
             blockedRetryAt: undefined,
             infraFailures: undefined,
+            recoveryInterruptAt: undefined,
           })
           yield* notifyBestEffort({
             level: "success",
@@ -2086,8 +2153,23 @@ export const Plugin = define({
     const interruptWorker = (sessionID: never) =>
       ctx.session.interrupt({ sessionID, resume: false }).pipe(
         Effect.timeoutOption(WORKER_CONTROL_TIMEOUT),
+        Effect.map((result) => (Option.isSome(result) ? result.value.interrupted : undefined)),
+        Effect.tap((accepted) =>
+          accepted === undefined
+            ? Effect.logWarning("worker interrupt timed out", { sessionID: String(sessionID) })
+            : Effect.void,
+        ),
         Effect.catchCause((cause) => Effect.logWarning("worker interrupt failed", { cause }).pipe(Effect.as(undefined))),
       )
+
+    /**
+     * 记录 monitor 主动中断的期望事件：只有中断确实被接受（true）或超时不确定时才打标记；
+     * interrupt 返回 false（本来空闲）不会产生 interrupted 事件，不能留下可能误吞真实用户中断的标记。
+     */
+    const markExpectedRecoveryInterrupt = (task: Task, interruption: boolean | undefined) =>
+      interruption === false
+        ? Effect.succeed(task)
+        : store.update(task, { recoveryInterruptAt: Date.now() })
 
     const notifyMonitor = (notice: WorkerMonitorNotice, task: Task) =>
       notifyBestEffort({
@@ -2280,6 +2362,7 @@ export const Plugin = define({
         }
       })
       const roundDeadlineMs = autonomyConfig?.roundDeadlineMs ?? DEFAULT_WORKER_LEASE_MS
+      const control = yield* readControl()
 
       yield* lock.withPermit(
         Effect.gen(function* () {
@@ -2312,6 +2395,33 @@ export const Plugin = define({
           }
           const tasks = reconciled.tasks
           const running = tasks.filter((task) => task.status === "running")
+          if (control.effective === "stopped") {
+            let stoppedCount = 0
+            for (const task of running) {
+              const sessionID = task.sessionID
+              yield* store
+                .requeueTask(task, { nextAutoAt: Date.now(), now: Date.now() })
+                .pipe(Effect.catchCause(() => Effect.void))
+              if (sessionID !== undefined) {
+                yield* ctx.session
+                  .interrupt({ sessionID: sessionID as never, resume: false })
+                  .pipe(Effect.timeoutOption(WORKER_CONTROL_TIMEOUT), Effect.catchCause(() => Effect.void))
+              }
+              stoppedCount += 1
+            }
+            if (stoppedCount > 0) {
+              yield* Effect.logInfo("workloop stopped: running workers interrupted and requeued", {
+                count: stoppedCount,
+              })
+              yield* notifyBestEffort({
+                level: "warning",
+                kind: "workloop.stopped",
+                title: "Workloop stopped",
+                body: `Workloop 已停止：中断 ${stoppedCount} 个运行中 worker 并退回 pending，等待用户恢复。`,
+              })
+            }
+            return
+          }
           let active = false
           for (const task of running) {
             // 每个 running worker 都必须经过探测和状态机，不允许 tick 无限等 worker 返回。
@@ -2347,12 +2457,15 @@ export const Plugin = define({
             }
             if (decision.action === "resume") {
               active = true
+              // 暂停状态下只观测/结算，不自动续作或重派新 session。
+              if (control.effective !== "enabled") continue
               if (!loopLease.verify(Date.now())) return
               const updated = yield* store.update(task, decision.patch)
               yield* notifyMonitor(decision.notice, updated)
-              yield* interruptWorker(sessionID)
+              const interruption = yield* interruptWorker(sessionID)
+              const resumed = yield* markExpectedRecoveryInterrupt(updated, interruption)
               const promptResult = yield* ctx.session
-                .prompt({ sessionID, text: resumePrompt(updated, decision.reason) })
+                .prompt({ sessionID, text: resumePrompt(resumed, decision.reason) })
                 .pipe(
                   Effect.as({ ok: true as const }),
                   Effect.catchCause((cause) =>
@@ -2364,18 +2477,22 @@ export const Plugin = define({
                   ),
                 )
               if (!promptResult.ok) {
-                yield* failTask(updated, `worker resume failed: ${promptResult.cause}`)
+                yield* failTask(resumed, `worker resume failed: ${promptResult.cause}`)
               }
               continue
             }
             // redispatch：先中断旧会话，再交给 failTask 走有界重试/新会话重新派出；attempts 上限仍是硬边界。
             active = true
+            if (control.effective !== "enabled") continue
             if (!loopLease.verify(Date.now())) return
             const updated = yield* store.update(task, decision.patch)
             yield* notifyMonitor(decision.notice, updated)
-            yield* interruptWorker(sessionID)
-            yield* failTask(updated, `worker ${decision.reason} (deadline=${leaseDeadline(task)})`)
+            const interruption = yield* interruptWorker(sessionID)
+            const redispatched = yield* markExpectedRecoveryInterrupt(updated, interruption)
+            yield* failTask(redispatched, `worker ${decision.reason} (deadline=${leaseDeadline(task)})`)
           }
+          // paused/stopped：不执行 blocked 自愈重排，也不认领新任务（避免无限自动派发）。
+          if (control.effective !== "enabled") return
           // blocked monitor：长期 blocked 不是终点。legacy blocked 若归因环境类（如模型路由错误）
           // 立即转成可自愈 environment 并重排；到期 environment blocked 按指数退避自动重入探测，
           // 直到条件恢复任务完成或产生新的明确阻塞证据，避免“永久 blocked 无人处理”。
@@ -2477,29 +2594,33 @@ export const Plugin = define({
           )
         }),
       ).pipe(Effect.catchCause((cause) => Effect.logWarning("harness workloop tick failed", { cause })))
-      if (!loopLease.verify(Date.now())) return
-      // 每任务终态经验教训（异步模型摘要不阻塞 tick，不改变任务结论）。
-      yield* processRetrospectives().pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("harness workloop retrospective pass failed", { cause }).pipe(Effect.asVoid),
-        ),
-      )
-      if (!loopLease.verify(Date.now())) return
-      const autonomy = yield* replenishAutonomy({
-        storage,
-        store,
-        directory,
-        dataDirectory: global.data,
-        lock,
-        fence: () => loopLease.verify(Date.now()),
-        onCheckProgress: () => pulseLoopProgress("autonomy_check"),
-      }).pipe(
-        Effect.catchCause((cause) => {
-          return Effect.logWarning("harness autonomy replenish failed", { cause }).pipe(Effect.as(undefined))
-        }),
-      )
-      if (autonomy !== undefined && autonomy.notices.length > 0) {
-        yield* Effect.forEach(autonomy.notices, notifyBestEffort, { discard: true })
+      let heartbeatVerdict: string = control.effective === "enabled" ? "tick" : control.effective
+      if (control.effective === "enabled") {
+        if (!loopLease.verify(Date.now())) return
+        // 每任务终态经验教训（异步模型摘要不阻塞 tick，不改变任务结论）。
+        yield* processRetrospectives().pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("harness workloop retrospective pass failed", { cause }).pipe(Effect.asVoid),
+          ),
+        )
+        if (!loopLease.verify(Date.now())) return
+        const autonomy = yield* replenishAutonomy({
+          storage,
+          store,
+          directory,
+          dataDirectory: global.data,
+          lock,
+          fence: () => loopLease.verify(Date.now()),
+          onCheckProgress: () => pulseLoopProgress("autonomy_check"),
+        }).pipe(
+          Effect.catchCause((cause) => {
+            return Effect.logWarning("harness autonomy replenish failed", { cause }).pipe(Effect.as(undefined))
+          }),
+        )
+        if (autonomy !== undefined) heartbeatVerdict = autonomy.status
+        if (autonomy !== undefined && autonomy.notices.length > 0) {
+          yield* Effect.forEach(autonomy.notices, notifyBestEffort, { discard: true })
+        }
       }
       if (!loopLease.verify(Date.now())) return
       if (Date.now() - maintenance.lastAt >= maintenance.intervalMs) {
@@ -2581,7 +2702,7 @@ export const Plugin = define({
         blocked: stats.blocked,
         cancelled: stats.cancelled,
         skipped: stats.skipped,
-        verdict: autonomy?.status ?? "tick",
+        verdict: heartbeatVerdict,
         owner: loopLease.owner,
         epoch: lease.epoch,
         phase: "tick",
@@ -2618,6 +2739,16 @@ export const Plugin = define({
                 ...(event.data.error.retryAfterMs === undefined ? {} : { retryAfterMs: event.data.error.retryAfterMs }),
               })
             if (event.data.reason !== "user") return
+            // monitor 为续作/重派主动中断旧执行也会发布 reason=user 事件；任务带期望标记时
+            // 这只是恢复动作的副产物，不能把 running 任务误判成“被用户打断”而 blocked。
+            if (isExpectedRecoveryInterrupt(task, Date.now())) {
+              yield* store.update(task, { recoveryInterruptAt: undefined })
+              yield* Effect.logInfo("ignored worker recovery interrupt", {
+                code: task.code,
+                sessionID: event.data.sessionID,
+              })
+              return
+            }
             yield* store.blockTask(task, "interrupted by the user")
             yield* notifyBestEffort({
               level: "warning",

@@ -540,6 +540,27 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
             ),
           },
         }),
+        Spec.make("control", {
+          description: "Set workloop switch mode (enabled/paused/stopped) globally or for a project",
+          params: {
+            mode: Flag.String("mode").pipe(
+              Flag.withDescription("enabled | paused | stopped"),
+              Flag.optional,
+            ),
+            global: Flag.Boolean("global").pipe(
+              Flag.withDescription("Apply to all projects/sessions (global switch)"),
+              Flag.withDefault(false),
+            ),
+            directory: Flag.String("directory").pipe(
+              Flag.withDescription("Project directory for project scope (default: cwd)"),
+              Flag.optional,
+            ),
+            reason: Flag.String("reason").pipe(
+              Flag.withDescription("Optional reason recorded with the switch state"),
+              Flag.optional,
+            ),
+          },
+        }),
       ],
     }),
     Spec.make("workloop-service", {

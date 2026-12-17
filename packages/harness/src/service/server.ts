@@ -18,7 +18,9 @@ import {
   projectSnapshotView,
   readEvidenceLog,
   readAutonomyView,
+  requeueRunningTasksForStop,
   setAutonomyState,
+  setWorkloopControl,
   taskSummaryFor,
 } from "./store.js"
 import { readWorkloopConfig, writeWorkloopConfig, type WorkloopConfigFile } from "./config-store.js"
@@ -991,6 +993,41 @@ export async function startWorkloopServiceServer(
         outcome = await mutateTask(db, directory, "update", input)
       } else if (action === "retry" || action === "cancel") {
         outcome = await mutateTask(db, directory, action, input)
+      } else if (action === "set_control") {
+        const scope = input.scope === "global" ? "global" : "project"
+        const requestedMode = input.mode
+        if (requestedMode !== "enabled" && requestedMode !== "paused" && requestedMode !== "stopped") {
+          return sendJson(response, 400, { ok: false, message: "set_control 需要 mode=enabled|paused|stopped" })
+        }
+        outcome = await setWorkloopControl(db, {
+          scope,
+          ...(scope === "project" ? { directory } : {}),
+          mode: requestedMode,
+          actor: "web",
+          ...(typeof input.reason === "string" ? { reason: input.reason } : {}),
+        })
+        if (outcome.ok && requestedMode === "stopped") {
+          const targetDirectories =
+            scope === "global" ? projects.map((item) => item.directory) : [directory]
+          const registration = readMainServiceRegistration(options.stateDirectory)
+          for (const target of targetDirectories) {
+            const interrupted = await requeueRunningTasksForStop(db, target)
+            for (const item of interrupted) {
+              if (item.sessionID !== undefined && registration !== undefined) {
+                await fetch(
+                  new URL(`/api/session/${encodeURIComponent(item.sessionID)}/interrupt`, registration.url),
+                  {
+                    method: "POST",
+                    headers: { ...mainServiceAuthHeaders(registration), "content-type": "application/json" },
+                    body: JSON.stringify({ resume: false }),
+                    signal: AbortSignal.timeout(5_000),
+                  },
+                ).catch(() => undefined)
+              }
+            }
+            if (target !== directory) broadcast("refresh", { directory: target })
+          }
+        }
       } else if (action === "pause_autonomy" || action === "resume_autonomy" || action === "reset_autonomy") {
         outcome = await setAutonomyState(db, directory, action)
       } else if (action === "ack_notification" || action === "ack_all") {

@@ -115,6 +115,7 @@ const Handlers = Runtime.handlers(Commands, {
   workloop: {
     status: () => import("./commands/handlers/workloop/status"),
     open: () => import("./commands/handlers/workloop/open"),
+    control: () => import("./commands/handlers/workloop/control"),
   },
   "workloop-service": () => import("./commands/handlers/workloop-service"),
   serve: () => import("./commands/handlers/serve"),
