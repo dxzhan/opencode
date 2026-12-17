@@ -20,6 +20,10 @@ import { decodeTask, type Candidate, type StageEvidence, type Task, type TaskSta
  * - 坑点/待完善：
  *   * 没有跨 key 事务：scan 后写多个 key 期间若进程崩溃可能部分更新；由单项目串行 tick + 幂等重试兜底，
  *     但多进程并发写同一项目仍主要依赖 plugin 的跨进程 loop lease，不是存储层 CAS。
+ *   * `reconcile` 是崩溃/部分写入的恢复入口：重算上游失败传播（幂等）并返回无法解码的损坏 key，
+ *     tick 每拍调用它，避免“blocked 已落盘但后继 skipped 没写成功”留下永久 pending。
+ *   * 损坏任务记录不会被静默伪装成不存在：scan 仍只返回可解码任务，但 reconcile 会显式返回
+ *     `invalidKeys` 供 plugin 告警/通知，便于审计与人工修复。
  *   * `update` 允许任意 patch 改状态；生产路径应走 claimNext/requeueTask/blockTask/retry/cancel。
  */
 
@@ -122,26 +126,44 @@ export function findUpstreamSkips(tasks: ReadonlyArray<Task>, now: number): Task
   return skipped
 }
 
+export interface WorkloopReconcileResult {
+  /** 修正上游失败传播后的完整任务快照（含本次新标 skipped 的任务），可直接供 tick 使用。 */
+  readonly tasks: Task[]
+  readonly skipped: Task[]
+  /** 无法解码或目录不匹配的 task key：显式暴露给调用方告警，不静默当作不存在。 */
+  readonly invalidKeys: string[]
+}
+
 export function createWorkloopStore(storage: StorageDomain, directory: string) {
   const prefix = prefixFor(directory)
 
-  const scan = () =>
+  const inspect = () =>
     Effect.gen(function* () {
-      const out: Task[] = []
+      const tasks: Task[] = []
+      const invalidKeys: string[] = []
       let after: string | undefined
       while (true) {
         const page = yield* storage.scan({ prefix, after, limit: 500 })
         for (const entry of page.entries) {
-          if (typeof entry.value !== "string") continue
+          if (typeof entry.value !== "string") {
+            invalidKeys.push(entry.key)
+            continue
+          }
           const task = decodeTask(entry.value)
           // 项目隔离防御：即使 key 前缀因损坏/误写落入本项目命名空间，payload.directory 与当前
           // store 目录不一致的记录也绝不返回，避免其它工作目录的数据泄漏进当前项目的 tool/TUI/调度。
-          if (task._tag === "Some" && task.value.directory === directory) out.push(task.value)
+          if (task._tag !== "Some" || task.value.directory !== directory) {
+            invalidKeys.push(entry.key)
+            continue
+          }
+          tasks.push(task.value)
         }
-        if (page.next === undefined) return out
+        if (page.next === undefined) return { tasks, invalidKeys }
         after = page.next
       }
     })
+
+  const scan = () => inspect().pipe(Effect.map((result) => result.tasks))
 
   const write = (task: Task) => storage.set(keyFor(directory, task.id), JSON.stringify(task))
 
@@ -154,7 +176,27 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
    */
   const propagateSkips = (tasks: ReadonlyArray<Task>, now: number) =>
     Effect.gen(function* () {
-      for (const skipped of findUpstreamSkips(tasks, now)) yield* write(skipped)
+      const skipped = findUpstreamSkips(tasks, now)
+      for (const task of skipped) yield* write(task)
+      return skipped
+    })
+
+  /**
+   * 崩溃/部分写入后的幂等对账入口：
+   * - 重新计算并落盘 pending 后继的上游失败传播（`findUpstreamSkips` 纯函数可安全重放）；
+   * - 同一轮返回修正后的任务快照与无法解码/目录不匹配的损坏 key，调用方可据此告警而非静默丢失记录。
+   * 若写回失败则原样向上抛错（不吞错）；下次 tick 重试即可继续收敛。
+   */
+  const reconcile = (now = Date.now()) =>
+    Effect.gen(function* () {
+      const snapshot = yield* inspect()
+      const skipped = yield* propagateSkips(snapshot.tasks, now)
+      const skippedById = new Map(skipped.map((task) => [task.id, task] as const))
+      return {
+        tasks: snapshot.tasks.map((task) => skippedById.get(task.id) ?? task),
+        skipped,
+        invalidKeys: snapshot.invalidKeys,
+      } satisfies WorkloopReconcileResult
     })
 
   const resolve = (tasks: ReadonlyArray<Task>, ref: string) => {
@@ -375,9 +417,13 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
       return next
     })
 
+  /** 证据历史只增不减：阶段 max_attempts 与审计依赖累计证据，不能再用本轮证据覆盖旧失败记录。 */
+  const appendEvidence = (task: Task, evidence: readonly StageEvidence[] | undefined) =>
+    evidence === undefined ? {} : { evidence: [...(task.evidence ?? []), ...evidence] }
+
   /**
    * 失败自动重排队（有界重试/worker 重派共用）：回到 pending 并写 nextAutoAt，清掉会话与租约，
-   * 但保留 recoveryAttempts 等审计字段与传入 evidence（供流水线/诊断）。不改变 attempts，attempts 只增不减。
+   * 但保留 recoveryAttempts 等审计字段并追加传入 evidence（供流水线/诊断）。不改变 attempts，attempts 只增不减。
    */
   const requeueTask = (
     task: Task,
@@ -390,7 +436,7 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
         status: "pending",
         nextAutoAt: input.nextAutoAt,
         updatedAt: now,
-        ...(input.evidence === undefined ? {} : { evidence: [...input.evidence] }),
+        ...appendEvidence(task, input.evidence),
       }
       yield* write(next)
       return next
@@ -413,7 +459,7 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
         blockedReason: reason,
         finishedAt: now,
         updatedAt: now,
-        ...(input.evidence === undefined ? {} : { evidence: [...input.evidence] }),
+        ...appendEvidence(task, input.evidence),
       }
       yield* write(next)
       const tasks = yield* scan()
@@ -428,6 +474,7 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
     directory,
     scan,
     list,
+    reconcile,
     byCode,
     ready,
     claimNext,

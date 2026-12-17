@@ -239,6 +239,9 @@ export function parsePipeline(src: string): PipelineConfig {
   closeStage()
 
   if (schemaVersion === undefined) throw new CodedError("E_CONFIG_MISSING_KEY", "缺 schema_version", 2)
+  if (stages.length === 0) {
+    throw new CodedError("E_CONFIG_MISSING_KEY", "至少需要一个 [stage.<code>] 阶段，禁止空流水线无条件完成", 2)
+  }
   if (schemaVersion !== PIPELINE_SCHEMA_VERSION) {
     throw new CodedError("E_CONFIG_VERSION", `schema_version=${schemaVersion} 代码支持 ${PIPELINE_SCHEMA_VERSION}`, 2)
   }

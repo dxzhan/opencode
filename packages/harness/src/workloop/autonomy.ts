@@ -876,6 +876,7 @@ export interface ReplenishResult {
     | "cooldown"
     | "rate_limited"
     | "no_candidates"
+    | "fenced"
   readonly created: readonly Task[]
   readonly state: AutonomyState
   readonly notices: readonly AutonomyNotice[]
@@ -891,6 +892,8 @@ export interface ReplenishOptions {
   readonly runCheck?: CheckRunner
   /** 长耗时 check 期间由 runner 周期调用，用于租约续期与心跳，避免正常长检查被误判假死。 */
   readonly onCheckProgress?: () => void
+  /** 跨进程 loop lease fence：返回 false 表示本实例已被接管，必须放弃读写自主状态/新建任务。 */
+  readonly fence?: () => boolean
 }
 
 const configFingerprint = (config: AutonomyConfig) =>
@@ -1001,10 +1004,12 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
   const clock = options.clock ?? Date.now
   const runner = options.runCheck ?? runShellCheck
   const { storage, store, directory, dataDirectory, lock } = options
+  const fenced = () => options.fence !== undefined && !options.fence()
 
   return Effect.gen(function* () {
     const initial = yield* lock.withPermit(
       Effect.gen(function* () {
+        if (fenced()) return { kind: "return" as const, result: emptyResult("fenced", initialAutonomyState()) }
         const config = yield* loadConfigSafe(directory, dataDirectory)
         if (!config) return { kind: "return" as const, result: emptyResult("not_configured", initialAutonomyState()) }
         const now = clock()
@@ -1058,6 +1063,7 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
 
     return yield* lock.withPermit(
       Effect.gen(function* () {
+        if (fenced()) return emptyResult("fenced", initialAutonomyState())
         const config = yield* loadConfigSafe(directory, dataDirectory)
         if (!config) return emptyResult("not_configured", initialAutonomyState())
         const now = clock()

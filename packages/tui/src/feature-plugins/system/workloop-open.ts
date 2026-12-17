@@ -1,7 +1,13 @@
 import { spawn } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import {
+  readWorkloopServiceState,
+  WORKLOOP_SERVICE_DEFAULT_PORT,
+  workloopServiceStatePath,
+  workloopServiceURL,
+} from "@opencode/harness/service/state"
 
 /**
  * TUI 打开 Web 管理台的唯一入口（与 `opencode workloop open` 共享状态文件契约）。
@@ -54,23 +60,33 @@ function defaultOpener(url: string): void {
   child.unref()
 }
 
-function readStateUrl(stateDirectory: string): string | undefined {
-  const path = join(stateDirectory, "workloop-service.json")
-  if (!existsSync(path)) return undefined
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as { url?: unknown; status?: unknown }
-    if (typeof parsed.url !== "string" || parsed.url.trim() === "") return undefined
-    return parsed.url
-  } catch {
-    return undefined
-  }
+/**
+ * 状态文件读取复用 @opencode/harness 的同一契约解析器（schemaVersion/必填字段校验），
+ * 不在 TUI 内另写一套宽松 JSON 解析；文件存在但内容无效时显式报错，不退回默认端口猜测。
+ */
+function readState(stateDirectory: string):
+  | { readonly kind: "missing"; readonly path: string }
+  | { readonly kind: "invalid"; readonly path: string }
+  | { readonly kind: "ready"; readonly path: string; readonly url: string } {
+  const path = workloopServiceStatePath(stateDirectory)
+  if (!existsSync(path)) return { kind: "missing", path }
+  const state = readWorkloopServiceState(stateDirectory)
+  if (state === undefined) return { kind: "invalid", path }
+  return { kind: "ready", path, url: state.url }
 }
 
 export async function openWorkloopWeb(options: OpenWorkloopWebOptions = {}): Promise<OpenWorkloopWebResult> {
   const probe = options.probe ?? defaultProbe
   const stateDirectory = options.stateDirectory ?? defaultWorkloopStateDirectory()
-  const stateUrl = readStateUrl(stateDirectory)
-  const candidates = stateUrl === undefined ? ["http://127.0.0.1:49375"] : [stateUrl]
+  const stateFile = readState(stateDirectory)
+  if (stateFile.kind === "invalid") {
+    return {
+      ok: false,
+      message: `workloop 管理台状态文件无效（${stateFile.path}）；先运行 opencode service 重新注册状态`,
+    }
+  }
+  const stateUrl = stateFile.kind === "ready" ? stateFile.url : undefined
+  const candidates = stateUrl === undefined ? [workloopServiceURL("127.0.0.1", WORKLOOP_SERVICE_DEFAULT_PORT)] : [stateUrl]
   let lastError: string | undefined
   for (const url of candidates) {
     const result = await probe(url, options.timeoutMs)
@@ -88,7 +104,7 @@ export async function openWorkloopWeb(options: OpenWorkloopWebOptions = {}): Pro
   return {
     ok: false,
     message: stateUrl === undefined
-      ? `workloop 管理台未运行（状态文件 ${join(stateDirectory, "workloop-service.json")} 不存在；先启动 opencode service）`
+      ? `workloop 管理台未运行（状态文件 ${stateFile.path} 不存在；先启动 opencode service）`
       : `workloop 管理台不可用（${stateUrl}：${lastError ?? "unknown"}）`,
   }
 }

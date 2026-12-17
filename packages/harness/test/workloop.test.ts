@@ -462,6 +462,10 @@ ${stageBody}`
     expect(() => parsePipeline(source('fallback_plan_json = "plain"'))).not.toThrow()
     const withDuplicate = source("").replace("max_attempts = 2", "max_attempts = 2\nmax_attempts = 3")
     expect(() => parsePipeline(withDuplicate)).toThrow(/E_CONFIG_DUPLICATE_KEY/)
+    // 反向样本：空流水线不能无条件判成功，必须至少声明一个阶段。
+    expect(() => parsePipeline(`schema_version = 1
+project_coupled_patterns = []
+`)).toThrow(/至少需要一个.*stage/)
   })
 
   test("accepts a valid fallback inline table and sorts stages by order", () => {

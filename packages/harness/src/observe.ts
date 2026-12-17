@@ -296,7 +296,15 @@ export function renderObservationMarkdown(report: ObservationReport): string {
       ? "无"
       : report.notifications
           .slice(0, 10)
-          .map((item) => `- [${item.level}] ${item.kind}: ${item.title}${item.readAt === undefined ? "" : "（已读）"}`)
+          .map((item) => {
+            const push =
+              item.pushState === "failed"
+                ? `（推送失败：${item.pushLastError ?? "unknown"}）`
+                : item.pushState === "pending"
+                  ? `（推送待重试 attempts=${item.pushAttempts ?? 0}）`
+                  : ""
+            return `- [${item.level}] ${item.kind}: ${item.title}${push}${item.readAt === undefined ? "" : "（已读）"}`
+          })
           .join("\n"),
     "",
   ]

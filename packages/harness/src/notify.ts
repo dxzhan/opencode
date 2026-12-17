@@ -1,10 +1,21 @@
 import type { StorageDomain } from "@opencode/plugin/effect/storage"
-import { Effect, Schema } from "effect"
+import { Cause, Effect, Schema } from "effect"
 import { redactSecrets } from "./redact.js"
 import { CodedError } from "./workloop/errors.js"
 
 export const NotificationLevel = Schema.Literals(["info", "success", "warning", "error"])
 export type NotificationLevel = typeof NotificationLevel.Type
+
+/**
+ * 通知推送投递状态（仅带 sessionID 的通知需要 host push）：
+ * - pending：已持久化在 feed 中等待投递/重试（pushNextAt 到期后由 tick 重试）；
+ * - sent：host push 已接受；
+ * - failed：达到重试上限仍失败，保留 pushLastError 供审计，不伪装成功。
+ * 关键可靠性点：通知正文先落 feed，推送失败不会丢失通知本体；进程在 add 与推送之间崩溃时，
+ * 下一次 tick 仍能从 pending 记录恢复投递。
+ */
+export const NotificationPushState = Schema.Literals(["pending", "sent", "failed"])
+export type NotificationPushState = typeof NotificationPushState.Type
 
 export const Notification = Schema.Struct({
   id: Schema.String,
@@ -17,10 +28,31 @@ export const Notification = Schema.Struct({
   taskCode: Schema.optionalKey(Schema.String),
   approvalId: Schema.optionalKey(Schema.String),
   sessionID: Schema.optionalKey(Schema.String),
+  pushState: Schema.optionalKey(NotificationPushState),
+  pushAttempts: Schema.optionalKey(Schema.Finite),
+  pushNextAt: Schema.optionalKey(Schema.Finite),
+  pushUpdatedAt: Schema.optionalKey(Schema.Finite),
+  pushLastError: Schema.optionalKey(Schema.String),
 })
 export interface Notification extends Schema.Schema.Type<typeof Notification> {}
 
 const decodeNotification = Schema.decodeUnknownOption(Schema.fromJsonString(Notification))
+
+export const DEFAULT_PUSH_MAX_ATTEMPTS = 5
+export const DEFAULT_PUSH_RETRY_BASE_MS = 30_000
+export const DEFAULT_PUSH_RETRY_MAX_MS = 15 * 60_000
+
+/** 推送失败后的指数退避（有界），attempts 从 1 开始计数。 */
+export function pushRetryDelayMs(attempts: number): number {
+  return Math.min(DEFAULT_PUSH_RETRY_MAX_MS, DEFAULT_PUSH_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1))
+}
+
+function withoutPushRetry(notification: Notification): Notification {
+  const copy = { ...notification }
+  delete copy.pushNextAt
+  delete copy.pushLastError
+  return copy
+}
 
 export interface AddNotificationInput {
   readonly level?: NotificationLevel
@@ -64,6 +96,15 @@ export function createNotificationStore(storage: StorageDomain, directory: strin
   const write = (notification: Notification) =>
     storage.set(`${prefix}${notification.id}`, JSON.stringify(notification))
 
+  const readOne = (id: string) =>
+    storage.get(`${prefix}${id}`).pipe(
+      Effect.map((raw) => {
+        if (typeof raw !== "string") return undefined
+        const decoded = decodeNotification(raw)
+        return decoded._tag === "Some" ? decoded.value : undefined
+      }),
+    )
+
   const add = (input: AddNotificationInput) =>
     Effect.gen(function* () {
       const kind = input.kind.trim()
@@ -72,16 +113,26 @@ export function createNotificationStore(storage: StorageDomain, directory: strin
       if (!kind || !title || !body) {
         return yield* Effect.fail(new CodedError("E_NOTIFY_INPUT", "kind/title/body 不能为空", 2))
       }
+      const createdAt = input.now ?? Date.now()
       const notification: Notification = {
         id: crypto.randomUUID(),
         level: input.level ?? "info",
         kind,
         title: redactSecrets(title),
         body: redactSecrets(body),
-        createdAt: input.now ?? Date.now(),
+        createdAt,
         ...(input.taskCode === undefined ? {} : { taskCode: input.taskCode }),
         ...(input.approvalId === undefined ? {} : { approvalId: input.approvalId }),
-        ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
+        ...(input.sessionID === undefined
+          ? {}
+          : {
+              sessionID: input.sessionID,
+              // 带会话的通知默认进入待投递队列：即使立即推送前进程崩溃，下一拍也能恢复投递。
+              pushState: "pending" as const,
+              pushAttempts: 0,
+              pushNextAt: createdAt,
+              pushUpdatedAt: createdAt,
+            }),
       }
       yield* write(notification)
       return notification
@@ -131,7 +182,127 @@ export function createNotificationStore(storage: StorageDomain, directory: strin
       return updated
     })
 
-  return { directory, scan, list, summary, add, ack, ackAll }
+  /** 到期待重试的推送通知：只挑 pending 且 pushNextAt（缺省 createdAt）已到期的记录。 */
+  const listDuePushes = (now = Date.now()) =>
+    scan().pipe(
+      Effect.map((notifications) =>
+        notifications
+          .filter(
+            (item) =>
+              item.sessionID !== undefined &&
+              item.pushState === "pending" &&
+              (item.pushNextAt ?? item.createdAt) <= now,
+          )
+          .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)),
+      ),
+    )
+
+  const recordPushSuccess = (id: string, now = Date.now()) =>
+    Effect.gen(function* () {
+      const current = yield* readOne(id)
+      if (current === undefined) return undefined
+      const next: Notification = {
+        ...withoutPushRetry(current),
+        pushState: "sent",
+        pushAttempts: (current.pushAttempts ?? 0) + 1,
+        pushUpdatedAt: now,
+      }
+      yield* write(next)
+      return next
+    })
+
+  /**
+   * 记录一次推送失败：未达上限按指数退避排下一次重试；达到上限标 failed 并保留脱敏错误，
+   * 通知记录本身保持可读未读，不把投递失败伪装成 sent。
+   */
+  const recordPushFailure = (id: string, error: string, now = Date.now()) =>
+    Effect.gen(function* () {
+      const current = yield* readOne(id)
+      if (current === undefined) return undefined
+      const attempts = (current.pushAttempts ?? 0) + 1
+      const lastError = redactSecrets(error).slice(0, 500)
+      const permanentlyFailed = attempts >= DEFAULT_PUSH_MAX_ATTEMPTS
+      const base = withoutPushRetry(current)
+      const next: Notification = permanentlyFailed
+        ? {
+            ...base,
+            pushState: "failed",
+            pushAttempts: attempts,
+            pushUpdatedAt: now,
+            pushLastError: lastError,
+          }
+        : {
+            ...base,
+            pushState: "pending",
+            pushAttempts: attempts,
+            pushNextAt: now + pushRetryDelayMs(attempts),
+            pushUpdatedAt: now,
+            pushLastError: lastError,
+          }
+      yield* write(next)
+      return next
+    })
+
+  return {
+    directory,
+    scan,
+    list,
+    summary,
+    add,
+    ack,
+    ackAll,
+    listDuePushes,
+    recordPushSuccess,
+    recordPushFailure,
+  }
+}
+
+export type NotificationPushOutcome = { readonly ok: true } | { readonly ok: false; readonly error: string }
+export type NotificationPushSender = (notification: Notification) => Effect.Effect<NotificationPushOutcome>
+
+/** 尝试一次推送并落盘结果；sender 抛错/失败都转为 failed 记录，不让推送异常吞掉通知或伪装 sent。 */
+export function deliverNotificationPush(
+  store: NotificationStore,
+  notification: Notification,
+  send: NotificationPushSender,
+  now = Date.now(),
+) {
+  return Effect.gen(function* () {
+    const outcome = yield* send(notification).pipe(
+      Effect.catchCause((cause) =>
+        Effect.succeed<NotificationPushOutcome>({ ok: false, error: `push sender defect: ${Cause.pretty(cause)}` }),
+      ),
+    )
+    if (outcome.ok) return yield* store.recordPushSuccess(notification.id, now)
+    return yield* store.recordPushFailure(notification.id, outcome.error, now)
+  })
+}
+
+export interface PushRetryReport {
+  readonly attempted: number
+  readonly sent: number
+  readonly retryScheduled: number
+  readonly permanentlyFailed: number
+}
+
+/** 扫描到期推送并逐个重试（tick 每拍调用）；失败只记录状态并继续处理其他通知。 */
+export function retryDueNotificationPushes(
+  store: NotificationStore,
+  send: NotificationPushSender,
+  now = Date.now(),
+): Effect.Effect<PushRetryReport> {
+  return Effect.gen(function* () {
+    const due = yield* store.listDuePushes(now)
+    const report = { attempted: 0, sent: 0, retryScheduled: 0, permanentlyFailed: 0 }
+    for (const notification of due) {
+      report.attempted += 1
+      const updated = yield* deliverNotificationPush(store, notification, send, now)
+      if (updated?.pushState === "sent") report.sent += 1
+      else if (updated?.pushState === "failed") report.permanentlyFailed += 1
+      else report.retryScheduled += 1
+    }
+    return report
+  })
 }
 
 export type NotificationStore = ReturnType<typeof createNotificationStore>

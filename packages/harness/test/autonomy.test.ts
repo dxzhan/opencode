@@ -289,7 +289,7 @@ describe("native autonomy replenish loop", () => {
       path,
       lock,
       cleanup: () => rm(project, { recursive: true, force: true }),
-      replenish: (options: { now?: number; runCheck?: CheckRunner } = {}) =>
+      replenish: (options: { now?: number; runCheck?: CheckRunner; fence?: () => boolean } = {}) =>
         run(
           replenishAutonomy({
             storage,
@@ -299,10 +299,59 @@ describe("native autonomy replenish loop", () => {
             lock,
             ...(options.now === undefined ? {} : { clock: () => options.now! }),
             ...(options.runCheck === undefined ? {} : { runCheck: options.runCheck }),
+            ...(options.fence === undefined ? {} : { fence: options.fence }),
           }),
         ),
     }
   }
+
+  test("被接管的旧实例 fence=false 时拒绝补货：不跑 check、不建任务、不覆盖自主状态", async () => {
+    const env = await setup(
+      configSource({
+        check_command: '"true"',
+        check_interval_ms: "60000",
+        focus_cycle: '["correctness"]',
+        self_improve: "true",
+      }),
+    )
+    try {
+      let checks = 0
+      const runner: CheckRunner = async () => {
+        checks += 1
+        return { exitCode: 0, output: "ok", timedOut: false }
+      }
+      const sentinel = { ...initialAutonomyState(), noCandidateTicks: 1 }
+      await run(writeAutonomyState(env.storage, env.work, sentinel))
+
+      const alreadyFenced = await env.replenish({ now: 1_000, runCheck: runner, fence: () => false })
+      expect(alreadyFenced).toEqual({
+        status: "fenced",
+        created: [],
+        state: initialAutonomyState(),
+        notices: [],
+      })
+      expect(checks).toBe(0)
+      expect(await run(env.store.list())).toEqual([])
+      expect(await run(readAutonomyState(env.storage, env.work))).toEqual(sentinel)
+
+      // 模拟 check 期间租约被新实例接管：第一段仍持有，check 后第二段 fence 失败，绝不写状态/建任务。
+      let calls = 0
+      const lostDuringCheck = await env.replenish({
+        now: 2_000,
+        runCheck: runner,
+        fence: () => {
+          calls += 1
+          return calls === 1
+        },
+      })
+      expect(lostDuringCheck.status).toBe("fenced")
+      expect(checks).toBe(1)
+      expect(await run(env.store.list())).toEqual([])
+      expect(await run(readAutonomyState(env.storage, env.work))).toEqual(sentinel)
+    } finally {
+      await env.cleanup()
+    }
+  })
 
   test("repairs failing gates first and deduplicates same failure", async () => {
     const env = await setup(configSource({ check_command: '"false"', self_improve: "true" }))

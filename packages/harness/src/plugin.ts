@@ -34,7 +34,14 @@ import {
   searchProjectMemory,
   writeProjectMemory,
 } from "./memory.js"
-import { createNotificationStore, Notification, NotificationLevel, type AddNotificationInput } from "./notify.js"
+import {
+  createNotificationStore,
+  deliverNotificationPush,
+  Notification,
+  NotificationLevel,
+  retryDueNotificationPushes,
+  type AddNotificationInput,
+} from "./notify.js"
 import { collectObservation, renderObservationMarkdown } from "./observe.js"
 import { readHarnessAgents, readHarnessSkills } from "./registry.js"
 import { redactSecrets } from "./redact.js"
@@ -432,7 +439,10 @@ export const Plugin = define({
     const harnessDb = openHarnessDbAt(global.data)
     // 每个插件实例独立 owner 的跨进程租约：清理退出时释放；崩溃则由 expiresAt 到期后新实例接管（epoch 递增）。
     const loopLease = createLoopLeaseController({ leases: harnessDb.leases, directory })
-    const loopState = { lastEpoch: undefined as number | undefined }
+    const loopState = {
+      lastEpoch: undefined as number | undefined,
+      corruptSignature: undefined as string | undefined,
+    }
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         loopLease.release()
@@ -463,9 +473,14 @@ export const Plugin = define({
         baseStore
           .claimNext(now, leaseMs)
           .pipe(Effect.tap((task) => (task === undefined ? Effect.void : changed()))),
+      reconcile: (now) =>
+        baseStore
+          .reconcile(now)
+          .pipe(Effect.tap((result) => (result.skipped.length === 0 ? Effect.void : changed()))),
     }
+    // 推送 sender 只负责把一次尝试的结果返回给 outbox 记录器；失败不抛出，由 Notification.pushState 显式落盘。
     const pushNotification = (notification: Notification) => {
-      if (notification.sessionID === undefined) return Effect.void
+      if (notification.sessionID === undefined) return Effect.succeed({ ok: true as const })
       const sessionID = Session.ID.make(notification.sessionID)
       return ctx.experimental.push
         .send({
@@ -476,18 +491,57 @@ export const Plugin = define({
           attention: notification.level === "error" || notification.kind.startsWith("approval."),
         })
         .pipe(
+          Effect.as({ ok: true as const }),
           Effect.catchCause((cause) =>
-            Effect.logWarning("failed to send harness push notification", { id: notification.id, cause }),
+            Effect.succeed({ ok: false as const, error: Cause.pretty(cause) }),
           ),
         )
     }
+    const logPushOutcome = (notification: Notification, updated: Notification | undefined) => {
+      if (updated === undefined) return Effect.void
+      if (updated.pushState === "failed") {
+        return Effect.logError("harness push delivery failed permanently", {
+          id: notification.id,
+          attempts: updated.pushAttempts ?? 0,
+          error: updated.pushLastError,
+        })
+      }
+      if (updated.pushState === "pending") {
+        return Effect.logWarning("harness push delivery failed; retry scheduled", {
+          id: notification.id,
+          attempts: updated.pushAttempts ?? 0,
+          nextAt: updated.pushNextAt,
+          error: updated.pushLastError,
+        })
+      }
+      return Effect.void
+    }
+    const deliverPushBestEffort = (notification: Notification) =>
+      notification.sessionID === undefined
+        ? Effect.void
+        : deliverNotificationPush(notificationStore, notification, pushNotification, Date.now()).pipe(
+            Effect.tap((updated) => logPushOutcome(notification, updated)),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("failed to record harness push delivery outcome", { id: notification.id, cause }),
+            ),
+            Effect.asVoid,
+          )
+    const retryDuePushes = () =>
+      retryDueNotificationPushes(notificationStore, pushNotification, Date.now()).pipe(
+        Effect.tap((report) =>
+          report.attempted === 0
+            ? Effect.void
+            : Effect.logInfo("harness push retry pass", { ...report }),
+        ),
+        Effect.catchCause((cause) => Effect.logWarning("failed to retry due harness pushes", { cause })),
+        Effect.asVoid,
+      )
     const createNotification = (input: AddNotificationInput) =>
-      notificationStore
-        .add(input)
-        .pipe(
-          Effect.tap(() => changed()),
-          Effect.tap((notification) => pushNotification(notification)),
-        )
+      notificationStore.add(input).pipe(
+        Effect.tap(() => changed()),
+        // 通知已落盘后才尝试推送；推送失败/崩溃由 Notification.pushState + 下一拍 retry 恢复，不影响 feed 事实。
+        Effect.tap((notification) => deliverPushBestEffort(notification)),
+      )
     const notifyBestEffort = (input: AddNotificationInput) =>
       createNotification(input).pipe(
         Effect.catchCause((cause) =>
@@ -823,7 +877,7 @@ export const Plugin = define({
         editor.add({
           name: "workloop",
           description: [
-            "Native workloop task pool: add/list/show/ready/retry/cancel/status.",
+            "Native workloop task pool: add/list/show/ready/retry/cancel/status/autonomy.",
             "Tasks are persisted by OpenCode per project and executed one at a time in a worker session.",
             "Completion is judged by project pipeline evidence (.ai/superagent/pipeline.toml), never by the worker's own text.",
           ].join(" "),
@@ -1697,9 +1751,10 @@ export const Plugin = define({
       }
       const now = input.now ?? Date.now()
       const safeReason = redactSecrets(reason)
-      const hasFailedEvidence =
-        input.evidence?.some((item) => item.verdict !== "pass") === true ||
-        task.evidence?.some((item) => item.verdict !== "pass") === true
+      // 归因只看本次失败证据：历史失败证据不能把后续 prompt/session 的环境错误误判成任务内容失败。
+      const currentEvidence = input.evidence ?? []
+      const evidenceHistory = [...(task.evidence ?? []), ...currentEvidence]
+      const hasFailedEvidence = currentEvidence.some((item) => item.verdict !== "pass")
       const kind =
         input.kind ??
         classifyFailure({
@@ -1762,7 +1817,7 @@ export const Plugin = define({
       })
       const decision = decideFailureRetry({
         task,
-        ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
+        evidence: evidenceHistory,
         ...(pipeline === undefined ? {} : { pipeline }),
         now,
       })
@@ -1824,13 +1879,14 @@ export const Plugin = define({
           }
         })
         if (!result.ok) return yield* failTask(task, `pipeline:${result.message}`)
-        const evidence = [...(task.evidence ?? []), ...result.value.evidence]
         // 管线跑完后再次检查租约 fence：若期间已被新实例接管，丢弃旧实例的完成写入，让接管者恢复任务。
         if (!loopLease.verify(Date.now())) {
           yield* Effect.logWarning("skip settle because workloop lease was fenced", { code: task.code })
           return task
         }
         if (result.value.ok) {
+          const newEvidence = result.value.evidence
+          const evidence = [...(task.evidence ?? []), ...newEvidence]
           const done = yield* store.update(task, {
             status: "done",
             evidence,
@@ -1849,7 +1905,10 @@ export const Plugin = define({
           })
           return done
         }
-        return yield* failTask(task, result.value.blockedReason ?? "stage rejected", { evidence })
+        // failTask/requeueTask 只追加本轮新增证据；完整历史已在 task.evidence，避免重复写入。
+        return yield* failTask(task, result.value.blockedReason ?? "stage rejected", {
+          evidence: result.value.evidence,
+        })
       })
 
     /**
@@ -1942,7 +2001,33 @@ export const Plugin = define({
       yield* lock.withPermit(
         Effect.gen(function* () {
           yield* expireApprovals()
-          const tasks = yield* store.list()
+          yield* retryDuePushes()
+          // 崩溃/部分写入恢复：每拍重算上游失败传播（幂等），并暴露损坏任务记录而不是静默跳过。
+          const reconciled = yield* store.reconcile(Date.now())
+          if (reconciled.skipped.length > 0) {
+            yield* Effect.logWarning("harness workloop reconciled stale pending tasks", {
+              codes: reconciled.skipped.map((item) => item.code),
+              reasons: reconciled.skipped.map((item) => item.blockedReason),
+            })
+          }
+          if (reconciled.invalidKeys.length > 0) {
+            const signature = [...reconciled.invalidKeys].sort().join("\n")
+            if (signature !== loopState.corruptSignature) {
+              loopState.corruptSignature = signature
+              yield* Effect.logWarning("harness workloop found invalid task records", {
+                keys: reconciled.invalidKeys,
+              })
+              yield* notifyBestEffort({
+                level: "warning",
+                kind: "workloop.corrupt_state",
+                title: "Workloop invalid task records detected",
+                body: `发现 ${reconciled.invalidKeys.length} 条无法解码或目录不匹配的任务记录：${reconciled.invalidKeys.join(", ")}`,
+              })
+            }
+          } else if (loopState.corruptSignature !== undefined) {
+            loopState.corruptSignature = undefined
+          }
+          const tasks = reconciled.tasks
           const running = tasks.filter((task) => task.status === "running")
           let active = false
           for (const task of running) {
@@ -2100,12 +2185,14 @@ export const Plugin = define({
           )
         }),
       ).pipe(Effect.catchCause((cause) => Effect.logWarning("harness workloop tick failed", { cause })))
+      if (!loopLease.verify(Date.now())) return
       const autonomy = yield* replenishAutonomy({
         storage,
         store,
         directory,
         dataDirectory: global.data,
         lock,
+        fence: () => loopLease.verify(Date.now()),
         onCheckProgress: () => pulseLoopProgress("autonomy_check"),
       }).pipe(
         Effect.catchCause((cause) => {
@@ -2115,6 +2202,7 @@ export const Plugin = define({
       if (autonomy !== undefined && autonomy.notices.length > 0) {
         yield* Effect.forEach(autonomy.notices, notifyBestEffort, { discard: true })
       }
+      if (!loopLease.verify(Date.now())) return
       if (Date.now() - maintenance.lastAt >= maintenance.intervalMs) {
         const report = yield* maintainHarnessDb({ db: harnessDb, storage, now: Date.now() }).pipe(
           Effect.tap(() =>
@@ -2204,42 +2292,64 @@ export const Plugin = define({
       }).pipe(Effect.catchCause((cause) => Effect.logWarning("workloop heartbeat write failed", { cause })))
     })
 
-    yield* ctx.event
-      .subscribe({
-        types: ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"],
-      })
-      .pipe(
-        Stream.runForEach((event) =>
-          lock.withPermit(
-            Effect.gen(function* () {
-              // 事件回调同样受 fence 约束：只有当前租约持有者可以结算/阻塞任务。
-              if (!loopLease.verify(Date.now())) return
-              const tasks = yield* store.list()
-              const task = tasks.find(
-                (item) => item.status === "running" && item.sessionID === event.data.sessionID,
-              )
-              if (!task) return
-              if (event.type === "session.execution.succeeded") return yield* settle(task)
-              if (event.type === "session.execution.failed")
-                return yield* failTask(task, `execution failed: ${event.data.error.message}`, {
-                  errorType: event.data.error.type,
-                  ...(event.data.error.retryAfterMs === undefined ? {} : { retryAfterMs: event.data.error.retryAfterMs }),
-                })
-              if (event.data.reason !== "user") return
-              yield* store.blockTask(task, "interrupted by the user")
-              yield* notifyBestEffort({
-                level: "warning",
-                kind: "workloop.blocked",
-                title: `Workloop task blocked: ${task.code}`,
-                body: `${task.code} was interrupted by the user.`,
-                taskCode: task.code,
-                ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }),
+    // 事件链路可靠性：单条事件处理失败只记录并继续消费；订阅流异常退出后自动重连，
+    // 避免一次瞬时错误让整个 session.execution.* 结算链路永久失效（tick 探测仍是兜底）。
+    const handleExecutionEvent = (event: {
+      type: string
+      data: {
+        sessionID: string
+        error?: { message: string; type?: string; retryAfterMs?: number }
+        reason?: string
+      }
+    }) =>
+      lock
+        .withPermit(
+          Effect.gen(function* () {
+            // 事件回调同样受 fence 约束：只有当前租约持有者可以结算/阻塞任务。
+            if (!loopLease.verify(Date.now())) return
+            const tasks = yield* store.list()
+            const task = tasks.find(
+              (item) => item.status === "running" && item.sessionID === event.data.sessionID,
+            )
+            if (!task) return
+            if (event.type === "session.execution.succeeded") return yield* settle(task)
+            if (event.type === "session.execution.failed" && event.data.error !== undefined)
+              return yield* failTask(task, `execution failed: ${event.data.error.message}`, {
+                errorType: event.data.error.type,
+                ...(event.data.error.retryAfterMs === undefined ? {} : { retryAfterMs: event.data.error.retryAfterMs }),
               })
-            }),
+            if (event.data.reason !== "user") return
+            yield* store.blockTask(task, "interrupted by the user")
+            yield* notifyBestEffort({
+              level: "warning",
+              kind: "workloop.blocked",
+              title: `Workloop task blocked: ${task.code}`,
+              body: `${task.code} was interrupted by the user.`,
+              taskCode: task.code,
+              ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }),
+            })
+          }),
+        )
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("harness workloop event handling failed", { type: event.type, cause }),
           ),
-        ),
-        Effect.forkScoped({ startImmediately: true }),
-      )
+        )
+    yield* Effect.gen(function* () {
+      while (true) {
+        yield* ctx.event
+          .subscribe({
+            types: ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"],
+          })
+          .pipe(
+            Stream.runForEach(handleExecutionEvent),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("harness workloop event subscription failed; reconnecting", { cause }),
+            ),
+          )
+        yield* Effect.sleep(Duration.seconds(5))
+      }
+    }).pipe(Effect.forkScoped({ startImmediately: true }))
     yield* Effect.yieldNow
 
     yield* Effect.gen(function* () {

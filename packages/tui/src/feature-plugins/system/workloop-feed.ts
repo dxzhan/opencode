@@ -142,6 +142,10 @@ export function createWorkloopFeed(context: Plugin.Context, options: { pollMs?: 
   }
 
   const stop = () => {
+    // 递增代数让释放后才返回的在途快照/详情失效：不能覆盖已卸载组件或重订阅后的新状态，也不能补弹 toast。
+    snapshotGeneration += 1
+    detailGeneration += 1
+    setLoading(false)
     if (timer !== undefined) clearInterval(timer)
     timer = undefined
     unsubscribe?.()

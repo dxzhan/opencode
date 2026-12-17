@@ -26,8 +26,8 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
 4. **原生 workloop 任务系统**
    - 原生循环每 15s 认领一个依赖满足且已到 `nextAutoAt` 的 pending 任务，在独立 Session 中执行，订阅 `session.execution.*` 事件结算；同一项目串行。
    - 任务未显式指定 `model` 时继承当前项目最近一次普通会话的模型（跳过 workloop 自己创建的 worker 会话）；显式 `model` 始终优先。若最近会话是 `opencode/*-free` 而宿主可用模型里存在 `opencode-go/<去-free 同名>`（工作区已开通 Go 时 free 模型会被 `FreeLimitGoActiveError` 拒绝），自动升级到对应 Go 模型；全部 free 且 Go 可用时回退到第一个可用 Go 文本模型，避免无人值守 worker 反复失败并提示切换模型。
-   - 运行中 worker 带租约：认领时写入 `leaseExpiresAt`/`heartbeatAt`，默认 30 分钟到期。重启后能按会话状态恢复（idle 即结算，会话失联则按重试策略处理）；租约过期会中断 worker 并按失败处理，避免单个卡死的 running 任务堵死整个池。
-   - 失败自动重试与退避：同时尊重流水线阶段的 `max_attempts`/`backoff_s` 与任务的 `maxAttempts`，未耗尽时自动回到 pending 并设置 `nextAutoAt = now + backoff_s`，任一上限耗尽才标 `blocked`，不会无限重试；手动 `retry` 重置尝试次数与调度字段。
+   - 运行中 worker 带租约：认领时写入 `leaseExpiresAt`/`heartbeatAt`，默认 45 分钟到期（项目锚点 `round_deadline_ms` 可覆盖）。重启后能按会话状态恢复（idle 即结算，会话失联则按重试策略处理）；租约过期会中断 worker 并按失败处理，避免单个卡死的 running 任务堵死整个池。每拍 `store.reconcile` 幂等重算上游失败传播，补全崩溃在“写 blocked 后、传播 skipped 前”留下的 pending 后继；无法解码/目录不匹配的任务记录以 `invalidKeys` 显式暴露并写 `workloop.corrupt_state` 告警通知，不静默丢弃。
+   - 失败自动重试与退避：同时尊重流水线阶段的 `max_attempts`/`backoff_s` 与任务的 `maxAttempts`，自动重试会把本轮证据追加到任务证据历史（旧失败证据不被覆盖，阶段上限跨多轮仍生效），未耗尽时自动回到 pending 并设置 `nextAutoAt = now + backoff_s`，任一上限耗尽才标 `blocked`，不会无限重试；手动 `retry` 重置尝试次数与调度字段。
    - 完成判据由项目流水线证据决定（兼容 `.ai/superagent/pipeline.toml` 阶段与 assert），不采信 worker 自述。**最高纪律：能力固化优先于模型自律**——状态机、约束与验收必须落到代码、hook、门禁与测试，不把关键边界只写在任务 brief / prompt 里。
    - 机械 guard（`src/workloop/guard.ts` + `execute.before`）：对运行中的 workloop worker 会话，代码级拒绝其用 `approval action=decide` 自批闸门、用 `memory` 改写 `loop-project.toml` / `pipeline.toml`、用文件编辑工具改受保护配置；补单独测试，不依赖 worker 自觉。
    - 跨进程实例租约与重入 fencing（`src/workloop/loop-lease.ts` + `harness_lease` 表）：同一项目只允许一个活跃 tick；旧实例假死超过 TTL 后新实例以更高 epoch 接管，旧实例恢复后 renew/verify/release 全部失败并自停，不能覆盖新心跳/任务/结算写入。
@@ -38,8 +38,8 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - 失败归因与 blocked 自愈：`environment`（模型路由/凭据/配额/网络/服务错误）用独立 `infraFailures` 退避，不消耗任务内容 attempts；耗尽转 `blockedKind=environment` + `blockedRetryAt` 由 blocked monitor 到期自动探测重试；legacy 环境类 blocked 自动识别重排；`task` 内容失败才按 `maxAttempts` 进 blocked。`active` worker 用进度指纹 `lastProgressAt/lastProgressKey` 探测僵死（15m 无进展判 stalled 进入续作/重派），测试见 `test/blocked-monitor.test.ts`。
    - 候选准入四要素（`Candidate` schema）：`workloop:*` 自动候选必须带 `evidence/acceptance/impact/fingerprint`，`store.add` 缺项直接 `E_WORKLOOP_INPUT` 拒绝。
    - 流水线配置优先读全局抽取副本 `<global.data>/files/memory/projects/<project>/harness/superagent/pipeline.toml`，兼容旧项目 `.ai/`；运行日志统一写全局 `<global.data>/harness/workloop/runs/<project>/`，不再往项目目录写运行期状态。
-   - 已通过的阶段在重试时跳过；多模型回退等仍待演进。
-   - TUI 原生进度与交互：`/workloop` 命令（或命令面板 `Workloop tasks`）打开面板；顶部展示自主循环有效状态（active/paused/suspended/safe_mode/config_error）、心跳 tick/新鲜度、配置错误与挂起原因、未读通知数、待审批数与统计；列表进行中优先高亮并显示 phase/lastProgress/阻塞归因/自动重试 ETA；详情展示 brief/dependsOn/candidate/evidence 与明确失败原因。显式按键：`t` 重试（blocked/cancelled/skipped）、`x` 取消（先确认，running 会中断 worker）、`p` 暂停/恢复自主补货（运行时 manualPaused，不改锚点文件）、`a` 确认全部未读通知、`y/d` 审批/拒绝待处理 gate、`enter` 打开 worker 会话。
+   - 已通过的阶段在重试时跳过；`pipeline.toml` 必须至少声明一个 `[stage.<code>]`，空流水线直接 `E_CONFIG_MISSING_KEY` 拒绝，避免无证据空转完成；失败归因只看本次失败证据，历史失败不会把后续环境/worker 错误误判为内容失败；多模型回退等仍待演进。
+   - TUI 原生进度与交互（精简）：`/workloop` 命令（或命令面板 `Workloop tasks`）打开极简面板，顶部展示自主循环有效状态（active/paused/suspended/safe_mode/config_error）、心跳 tick/新鲜度、配置错误与挂起原因、未读通知数、待审批数与统计；任务按 DAG 依赖层或列表展示（`v` 切换）、`r` 刷新、`o` 打开 Web 管理台、`esc` 返回，进行中优先高亮并显示 phase/lastProgress/阻塞归因/自动重试 ETA。任务重试/取消、自主暂停/恢复/重置、通知确认、审批决策与详情/证据/日志查看统一在 Web 管理台完成；`workloop` 工具与服务端 RPC 仍暴露完整读写/投影 API。TUI 直接复用 `@opencode/harness/service/state` 校验并读取 `<state>/workloop-service.json`，状态文件损坏/过期时显式报错，不另写宽松解析或误连默认端口。
    - TUI 常驻感知：会话侧边栏 `Workloop` 区块与 prompt 底部状态指示仅在项目有活动/未读/待审批时出现，展示 running/blocked/pending/done、当前运行任务耗时、自主状态与最近通知；共享 `WorkloopFeed` 2s 轮询 + `changed` 事件推送，新未读通知只对基线之后的新增项弹一次 toast（已读/历史不重复），评估页面外无额外后台。
    - TUI 读取/交互的服务端 RPC 定义与纯投影位于 `src/workloop/api.ts` / `src/workloop/projection.ts`（`opencode.harness.workloop`：`snapshot` 返回任务摘要/统计/autonomy/未读通知/待审批；`detail` 返回任务详情与证据；`control` 执行 retry/cancel/pause_autonomy/resume_autonomy/reset_autonomy；`ack` 确认通知；`decideApproval` 决策审批；`changed` 在任务/通知/审批变更时通知）；TUI 侧独立文件 `packages/tui/src/feature-plugins/system/workloop.tsx`/`workloop-feed.ts`/`workloop-data.ts` 仅做最小 builtin 接线，不新增官方 DB schema/migration。
    - 模型/套餐提示去重：TUI 全局通知对 `provider.free-limit|go-limit|go-access|go-active` 不做 `Session failed` toast（由会话内联 `UsageLimitNotice` 说明），避免其它项目遗留 free 模型自动化会话每 5 分钟全局弹出 “Switch to an OpenCode Go model”，干扰已使用 Go 模型的当前会话。
@@ -47,7 +47,7 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
 5. **原生自主补货 / 自我迭代（`workloop/autonomy.ts`）**
    - 完全用 TypeScript 原生实现，替代旧 `~/.ai/scripts/loop-tick.py` 的无人值守语义，不调用 Python 或旧 SuperAgent 数据库。
    - 项目自主锚点 `loop-project.toml` 优先读全局记忆目录 `<global.data>/files/memory/projects/<project>/harness/loop-project.toml`，兼容只读回退旧项目 `.ai/loop-project.toml`；严格解析、缺必填/未知键/重复键/删除默认 `human_stop` 直接报 `E_AUTONOMY_CONFIG`，不静默取默认值。
-   - 只在 `status=active` 且任务池无 pending/running 时补货：先执行原生 `check_command`（超时杀进程组并返回 124），失败按 `✗/❌` 或 `name: FAIL` 解析成 `WL-GATE-*` 修复任务（同因未完成去重，已完成后复发生成 `-R2` 回归任务）；检查通过且 `self_improve=true` 时按 `focus_cycle` 轮转补 `WL-SELF-*` 自我迭代任务（正确性/性能/安全/可靠性/集成等，含验收步骤与人机闸门）。
+   - 只在 `status=active` 且任务池无 pending/running 时补货：先执行原生 `check_command`（超时杀进程组并返回 124），失败按 `✗/❌` 或 `name: FAIL` 解析成 `WL-GATE-*` 修复任务（同因未完成去重，已完成后复发生成 `-R2` 回归任务）；检查通过且 `self_improve=true` 时按 `focus_cycle` 轮转补 `WL-SELF-*` 自我迭代任务（正确性/性能/安全/可靠性/集成等，含验收步骤与人机闸门）；补货两段锁前后均校验 loop lease fence，被接管的旧实例返回 `status=fenced` 且不写自主状态/不建任务。
    - 停机保护：连续无候选达到 `no_candidate_limit - 1` 先进入 SAFE 模式并写 `workloop.autonomy_safe_mode` 通知（暂停自我迭代、只保留门禁修复），达到 `no_candidate_limit` 自动挂起并写 `workloop.autonomy_suspended` 通知；配置指纹变化（或 `workloop autonomy reset`）清除 SAFE/挂起；`draft`/`paused` 不执行检查也不建任务。
    - 单轮硬上限：锚点必填 `round_deadline_ms`（当前项目写 45m），认领/续作按此写 `leaseExpiresAt`；默认租约也统一为 45m。
    - 注释纪律：workloop 关键代码必须有详尽中文注释，显式标注职责、不变量、边界、坑点、恢复路径与待完善点，供大模型读码审计。
@@ -74,7 +74,7 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
 
 10. **原生通知（notify）**
    - `src/notify.ts`：按项目持久化在 `harness.db` 的通知 feed（`info`/`success`/`warning`/`error`，可带 `taskCode`/`approvalId`/`sessionID`），支持 `add`/`list`（`unreadOnly`/`limit`）/`ack`/`ackAll`，标题与正文同样脱敏。
-   - `notify` 工具：`list` / `ack` / `add`；有 `sessionID` 时插件对 host 的 `ctx.experimental.push.send` 做尽力而为的推送（`approval.*` 与 error 带 attention），推送失败只记日志，不改变 feed 的已记录事实。
+   - `notify` 工具：`list` / `ack` / `add`；有 `sessionID` 的通知先落 feed 并带 `pushState/pushAttempts/pushNextAt/pushLastError` 投递状态，再对 host 的 `ctx.experimental.push.send` 推送（`approval.*` 与 error 带 attention）。推送失败保留未读通知本体并按 30s 起指数退避（封顶 15m）由 tick 自动重试；sender 抛错也转为失败记录，达到 5 次上限标 `pushState=failed` + 脱敏错误并在 `observe` 报告显式展示，进程在 add 与推送之间崩溃后下一拍仍能恢复投递。
    - 最小自动闭环：审批请求/超期/决定、workloop 任务 `done`、`blocked`（含用户中断）自动写入通知；轮询 tick 每拍调用审批过期处理并生成过期通知。
 
 11. **原生观测（observe）**
@@ -100,9 +100,9 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
 | --- | --- | --- |
 | 任务池 / DAG / 依赖门控 / ready 排序 | 已迁移 | 独立 `harness.db` 按项目前缀隔离；`dependsOn` + 环检测 |
 | 流水线证据（`pipeline.toml` 阶段、assert、日志 sha256、已 pass 阶段跳过） | 已迁移 | 兼容全局抽取副本与项目 `.ai/superagent/pipeline.toml`；日志只写全局 data；新增 `E_PROJECT_COUPLED` 校验（未标 `project_specific` 却命中 `project_coupled_patterns` 时拒绝） |
-| 失败重试 / 租约 / 重启恢复 / 模型继承 | 部分迁移 | 有界重试、阶段 `max_attempts`/`backoff_s` 固定退避、`maxAttempts`、30min worker 租约过期中断、session 状态恢复、继承最近普通会话模型；旧版指数退避、全局硬顶配置和 needs_human 两档出口未迁移 |
+| 失败重试 / 租约 / 重启恢复 / 模型继承 | 部分迁移 | 有界重试、阶段 `max_attempts`/`backoff_s` 固定退避、`maxAttempts`、45m worker 租约过期中断（`round_deadline_ms` 可覆盖）、session 状态恢复、继承最近普通会话模型；旧版指数退避、全局硬顶配置和 needs_human 两档出口未迁移 |
 | 五类审批闸门与默认 deny 过期 | 已迁移 | `harness.db` 审批记录 + `approval` 工具 + `execute.before` 工具拦截 + tick 过期处理 |
-| 通知 | 部分迁移 | `harness.db` feed + 自动事件通知 + host push 尽力而为；无多渠道（群聊/邮件/PR）与离线重试队列 |
+| 通知 | 部分迁移 | `harness.db` feed + 自动事件通知 + host push 持久化重试队列（pending/sent/failed 状态与退避）；无多渠道（群聊/邮件/PR） |
 | 观测（obs） | 部分迁移 | `observe` 只读投影与 Markdown 报告；不落项目报告文件、不自动写 `report` 表 |
 | 多角色评审工具 | 部分迁移 | `review` 角色读取、拆分、子会话启动/收集；旧版评审面板/轮次/结构化 findings/收敛 SQL/finding 转子待办未迁移 |
 | 原生记忆 / 技能 / 规则查询 | 已迁移 | 全局个人工作区 + 项目 `.ai` 只读回退 + `memory`/`harness_docs` |

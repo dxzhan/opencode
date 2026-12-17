@@ -8,7 +8,12 @@ import { openHarnessDbAt } from "../src/db.js"
 import { memoryLayout } from "../src/memory.js"
 import { createWorkloopStore } from "../src/workloop/store.js"
 import { startWorkloopServiceServer } from "../src/service/server.js"
-import { readWorkloopServiceState } from "../src/service/state.js"
+import {
+  readWorkloopServiceState,
+  workloopServiceStatePath,
+  writeWorkloopServiceState,
+  type WorkloopServiceState,
+} from "../src/service/state.js"
 
 const dirs: string[] = []
 afterAll(async () => {
@@ -281,5 +286,38 @@ describe("workloop service HTTP API", () => {
       await new Promise<void>((resolve) => (mockServer ? mockServer.close(() => resolve()) : resolve()))
     }
     expect(readWorkloopServiceState(stateDir)).toBeUndefined()
+  })
+})
+
+describe("workloop service state file contract", () => {
+  test("accepts state written by the shared writer and rejects malformed, partial or stale versions", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-workloop-state-"))
+    dirs.push(root)
+    expect(readWorkloopServiceState(root)).toBeUndefined()
+    const state: WorkloopServiceState = {
+      schemaVersion: 1,
+      id: "wl-1",
+      version: "test",
+      hostname: "127.0.0.1",
+      port: 49375,
+      url: "http://127.0.0.1:49375",
+      pid: 1234,
+      startedAt: 1_000,
+      updatedAt: 2_000,
+      status: "ready",
+      mainServerOnline: true,
+    }
+    writeWorkloopServiceState(root, state)
+    expect(readWorkloopServiceState(root)).toEqual(state)
+
+    for (const invalid of [
+      "{bad-json",
+      JSON.stringify({ ...state, schemaVersion: 99 }),
+      JSON.stringify({ schemaVersion: 1, url: state.url, status: "ready" }),
+      JSON.stringify({ ...state, port: "49375" }),
+    ]) {
+      await writeFile(workloopServiceStatePath(root), invalid)
+      expect(readWorkloopServiceState(root)).toBeUndefined()
+    }
   })
 })
