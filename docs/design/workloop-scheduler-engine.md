@@ -298,6 +298,21 @@ verifying --crash/lease expire/cancel--> failed/cancelled 或 stalled 后重试�
 - 资源与审批一致：保留会话现场、释放 running 槽、占 held_session 配额、租约/回答 TTL（默认 `needs_input_ttl_ms=3600000`）；用户主会话/主 agent 通过 `scheduler action=answer` 回答后 Job `needs_input→resuming` 同会话续作（token 幂等，防重复回答/重复 prompt）；超时/拒绝→`blocked`/`failed` 并通知；无答案时不得继续勾选 tasks/伪装推进。对可逆歧义要求记录 assumptions 并自动完成，不允许把 needs_input 当逃避默认路径。
 - 规划 Job 产出需要变更/不清晰时同样优先在 change 工件记录 assumption 并自动校验；只有根本冲突/缺失用户信息才 needs_input，变更摘要异步通知不阻塞。
 
+## 6.6 项目隔离不变量与长期 blocked/僵死自愈监控（实现落地补充）
+
+### 6.6.1 项目隔离不变量（硬约束）
+
+- 所有项目作用域数据/工具/查询必须经显式 `project_directory` 绑定的 scoped repository/store：root key 前缀 `harness/workloop/<encodeURIComponent(project_directory)>/...`，并对读取记录做 `payload.directory === scope.directory` 二次校验；不一致记录一律不返回/拒绝并审计，不能靠调用方自觉过滤。
+- 禁止工具、TUI/RPC、observe、报告、脚本以“全库 raw scan”结果作为当前项目视图；全局调度 leader/维护只能使用全局元数据/配额/索引扫描做服务级操作，不得把别项目任务内容投影进当前项目 UI/工具/通知；跨项目负向测试（同 storage 两项目、伪造跨目录 key、同名 code）为强制门禁。
+- 当前 `harness.db` 虽为全局单库，但项目数据逻辑严格分区；任何新表/索引必须包含 `project_directory` 并做组合唯一/查询约束（见 §8.1）。所有项目状态报告/评审记录必须按当前项目 scope 输出，禁止全库 raw dump 误报他项目任务。
+
+### 6.6.2 失败归因与 blocked 自愈（解决长期 blocked，不只报告）
+
+- 失败分类 `FailureKind`：`task`（内容/验证失败，消耗 attempts/maxAttempts）与 `environment`（模型路由/凭据/配额/网络/服务不可用）与 `worker`/`approval` 分离。
+- 环境失败不消耗任务内容 attempts 预算（归还本次 claim），使用独立 `infraFailures` + 指数退避（默认 15s→30s→…封顶 30m，有 `retryAfterMs` 时取较大值）；达到上限后写 `blockedKind=environment` + `blockedRetryAt`（5m 起指数退避封顶 6h），发 warning 通知说明会自动重试，不进入永久死信。
+- Blocked monitor（每 tick）：扫描 blocked 任务；legacy 无 `blockedKind` 的阻塞若归因环境（如 `OpenCode Go is active` / model/provider/credential 错误）自动转 environment、归还 attempts 并立即重排；到期 environment blocked 自动 requeue 探测重试，直到环境恢复任务完成或产生新的明确失败证据；manual retry 重置 infra/blocked 字段。task/worker/approval blocked 保留结构化原因，供人工/后续恢复；目标确保任务最终完成而非停在报告。
+- 僵死探针：worker `active` 不代表有进展；探针计算 `progressKey`（消息数/末条类型/序列化长度，不存正文）+ `lastProgressAt`；同指纹超过 `progressStallMs`（默认 15m 且不超过 roundDeadline/3）判 `stalled`，进入续作/重派状态机，不允许一直“active”假活；新指纹刷新进度时间。测试覆盖进度不变判僵死、进度变化保持 active、环境失败不耗尽内容 attempts、blocked monitor 退避有界（`test/isolation.test.ts`、`test/blocked-monitor.test.ts`）。
+
 ## 7. OpenSpec 集成（单一真源 + 断点续作 + apply 路由）
 
 ### 7.1 单一真源与初始化
