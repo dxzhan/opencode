@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import type { StorageDomain } from "@opencode/plugin/effect/storage"
 import { Effect, Schema } from "effect"
+import { redactSecrets, redactUnknown } from "./redact.js"
 
 /**
  * 原生 harness 独立 SQLite 存储（harness.db），与 OpenCode 官方数据库完全解耦。
@@ -1101,12 +1102,14 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
       withRecovery((current) => {
         const at = input.at ?? Date.now()
         const level = input.level ?? "info"
-        const dataJson = input.data === undefined ? null : JSON.stringify(input.data)
+        const message = redactSecrets(input.message)
+        const data = input.data === undefined ? undefined : redactUnknown(input.data)
+        const dataJson = data === undefined ? null : JSON.stringify(data)
         const result = current.db
           .prepare(
             "INSERT INTO harness_service_event (project_directory, at, kind, level, task_code, message, data_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
           )
-          .run(input.projectDirectory, at, input.kind, level, input.taskCode ?? null, input.message, dataJson)
+          .run(input.projectDirectory, at, input.kind, level, input.taskCode ?? null, message, dataJson)
         return {
           id: Number(result.lastInsertRowid),
           projectDirectory: input.projectDirectory,
@@ -1114,8 +1117,8 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
           kind: input.kind,
           level,
           ...(input.taskCode === undefined ? {} : { taskCode: input.taskCode }),
-          message: input.message,
-          ...(input.data === undefined ? {} : { data: input.data }),
+          message,
+          ...(data === undefined ? {} : { data }),
         }
       }),
     listEvents: (options = {}) =>
@@ -1155,7 +1158,9 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
     appendAudit: (input) =>
       withRecovery((current) => {
         const at = input.at ?? Date.now()
-        const detailJson = input.detail === undefined ? null : JSON.stringify(input.detail)
+        const target = input.target === undefined ? undefined : redactSecrets(input.target)
+        const detail = input.detail === undefined ? undefined : redactUnknown(input.detail)
+        const detailJson = detail === undefined ? null : JSON.stringify(detail)
         const result = current.db
           .prepare(
             "INSERT INTO harness_service_audit (project_directory, at, actor, action, target, result, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1165,7 +1170,7 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
             at,
             input.actor,
             input.action,
-            input.target ?? null,
+            target ?? null,
             input.result,
             detailJson,
           )
@@ -1175,9 +1180,9 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
           at,
           actor: input.actor,
           action: input.action,
-          ...(input.target === undefined ? {} : { target: input.target }),
+          ...(target === undefined ? {} : { target }),
           result: input.result,
-          ...(input.detail === undefined ? {} : { detail: input.detail }),
+          ...(detail === undefined ? {} : { detail }),
         }
       }),
     listAudit: (options = {}) =>
@@ -1219,7 +1224,8 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
     appendMetric: (input) =>
       withRecovery((current) => {
         const at = input.at ?? Date.now()
-        const detailJson = input.detail === undefined ? null : JSON.stringify(input.detail)
+        const detail = input.detail === undefined ? undefined : redactUnknown(input.detail)
+        const detailJson = detail === undefined ? null : JSON.stringify(detail)
         const result = current.db
           .prepare(
             "INSERT INTO harness_service_metric (project_directory, at, name, value, detail_json) VALUES (?, ?, ?, ?, ?)",
@@ -1231,7 +1237,7 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
           at,
           name: input.name,
           value: input.value,
-          ...(input.detail === undefined ? {} : { detail: input.detail }),
+          ...(detail === undefined ? {} : { detail }),
         }
       }),
     listMetrics: (options) =>

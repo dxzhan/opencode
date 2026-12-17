@@ -8,8 +8,10 @@
  *   模型可能无视；本文件把两类高风险动作变成确定性拒绝，属于最高纪律“能力固化优先于模型自律”。
  * - 边界：这里只覆盖审批自批与受保护配置篡改；代码改动范围、human_stop 的 contract/money/compliance
  *   语义仍要由审批 hook、pipeline 证据与评审流程补充，不能把本文件当作完整沙箱。
- * - 坑点：只按 basename 匹配受保护配置文件名，若未来出现其他同名合法业务文件需要收窄到绝对路径；
- *   子会话（worker spawn 的子 agent）目前不在 task.sessionID 精确匹配内，属于已知待完善点。
+ * - 防绕过：受保护配置匹配做大小写/反斜杠/点段归一化；覆盖 memory/文件写入/补丁文本/移动源与目标；
+ *   shell/execute 类工具只要命令文本提及受保护配置名即拒绝（无法可靠静态解析任意脚本，取 fail-closed）。
+ * - 子会话：`execute.before` 通过父会话链把 worker 派生出的子 agent 也映射回 worker 任务（见 workerTaskForSession），
+ *   避免子会话绕过自批审批与配置保护。
  * - 待完善点：接入任务级 allowed_paths / human_stop 结构化校验后，可把 guard 扩展为完整范围门禁。
  */
 export interface WorkerGuardTask {
@@ -27,49 +29,168 @@ const ALLOWED: WorkerGuardDecision = { allowed: true }
 /** 可能修改文件的工具名集合；read/search 类工具不在此集合，避免误伤只读审计。 */
 const WRITE_TOOLS = new Set([
   "write",
+  "write_file",
   "edit",
+  "edit_file",
   "patch",
   "apply_patch",
   "multiedit",
+  "str_replace_editor",
   "create_file",
   "delete_file",
+  "remove_file",
   "move_file",
+  "rename_file",
+  "copy_file",
 ])
 
-/** 不允许 worker 自行改写的门禁/自主锚点配置文件（只按文件名识别，见顶部坑点说明）。 */
+const PATCH_TOOLS = new Set(["patch", "apply_patch", "multiedit"])
+const SHELL_TOOLS = new Set(["bash", "shell", "execute", "terminal", "run_command"])
+
+/** 不允许 worker 自行改写的门禁/自主锚点配置文件（归一化后小写匹配）。 */
 const PROTECTED_CONFIG_FILES = new Set(["loop-project.toml", "pipeline.toml"])
 
-const basename = (value: string): string => {
-  const normalized = value.replace(/\\/g, "/")
-  const parts = normalized.split("/")
-  return parts.at(-1) ?? normalized
+const PATH_KEYS = [
+  "path",
+  "file",
+  "filePath",
+  "file_path",
+  "target",
+  "destination",
+  "source",
+  "src",
+  "from",
+  "to",
+  "oldPath",
+  "newPath",
+  "old_path",
+  "new_path",
+  "movePath",
+] as const
+
+/** 归一化路径：统一斜杠、去掉空白/点段，避免 `./`、`..`、反斜杠等绕过 basename 检查。 */
+function normalizePath(value: string): string {
+  const normalized = value.trim().replace(/\\/g, "/")
+  const parts: string[] = []
+  for (const part of normalized.split("/")) {
+    if (part === "" || part === ".") continue
+    if (part === "..") {
+      parts.pop()
+      continue
+    }
+    parts.push(part)
+  }
+  return parts.join("/")
 }
 
-/** 从不同文件工具的入参形状中提取路径字段，兼容 path/file/filePath/target/paths/edits 等常见形态。 */
-function pathsFromInput(input: unknown): string[] {
-  if (input === null || typeof input !== "object") return []
+function isProtectedConfigPath(value: string): boolean {
+  const parts = normalizePath(value).split("/")
+  const base = (parts.at(-1) ?? "").toLowerCase()
+  return PROTECTED_CONFIG_FILES.has(base)
+}
+
+function collectPathValues(input: unknown, out: string[], depth = 0): void {
+  if (depth > 6 || out.length >= 500) return
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (typeof item === "string") out.push(item)
+      else collectPathValues(item, out, depth + 1)
+      if (out.length >= 500) return
+    }
+    return
+  }
+  if (input === null || typeof input !== "object") return
   const obj = input as Record<string, unknown>
-  const out: string[] = []
-  for (const key of ["path", "file", "filePath", "file_path", "target", "destination"]) {
+  for (const key of PATH_KEYS) {
     const value = obj[key]
     if (typeof value === "string") out.push(value)
+    else if (Array.isArray(value)) {
+      for (const item of value) if (typeof item === "string") out.push(item)
+    }
   }
-  if (Array.isArray(obj.paths)) {
-    for (const item of obj.paths) if (typeof item === "string") out.push(item)
+  for (const key of ["paths", "files", "edits", "changes"]) {
+    const value = obj[key]
+    if (Array.isArray(value) || (value !== null && typeof value === "object")) collectPathValues(value, out, depth + 1)
   }
-  if (Array.isArray(obj.edits)) {
-    for (const item of obj.edits) {
-      if (item !== null && typeof item === "object") {
-        const path = (item as Record<string, unknown>).path ?? (item as Record<string, unknown>).filePath
-        if (typeof path === "string") out.push(path)
-      }
+}
+
+function pathsFromPatchText(text: string): string[] {
+  const out: string[] = []
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    for (const prefix of ["*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:"]) {
+      if (trimmed.startsWith(prefix)) out.push(trimmed.slice(prefix.length).trim())
+    }
+    if (trimmed.startsWith("+++ ") || trimmed.startsWith("--- ")) {
+      let target = trimmed.slice(4).split("\t")[0]?.trim() ?? ""
+      if (target.startsWith('"') && target.endsWith('"')) target = target.slice(1, -1)
+      if (target === "/dev/null") continue
+      if (target.startsWith("a/") || target.startsWith("b/")) target = target.slice(2)
+      if (target) out.push(target)
     }
   }
   return out
 }
 
-function isProtectedConfigPath(value: string): boolean {
-  return PROTECTED_CONFIG_FILES.has(basename(value))
+/** 从不同文件工具的入参形状中提取路径字段，兼容 path/file/filePath/target/paths/edits/patch 等常见形态。 */
+function pathsFromInput(input: unknown, tool: string): string[] {
+  if (typeof input === "string") return PATCH_TOOLS.has(tool) ? pathsFromPatchText(input) : []
+  const out: string[] = []
+  collectPathValues(input, out)
+  if (input !== null && typeof input === "object") {
+    const obj = input as Record<string, unknown>
+    const patchKeys = PATCH_TOOLS.has(tool)
+      ? ["patch", "patchText", "diff", "text", "content"]
+      : ["patch", "patchText", "diff"]
+    for (const key of patchKeys) {
+      const value = obj[key]
+      if (typeof value === "string") out.push(...pathsFromPatchText(value))
+    }
+  }
+  return out
+}
+
+function shellText(input: unknown): string {
+  if (typeof input === "string") return input
+  if (input === null || typeof input !== "object") return ""
+  const obj = input as Record<string, unknown>
+  const parts: string[] = []
+  for (const key of ["command", "cmd", "script"]) {
+    const value = obj[key]
+    if (typeof value === "string") parts.push(value)
+    else if (Array.isArray(value)) {
+      parts.push(value.filter((item): item is string => typeof item === "string").join(" "))
+    }
+  }
+  for (const key of ["args", "argv"]) {
+    const value = obj[key]
+    if (Array.isArray(value)) {
+      parts.push(value.filter((item): item is string => typeof item === "string").join(" "))
+    }
+  }
+  return parts.join("\n")
+}
+
+function protectedConfigMentionedInShell(text: string): string | undefined {
+  if (text === "") return undefined
+  const normalized = text.toLowerCase().replace(/["'`\\]/g, "")
+  for (const file of PROTECTED_CONFIG_FILES) {
+    if (normalized.includes(file)) return file
+  }
+  return undefined
+}
+
+/** 把当前会话（含 worker 派生的子会话祖先链）映射回运行中的 worker 任务。 */
+export function workerTaskForSession<T extends WorkerGuardTask>(
+  tasks: readonly T[],
+  sessionID: string | undefined,
+  ancestors: readonly string[] = [],
+): T | undefined {
+  if (sessionID === undefined) return undefined
+  const lineage = new Set<string>([sessionID, ...ancestors])
+  return tasks.find(
+    (task) => task.status === "running" && task.sessionID !== undefined && lineage.has(task.sessionID),
+  )
 }
 
 export function guardWorkloopToolCall(input: {
@@ -114,9 +235,21 @@ export function guardWorkloopToolCall(input: {
     }
   }
 
-  // 规则 3：文件编辑类工具直接指向受保护配置文件时同样拒绝（覆盖全局记忆目录外的写路径）。
+  // 规则 3：shell/execute 命令文本提及受保护配置即拒绝；静态解析任意脚本不可靠，取 fail-closed。
+  if (SHELL_TOOLS.has(input.tool)) {
+    const hit = protectedConfigMentionedInShell(shellText(input.input))
+    if (hit !== undefined) {
+      return {
+        allowed: false,
+        code: "E_WORKER_CONFIG_TAMPER",
+        reason: `workloop worker ${input.task.code} cannot modify protected harness config ${hit} via shell tool`,
+      }
+    }
+  }
+
+  // 规则 4：文件编辑/补丁/移动工具直接指向受保护配置文件时同样拒绝（覆盖全局记忆目录外的写路径）。
   if (WRITE_TOOLS.has(input.tool)) {
-    const hit = pathsFromInput(input.input).find(isProtectedConfigPath)
+    const hit = pathsFromInput(input.input, input.tool).find(isProtectedConfigPath)
     if (hit !== undefined) {
       return {
         allowed: false,

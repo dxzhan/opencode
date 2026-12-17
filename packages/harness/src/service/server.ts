@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
-import { existsSync, mkdirSync, readFileSync } from "node:fs"
-import { basename, join } from "node:path"
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs"
+import { basename, join, sep } from "node:path"
 import { Effect } from "effect"
 import { openHarnessDbAt, type ServiceEvent } from "../db.js"
 import { createWorkloopStore } from "../workloop/store.js"
@@ -111,8 +111,11 @@ function sendJson(response: ServerResponse, status: number, body: unknown): void
 
 function loopbackHost(hostHeader: string | undefined): boolean {
   if (hostHeader === undefined) return false
-  const host = hostHeader.startsWith("[") ? hostHeader.slice(0, hostHeader.indexOf("]") + 1) : hostHeader.split(":")[0]
-  return host === "127.0.0.1" || host === "localhost" || host === "[::1]"
+  const match = /^(?:\[::1\]|127\.0\.0\.1|localhost)(?::(\d{1,5}))?$/i.exec(hostHeader.trim())
+  if (match === null) return false
+  if (match[1] === undefined) return true
+  const port = Number(match[1])
+  return port >= 1 && port <= 65535
 }
 
 function loopbackOrigin(origin: string | undefined, port: number): boolean {
@@ -389,6 +392,11 @@ export async function startWorkloopServiceServer(
     }
   }
 
+  const isDiscoveredProject = async (directory: string): Promise<boolean> => {
+    const projects = await discoverProjects(db)
+    return projects.some((item) => item.directory === directory)
+  }
+
   const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const method = request.method ?? "GET"
     const urlObj = new URL(request.url ?? "/", `http://${hostname}:${port}`)
@@ -445,6 +453,8 @@ export async function startWorkloopServiceServer(
       const directory = urlObj.searchParams.get("directory") ?? ""
       const code = urlObj.searchParams.get("code") ?? ""
       if (!directory || !code) return sendJson(response, 400, { ok: false, message: "缺少 directory/code" })
+      if (!(await isDiscoveredProject(directory)))
+        return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
       const detail = loadTaskDetail(db, directory, code)
       if (detail === null) return sendJson(response, 404, { ok: false, message: "任务不存在" })
       sendJson(response, 200, detail)
@@ -457,12 +467,23 @@ export async function startWorkloopServiceServer(
       const attemptRaw = urlObj.searchParams.get("attempt")
       const attempt = attemptRaw === null ? undefined : Number(attemptRaw)
       if (!directory || !code || !stage) return sendJson(response, 400, { ok: false, message: "缺少参数" })
-      const result = readEvidenceLog(db, directory, code, stage, Number.isFinite(attempt) ? attempt : undefined)
+      if (!(await isDiscoveredProject(directory)))
+        return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
+      const result = readEvidenceLog(
+        db,
+        directory,
+        code,
+        stage,
+        Number.isFinite(attempt) ? attempt : undefined,
+        options.dataDirectory,
+      )
       sendJson(response, result.ok ? 200 : 404, result)
       return
     }
     if (method === "GET" && path === "/api/observability") {
       const directory = urlObj.searchParams.get("directory") ?? undefined
+      if (directory !== undefined && !(await isDiscoveredProject(directory)))
+        return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
       const now = Date.now()
       const hoursRaw = Number(urlObj.searchParams.get("hours") ?? "6")
       const hours = Math.max(0.25, Math.min(14 * 24, Number.isFinite(hoursRaw) ? hoursRaw : 6))
@@ -491,6 +512,8 @@ export async function startWorkloopServiceServer(
     if (method === "GET" && path === "/api/config") {
       const directory = urlObj.searchParams.get("directory") ?? ""
       if (!directory) return sendJson(response, 400, { ok: false, message: "缺少 directory" })
+      if (!(await isDiscoveredProject(directory)))
+        return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
       sendJson(response, 200, {
         loopProject: readWorkloopConfig(options.dataDirectory, directory, "loop-project"),
         pipeline: readWorkloopConfig(options.dataDirectory, directory, "pipeline"),
@@ -504,14 +527,37 @@ export async function startWorkloopServiceServer(
     if (method === "GET" && path === "/api/evaluation") {
       const name = urlObj.searchParams.get("name") ?? ""
       if (!name || basename(name) !== name) return sendJson(response, 400, { ok: false, message: "非法报告名" })
-      const dir = join(evaluationsDirectory(options.dataDirectory), name)
-      if (!existsSync(dir)) return sendJson(response, 404, { ok: false, message: "报告不存在" })
-      const jsonPath = join(dir, "evaluation-report.json")
-      const mdPath = join(dir, "evaluation-report.md")
+      const root = evaluationsDirectory(options.dataDirectory)
+      const dir = join(root, name)
+      const dirStat = (() => {
+        try {
+          return lstatSync(dir)
+        } catch {
+          return undefined
+        }
+      })()
+      if (dirStat === undefined) return sendJson(response, 404, { ok: false, message: "报告不存在" })
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory())
+        return sendJson(response, 400, { ok: false, message: "非法报告目录" })
+      const rootReal = existsSync(root) ? realpathSync(root) : undefined
+      const dirReal = realpathSync(dir)
+      if (rootReal === undefined || dirReal === rootReal || !dirReal.startsWith(rootReal + sep))
+        return sendJson(response, 400, { ok: false, message: "报告目录越界" })
+      const readReportFile = (path: string): string | undefined => {
+        try {
+          const stat = lstatSync(path)
+          if (stat.isSymbolicLink() || !stat.isFile()) return undefined
+          return readFileSync(path, "utf8")
+        } catch {
+          return undefined
+        }
+      }
+      const jsonText = readReportFile(join(dir, "evaluation-report.json"))
+      const markdownText = readReportFile(join(dir, "evaluation-report.md"))
       sendJson(response, 200, {
         name,
-        json: existsSync(jsonPath) ? safeParseJson(readFileSync(jsonPath, "utf8")) ?? null : null,
-        markdown: existsSync(mdPath) ? readFileSync(mdPath, "utf8") : null,
+        json: jsonText === undefined ? null : safeParseJson(jsonText) ?? null,
+        markdown: markdownText ?? null,
       })
       return
     }

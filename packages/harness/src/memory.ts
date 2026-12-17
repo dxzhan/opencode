@@ -101,6 +101,8 @@ async function walkFiles(input: {
   readonly skip?: (relativePath: string) => boolean
 }): Promise<WalkedFile[]> {
   const fs = await import("node:fs/promises")
+  const rootStat = await fs.lstat(input.root).catch(() => undefined)
+  if (rootStat === undefined || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return []
   const out: WalkedFile[] = []
   const walk = async (dir: string, prefix = ""): Promise<void> => {
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => [])
@@ -124,12 +126,30 @@ async function walkFiles(input: {
 }
 
 function resolveInside(root: string, relativePath: string, label: string): string {
+  if (relativePath.includes("\0")) throw new Error(`${label}: ${relativePath}`)
   if (path.isAbsolute(relativePath)) throw new Error(`${label}: ${relativePath}`)
   const resolvedRoot = path.resolve(root)
   const target = path.resolve(resolvedRoot, relativePath)
   if (target === resolvedRoot || !target.startsWith(resolvedRoot + path.sep))
     throw new Error(`${label}: ${relativePath}`)
   return target
+}
+
+/** Reject any existing symlink on the path beneath root so global memory cannot read/write outside its workspace. */
+async function assertNoSymlinkInPath(root: string, target: string): Promise<void> {
+  const fs = await import("node:fs/promises")
+  const resolvedRoot = path.resolve(root)
+  const resolvedTarget = path.resolve(target)
+  const relative = path.relative(resolvedRoot, resolvedTarget)
+  if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative))
+    throw new Error(`memory path escapes project store: ${target}`)
+  let current = resolvedRoot
+  for (const part of relative.split(path.sep)) {
+    current = path.join(current, part)
+    const stat = await fs.lstat(current).catch(() => undefined)
+    if (stat === undefined) return
+    if (stat.isSymbolicLink()) throw new Error(`memory path cannot traverse symlink: ${relative}`)
+  }
 }
 
 function isImportMarkerRelative(layout: MemoryLayout, relativePath: string): boolean {
@@ -158,10 +178,8 @@ export async function extractProjectAiMemory(input: {
   const conflicts: string[] = []
   const entries: MemoryImportEntry[] = []
 
-  const exists = await fs
-    .stat(source)
-    .then((stat) => stat.isDirectory())
-    .catch(() => false)
+  const sourceStat = await fs.lstat(source).catch(() => undefined)
+  const exists = sourceStat !== undefined && sourceStat.isDirectory() && !sourceStat.isSymbolicLink()
   if (!exists) {
     const manifest: MemoryImportManifest = {
       schemaVersion: 1,
@@ -262,6 +280,7 @@ export async function writeProjectMemory(input: {
   const target = resolveInside(layout.projectMemory, input.relativePath, "memory path escapes project store")
   if (path.resolve(target) === path.resolve(memoryImportManifestPath(layout)))
     throw new Error(`cannot overwrite extracted memory manifest: ${input.relativePath}`)
+  await assertNoSymlinkInPath(layout.projectMemory, target)
   await fs.mkdir(path.dirname(target), { recursive: true })
   await fs.writeFile(target, input.content, "utf8")
   return target
@@ -275,12 +294,14 @@ export async function readProjectMemory(input: {
   const fs = await import("node:fs/promises")
   const layout = memoryLayout(input.dataDirectory, input.projectDirectory)
   const target = resolveInside(layout.projectMemory, input.relativePath, "memory path escapes project store")
+  await assertNoSymlinkInPath(layout.projectMemory, target)
   const global = await fs.readFile(target, "utf8").catch(() => undefined)
   if (global !== undefined) return global
   // Legacy read-only fallback until the project .ai files are migrated.
   const legacyRoot = path.resolve(input.projectDirectory, ".ai")
   const legacy = path.resolve(legacyRoot, input.relativePath)
   if (legacy === legacyRoot || !legacy.startsWith(legacyRoot + path.sep)) return undefined
+  await assertNoSymlinkInPath(legacyRoot, legacy)
   return fs.readFile(legacy, "utf8").catch(() => undefined)
 }
 
@@ -415,7 +436,8 @@ export async function deleteProjectMemory(input: {
   const target = resolveInside(layout.projectMemory, input.relativePath, "memory path escapes project store")
   if (path.resolve(target) === path.resolve(memoryImportManifestPath(layout)))
     throw new Error(`cannot delete extracted memory manifest: ${input.relativePath}`)
-  const stat = await fs.stat(target).catch(() => undefined)
+  await assertNoSymlinkInPath(layout.projectMemory, target)
+  const stat = await fs.lstat(target).catch(() => undefined)
   if (!stat) throw new Error(`memory not found in global store: ${input.relativePath}`)
   if (!stat.isFile()) throw new Error(`memory delete expects a file: ${input.relativePath}`)
   await fs.unlink(target)

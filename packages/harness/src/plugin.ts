@@ -37,6 +37,7 @@ import {
 import { createNotificationStore, Notification, NotificationLevel, type AddNotificationInput } from "./notify.js"
 import { collectObservation, renderObservationMarkdown } from "./observe.js"
 import { readHarnessAgents, readHarnessSkills } from "./registry.js"
+import { redactSecrets } from "./redact.js"
 import { collectRoleConclusion, readReviewRoles, splitReviewTask } from "./review.js"
 import {
   autonomyConfigPath,
@@ -69,7 +70,7 @@ import {
   infrastructureBackoffMs,
   type FailureKind,
 } from "./workloop/retry.js"
-import { guardWorkloopToolCall } from "./workloop/guard.js"
+import { guardWorkloopToolCall, workerTaskForSession } from "./workloop/guard.js"
 import { createWorkloopStore, selectReadyTasks, type WorkloopStore } from "./workloop/store.js"
 
 /**
@@ -704,11 +705,16 @@ export const Plugin = define({
       )
 
     const HARNESS_TOOLS = new Set(["workloop", "memory", "review", "harness_docs", "approval", "notify", "observe", "harness"])
+    const commandText = (value: unknown): string | undefined => {
+      if (typeof value === "string") return value
+      if (Array.isArray(value) && value.every((item) => typeof item === "string")) return value.join(" ")
+      return undefined
+    }
     const gateText = (tool: string, input: unknown): string => {
       const obj = input !== null && typeof input === "object" ? (input as Record<string, unknown>) : {}
-      if (tool === "bash" || tool === "shell" || tool === "execute") {
-        const command = obj.command ?? obj.cmd
-        if (typeof command === "string") return command
+      if (tool === "bash" || tool === "shell" || tool === "execute" || tool === "terminal" || tool === "run_command") {
+        const command = commandText(obj.command ?? obj.cmd ?? obj.script)
+        if (command !== undefined) return command
       }
       try {
         return `${tool} ${JSON.stringify(input) ?? ""}`
@@ -717,9 +723,35 @@ export const Plugin = define({
       }
     }
 
+    const findWorkerAncestorTask = (sessionID: string, tasks: readonly Task[]) =>
+      Effect.gen(function* () {
+        const ancestors: string[] = []
+        const seen = new Set<string>([sessionID])
+        let current = sessionID
+        for (let depth = 0; depth < 8; depth += 1) {
+          const fetched = yield* ctx.session
+            .get({ sessionID: current as never })
+            .pipe(
+              Effect.timeoutOption(Duration.seconds(1)),
+              Effect.catchCause(() => Effect.succeed(Option.none())),
+            )
+          if (Option.isNone(fetched)) break
+          const parentID = fetched.value.parentID
+          if (parentID === undefined) break
+          const parent = String(parentID)
+          if (seen.has(parent)) break
+          seen.add(parent)
+          ancestors.push(parent)
+          const matched = workerTaskForSession(tasks, sessionID, ancestors)
+          if (matched !== undefined) return matched
+          current = parent
+        }
+        return workerTaskForSession(tasks, sessionID, ancestors)
+      })
+
     /**
      * 工具执行前物理闸门（顺序很重要）：
-     * 1) 若调用方是 running workloop worker 会话，先过 guardWorkloopToolCall（含 harness 元工具）：
+     * 1) 若调用方是 running workloop worker 会话（含其派生的子 agent 祖先链），先过 guardWorkloopToolCall：
      *    禁止自批审批、禁止改受保护门禁配置；bail 时返回 ToolFailure，不进入实际执行。
      * 2) 非 harness 元工具再按文本匹配审批类别；命中且无 approved ⇒ 建/复用 pending 并阻断。
      * 坑点：任务列表从 harness.db 每次读取以保证重入后状态最新；不要为性能在内存缓存而忽略外部状态变化。
@@ -727,9 +759,14 @@ export const Plugin = define({
     yield* ctx.tool.hook("execute.before", (event) =>
       Effect.gen(function* () {
         const tasks = yield* baseStore.list()
-        const workerTask = tasks.find(
-          (task) => task.status === "running" && task.sessionID === String(event.sessionID),
+        const eventSessionID = String(event.sessionID)
+        const directWorker = workerTaskForSession(tasks, eventSessionID)
+        const hasRunningWorker = tasks.some(
+          (task) => task.status === "running" && task.sessionID !== undefined,
         )
+        const workerTask =
+          directWorker ??
+          (hasRunningWorker ? yield* findWorkerAncestorTask(eventSessionID, tasks) : undefined)
         if (workerTask !== undefined) {
           const decision = guardWorkloopToolCall({
             tool: event.tool,
@@ -1659,13 +1696,14 @@ export const Plugin = define({
         return task
       }
       const now = input.now ?? Date.now()
+      const safeReason = redactSecrets(reason)
       const hasFailedEvidence =
         input.evidence?.some((item) => item.verdict !== "pass") === true ||
         task.evidence?.some((item) => item.verdict !== "pass") === true
       const kind =
         input.kind ??
         classifyFailure({
-          reason,
+          reason: safeReason,
           ...(input.errorType === undefined ? {} : { errorType: input.errorType }),
           hasFailedEvidence,
         })
@@ -1688,27 +1726,27 @@ export const Plugin = define({
             code: task.code,
             infraFailures,
             nextAutoAt,
-            reason,
+            reason: safeReason,
           })
           return next
         }
         const blockedRetryAt = now + blockedEnvironmentRetryDelayMs(infraFailures)
         const next = yield* store.blockTask(
           { ...adjusted, blockedKind: "environment", blockedRetryAt },
-          reason,
+          safeReason,
           { now, ...(input.evidence === undefined ? {} : { evidence: input.evidence }) },
         )
         yield* Effect.logWarning("harness workloop task blocked (environment; auto-probe scheduled)", {
           code: task.code,
           infraFailures,
           blockedRetryAt,
-          reason,
+          reason: safeReason,
         })
         yield* notifyBestEffort({
           level: "warning",
           kind: "workloop.blocked_environment",
           title: `Workloop environment blocked (auto-retry): ${task.code}`,
-          body: `${task.code} 当前环境/模型条件不满足（${reason}）；已安排在 ${new Date(blockedRetryAt).toISOString()} 自动探测重入，不需要人工永久处理。`,
+          body: `${task.code} 当前环境/模型条件不满足（${safeReason}）；已安排在 ${new Date(blockedRetryAt).toISOString()} 自动探测重入，不需要人工永久处理。`,
           taskCode: task.code,
           ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }),
         })
@@ -1740,11 +1778,11 @@ export const Plugin = define({
           maxAttempts: task.maxAttempts,
           nextAutoAt: decision.nextAutoAt,
           backoffMs: decision.backoffMs,
-          reason,
+          reason: safeReason,
         })
         return next
       }
-      const next = yield* store.blockTask({ ...task, blockedKind: kind }, reason, {
+      const next = yield* store.blockTask({ ...task, blockedKind: kind }, safeReason, {
         now,
         ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
       })
@@ -1755,13 +1793,13 @@ export const Plugin = define({
         stageAttempts: decision.stageAttempts,
         stageMaxAttempts: decision.stageMaxAttempts,
         kind,
-        reason,
+        reason: safeReason,
       })
       yield* notifyBestEffort({
         level: "error",
         kind: "workloop.blocked",
         title: `Workloop task blocked: ${task.code}`,
-        body: `${task.code} (${task.title}) blocked after ${task.attempts}/${task.maxAttempts} attempts (${kind}): ${reason}`,
+        body: `${task.code} (${task.title}) blocked after ${task.attempts}/${task.maxAttempts} attempts (${kind}): ${safeReason}`,
         taskCode: task.code,
         ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }),
       })

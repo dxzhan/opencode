@@ -18,10 +18,21 @@ import {
 import { projectTaskDetail, projectSnapshot, projectTaskSummary, taskStats } from "../workloop/projection.js"
 import { createWorkloopStore } from "../workloop/store.js"
 import { parseAutonomyConfig } from "../workloop/autonomy.js"
-import { pipelinePath, loadPipeline } from "../workloop/pipeline.js"
+import { pipelinePath, loadPipeline, runDirectory } from "../workloop/pipeline.js"
 import { parsePipeline } from "../workloop/toml.js"
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs"
-import { join } from "node:path"
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from "node:fs"
+import { join, resolve, sep } from "node:path"
 import { Effect, Result } from "effect"
 
 /**
@@ -460,13 +471,14 @@ export async function decideApproval(
   return { ok: true, message: `${outcome.success.kind} ${outcome.success.status} (${outcome.success.id})` }
 }
 
-/** 运行日志读取：仅允许读取该任务 evidence 中声明的 logPath，防止路径穿越/任意文件读。 */
+/** 运行日志读取：仅允许读取运行日志根目录内的普通文件，拒绝路径穿越、符号链接与超大文件整读。 */
 export function readEvidenceLog(
   db: HarnessDb,
   directory: string,
   code: string,
   stage: string,
   attempt?: number,
+  dataDirectory?: string,
   maxBytes = 256 * 1024,
 ): { ok: true; content: string; truncated: boolean; path: string } | { ok: false; message: string } {
   const detail = loadTaskDetail(db, directory, code)
@@ -476,20 +488,44 @@ export function readEvidenceLog(
   )
   if (evidence === undefined) return { ok: false, message: `未找到证据：${stage}` }
   try {
-    const stat = statSync(evidence.logPath)
-    const truncated = stat.size > maxBytes
-    const start = truncated ? Math.max(0, stat.size - maxBytes) : 0
-    const length = stat.size - start
-    const fd = openSync(evidence.logPath, "r")
+    const logPath = evidence.logPath
+    const fileStat = lstatSync(logPath)
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      return { ok: false, message: "日志不可读：不是普通文件或为符号链接" }
+    }
+    const roots = [
+      join(resolve(directory), ".ai", "state", "workloop", "runs"),
+      ...(dataDirectory === undefined ? [] : [runDirectory(directory, dataDirectory)]),
+    ]
+    const candidateReal = realpathSync(logPath)
+    const allowed = roots.some((root) => {
+      const rootReal = existsSync(root) ? realpathSync(root) : undefined
+      if (rootReal === undefined) return false
+      return candidateReal !== rootReal && candidateReal.startsWith(rootReal + sep)
+    })
+    if (!allowed) return { ok: false, message: "日志路径超出允许的运行日志目录" }
+    const limit = Math.max(0, Math.min(1024 * 1024, Math.floor(maxBytes)))
+    const fd = openSync(candidateReal, "r")
     let content: string
+    let truncated: boolean
     try {
+      const stat = fstatSync(fd)
+      if (!stat.isFile()) return { ok: false, message: "日志不可读：不是普通文件" }
+      truncated = stat.size > limit
+      const start = truncated ? Math.max(0, stat.size - limit) : 0
+      const length = stat.size - start
       const buffer = Buffer.alloc(length)
-      const bytesRead = readSync(fd, buffer, 0, length, start)
-      content = buffer.subarray(0, bytesRead).toString("utf8")
+      let offset = 0
+      while (offset < length) {
+        const bytesRead = readSync(fd, buffer, offset, length - offset, start + offset)
+        if (bytesRead <= 0) break
+        offset += bytesRead
+      }
+      content = buffer.subarray(0, offset).toString("utf8")
     } finally {
       closeSync(fd)
     }
-    return { ok: true, content, truncated, path: evidence.logPath }
+    return { ok: true, content, truncated, path: logPath }
   } catch (error) {
     return { ok: false, message: `日志不可读：${error instanceof Error ? error.message : String(error)}` }
   }
@@ -511,12 +547,21 @@ export function evaluationsDirectory(dataDirectory: string): string {
 export function listEvaluationReports(dataDirectory: string) {
   const root = evaluationsDirectory(dataDirectory)
   if (!existsSync(root)) return []
+  const readReport = (path: string): string | undefined => {
+    try {
+      const stat = lstatSync(path)
+      if (stat.isSymbolicLink() || !stat.isFile()) return undefined
+      return readFileSync(path, "utf8")
+    } catch {
+      return undefined
+    }
+  }
   const entries = readdirSync(root, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => {
       const dir = join(root, entry.name)
-      const jsonPath = join(dir, "evaluation-report.json")
-      const mdPath = join(dir, "evaluation-report.md")
+      const jsonText = readReport(join(dir, "evaluation-report.json"))
+      const mdText = readReport(join(dir, "evaluation-report.md"))
       let summary: unknown
       let mtime = 0
       try {
@@ -524,9 +569,9 @@ export function listEvaluationReports(dataDirectory: string) {
       } catch {
         // 忽略瞬时消失
       }
-      if (existsSync(jsonPath)) {
+      if (jsonText !== undefined) {
         try {
-          summary = JSON.parse(readFileSync(jsonPath, "utf8"))
+          summary = JSON.parse(jsonText)
         } catch {
           summary = undefined
         }
@@ -535,8 +580,8 @@ export function listEvaluationReports(dataDirectory: string) {
         name: entry.name,
         path: dir,
         generatedAt: mtime,
-        hasMarkdown: existsSync(mdPath),
-        hasJson: existsSync(jsonPath),
+        hasMarkdown: mdText !== undefined,
+        hasJson: jsonText !== undefined,
         summary,
       }
     })

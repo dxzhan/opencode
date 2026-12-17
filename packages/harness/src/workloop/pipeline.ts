@@ -18,6 +18,7 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import { projectMemoryName } from "../memory.js"
+import { redactSecrets } from "../redact.js"
 import { collectArtifactPaths, evaluateAssertions, type Artifact, type AssertResult } from "./assert.js"
 import { CodedError } from "./errors.js"
 import type { StageEvidence, Task, Verdict } from "./model.js"
@@ -155,7 +156,7 @@ function runStage(
   const stdout = result.stdout ?? ""
   const stderr = result.stderr ?? ""
   const spawnError = result.error ? `\n[spawn-error] ${result.error.message}` : ""
-  const log = `${stdout}${stderr}${spawnError}`
+  const log = redactSecrets(`${stdout}${stderr}${spawnError}`)
   writeFileSync(logPath, log, "utf8")
   const exitCode = result.status ?? 127
 

@@ -55,15 +55,30 @@ export interface ApprovalPolicy {
  * not a promise that an action is safe.
  */
 export const APPROVAL_POLICIES: ReadonlyArray<ApprovalPolicy> = [
-  { kind: "git_push", defaultAction: "deny", ttlMs: 24 * 3600_000, pattern: /\bgit\s+push\b/i },
-  { kind: "delete_data", defaultAction: "deny", ttlMs: 12 * 3600_000, pattern: /\brm\s+-rf\b|\bdrop\s+database\b/i },
+  {
+    kind: "git_push",
+    defaultAction: "deny",
+    ttlMs: 24 * 3600_000,
+    // 允许 git 全局选项插在子命令前（-C/-c/--git-dir/--no-pager 等），避免 `git -C x push` 绕过。
+    pattern:
+      /\bgit\b(?:\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace)(?:=|\s+)[^\s;&|]+|--?[a-z][a-z0-9-]*(?:=[^\s;&|]+)?))*\s+push\b/i,
+  },
+  {
+    kind: "delete_data",
+    defaultAction: "deny",
+    ttlMs: 12 * 3600_000,
+    // rm 递归+强制标志可拆分、任意顺序（-rf/-fr/-r -f/--recursive --force），也覆盖 drop table。
+    pattern:
+      /\brm\b(?=[^;&|\n]*(?:\s-[a-z]*r[a-z]*\b|\s--recursive\b))(?=[^;&|\n]*(?:\s-[a-z]*f[a-z]*\b|\s--force\b))|\bdrop\s+(?:database|table)\b/i,
+  },
   { kind: "restore_backup", defaultAction: "deny", ttlMs: 12 * 3600_000, pattern: /\brestore\b/i },
-  { kind: "change_secret", defaultAction: "deny", ttlMs: 24 * 3600_000, pattern: /\.env\b|password\s*=|api[_-]?key/i },
+  { kind: "change_secret", defaultAction: "deny", ttlMs: 24 * 3600_000, pattern: /\.env\b|password\s*[:=]|api[_-]?key\b|(?:secret|token)\s*[:=]|id_(?:rsa|ed25519)\b|BEGIN [A-Z ]*PRIVATE KEY/i },
   {
     kind: "install_dependency",
     defaultAction: "deny",
     ttlMs: 4 * 3600_000,
-    pattern: /\bpip\s+install\b|\bnpm\s+(?:i|install)\b|\bapt\s+install\b/i,
+    pattern:
+      /\b(?:pip3?|python3?\s+-m\s+pip)\s+install\b|\b(?:npm|pnpm)\s+(?:i|install|add|ci)\b|\byarn\s+(?:add|install)\b|\bbun\s+(?:i|install|add)\b|\b(?:apt|apt-get|apk)\s+(?:install|add)\b|\bbrew\s+install\b|\bcargo\s+(?:add|install)\b/i,
   },
 ] as const
 
@@ -114,9 +129,8 @@ export interface ApprovalCheck {
 const prefixFor = (directory: string) => `harness/approval/${encodeURIComponent(directory)}/request/`
 
 const matchesScope = (approval: Approval, scope: ApprovalScope): boolean => {
-  if (approval.sessionID !== undefined && approval.sessionID !== scope.sessionID) return false
-  if (approval.taskCode !== undefined && approval.taskCode !== scope.taskCode) return false
-  return true
+  // 精确作用域匹配：无 sessionID/taskCode 的审批不得作为任意会话/任务的通配授权。
+  return approval.sessionID === scope.sessionID && approval.taskCode === scope.taskCode
 }
 
 /** Approval records live per project in harness.db; no project database is created. */
