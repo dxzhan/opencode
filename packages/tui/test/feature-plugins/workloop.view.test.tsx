@@ -31,6 +31,11 @@ function context(
   snapshot: WorkloopSnapshot,
   detail: TaskDetail | null = null,
   options: { confirmResult?: boolean | undefined } = {},
+  extra?: {
+    rpc?: Record<string, unknown>
+    data?: Record<string, unknown>
+    client?: Record<string, unknown>
+  },
 ) {
   const calls = {
     control: [] as Array<{ action: string; code?: string }>,
@@ -55,12 +60,13 @@ function context(
       return { ok: true, message: "decided" }
     },
     events: { on: () => () => {} },
+    ...(extra?.rpc ?? {}),
   }
   const value = {
     theme: theme(),
     location: { directory: snapshot.directory },
-    data: { location: { default: () => ({ directory: snapshot.directory }) } },
-    client: { rpc: () => rpc },
+    data: { location: { default: () => ({ directory: snapshot.directory }) }, ...(extra?.data ?? {}) },
+    client: { rpc: () => rpc, ...(extra?.client ?? {}) },
     keymap: {
       layer: (factory: () => { commands?: typeof commands }) => {
         commands.push(...(factory().commands ?? []))
@@ -121,7 +127,7 @@ test("workloop view shows an actionable empty state", async () => {
   }
 })
 
-test("workloop view stays minimal and leaves evidence/actions to the web console", async () => {
+test("workloop view shows task detail, brief, evidence and writable actions alongside DAG", async () => {
   const snapshot: WorkloopSnapshot = {
     directory: "/project",
     generatedAt: 5_000,
@@ -197,16 +203,20 @@ test("workloop view stays minimal and leaves evidence/actions to the web console
     expect(frame).toContain("R1 Running task")
     expect(frame).toContain("executing · running")
     expect(frame).toContain("o web")
-    expect(frame).not.toContain("Current evidence")
-    expect(frame).not.toContain("/data/runs/R1/dev-attempt-1.log")
-    expect(frame).not.toContain("Finish the running work")
-    expect(frame).not.toContain("Task detail")
+    expect(frame).toContain("Task detail")
+    expect(frame).toContain("Finish the running work")
+    expect(frame).toContain("Evidence (1)")
+    expect(frame).toContain("dev #1 · pass · exit 0")
+    expect(frame).toContain("/data/runs/R1/dev-attempt-1.log")
+    expect(frame).toContain("[1] Tasks")
+    expect(frame).toContain("[2] Live")
+    expect(frame).toContain("[3] Approvals")
   } finally {
     app.renderer.destroy()
   }
 })
 
-test("workloop view surfaces blocked/autonomy summary counts and exposes no detailed write controls", async () => {
+test("workloop view surfaces blocked/autonomy details and executes explicit TUI controls", async () => {
   const wall = Date.now()
   const snapshot: WorkloopSnapshot = {
     directory: "/project",
@@ -307,18 +317,56 @@ test("workloop view surfaces blocked/autonomy summary counts and exposes no deta
     expect(frame).toContain("suspended: 连续 3 拍无候选")
     expect(frame).toContain("unread 1")
     expect(frame).toContain("approvals 1")
-    expect(frame).toContain("blocked (environment) · execution failed: OpenCode Go is active")
+    expect(frame).toContain("blocked (environment)")
+    expect(frame).toContain("execution failed: OpenCode Go")
     expect(frame).toContain("retry in")
-    expect(frame).not.toContain("Pending approvals")
-    expect(frame).not.toContain("Unread notifications")
-    expect(frame).not.toContain("infra failures 3")
-    expect(frame).not.toContain("environment blocked:")
-    // TUI 极简面板只保留导航/刷新/视图/打开 Web 键，不再承载写操作控制。
-    const binds = harness.commands.map((command) => command.bind).sort()
-    expect(binds).toEqual(["escape", "o", "r", "v"])
+    expect(frame).toContain("Finish blocked work")
+    // 渲染本身不自动触发写操作；所有写操作必须显式按键。
     expect(harness.calls.control).toEqual([])
     expect(harness.calls.ack).toEqual([])
     expect(harness.calls.decideApproval).toEqual([])
+    const binds = harness.commands.map((command) => command.bind)
+    for (const bind of ["escape", "r", "v", "o", "1", "2", "3", "4", "5", "j", "k", "t", "x", "n", "e", "l", "m", "g", "p", "u", "z", "a", "d", "c", "b"]) {
+      expect(binds).toContain(bind)
+    }
+
+    // 审批/通知：切到 Approvals 页；默认选中审批；a 批准；j 切到通知后 c 确认；b 全部确认。
+    harness.commands.find((command) => command.bind === "3")?.run()
+    await flush(app)
+    harness.commands.find((command) => command.bind === "a")?.run()
+    await flush(app)
+    expect(harness.calls.decideApproval.at(-1)).toEqual({ id: "a1", decision: "approve" })
+    harness.commands.find((command) => command.bind === "j")?.run()
+    await flush(app)
+    harness.commands.find((command) => command.bind === "c")?.run()
+    await flush(app)
+    expect(harness.calls.ack.at(-1)).toEqual({ id: "n1" })
+    harness.commands.find((command) => command.bind === "b")?.run()
+    await flush(app)
+    expect(harness.calls.ack.at(-1)).toEqual({ all: true })
+
+    // 自主循环 pause/resume/reset。
+    harness.commands.find((command) => command.bind === "p")?.run()
+    await flush(app)
+    harness.commands.find((command) => command.bind === "u")?.run()
+    await flush(app)
+    harness.commands.find((command) => command.bind === "z")?.run()
+    await flush(app)
+    expect(harness.calls.control.map((item) => item.action)).toEqual([
+      "pause_autonomy",
+      "resume_autonomy",
+      "reset_autonomy",
+    ])
+
+    // 任务 retry/cancel。
+    harness.commands.find((command) => command.bind === "t")?.run()
+    await flush(app)
+    harness.commands.find((command) => command.bind === "x")?.run()
+    await flush(app)
+    expect(harness.calls.control.slice(-2)).toEqual([
+      { action: "retry", code: "B1" },
+      { action: "cancel", code: "B1" },
+    ])
   } finally {
     app.renderer.destroy()
   }
@@ -554,6 +602,205 @@ test("workloop DAG view groups tasks by dependency layer and shows executing/blo
     const listFrame = app.captureCharFrame()
     expect(listFrame).toContain("Tasks (5) · list")
     expect(listFrame).not.toContain("DAG by dependency layer")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("workloop live view shows worker/root sessions with redacted streaming timeline and expandable tool calls", async () => {
+  const wall = Date.now()
+  const snapshot: WorkloopSnapshot = {
+    directory: "/project",
+    generatedAt: wall,
+    stats: { pending: 0, running: 1, done: 0, blocked: 0, cancelled: 0, skipped: 0 },
+    tasks: [
+      {
+        id: "r",
+        code: "R1",
+        title: "Running worker task",
+        status: "running",
+        priority: 90,
+        dependsOn: [],
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: wall - 10_000,
+        updatedAt: wall - 1_000,
+        startedAt: wall - 5_000,
+        elapsedMs: 4_000,
+        sessionID: "ses_worker",
+      },
+    ],
+    notifications: [],
+    unreadNotifications: 0,
+    pendingApprovals: [],
+  }
+  const messages = [
+    { id: "msg_u", type: "user", time: { created: 1_000 }, text: "please inspect token=supersecret", files: [] },
+    {
+      id: "msg_a",
+      type: "assistant",
+      time: { created: 2_000 },
+      agent: "build",
+      model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+      content: [
+        { type: "reasoning", text: "thinking token=supersecret" },
+        { type: "text", text: "streaming output" },
+        {
+          type: "tool",
+          id: "call_1",
+          name: "shell",
+          state: {
+            status: "completed",
+            input: { command: "echo hi", api_key: "supersecret" },
+            content: [{ type: "text", text: "tool output ok" }],
+          },
+        },
+      ],
+    },
+  ]
+  const harness = context(snapshot, null, {}, {
+    client: {
+      session: {
+        list: async () => ({
+          data: [
+            {
+              id: "ses_worker",
+              title: "Worker live",
+              agent: "build",
+              model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+              location: { directory: "/project" },
+              metadata: { source: "opencode.harness.workloop" },
+              time: { created: 1_000, updated: 5_000 },
+            },
+            {
+              id: "ses_root",
+              title: "Root live",
+              location: { directory: "/project" },
+              time: { created: 1_500, updated: 4_000 },
+            },
+          ],
+        }),
+      },
+    },
+    data: {
+      session: {
+        status: (id: string) => (id === "ses_worker" ? "running" : "idle"),
+        message: {
+          list: (id: string) => (id === "ses_worker" ? messages : []),
+          sync: async () => {},
+          more: () => false,
+          loadMore: async () => {},
+        },
+      },
+    },
+  })
+  const app = await testRender(
+    () => <WorkloopPage context={harness.context} onClose={() => {}} pollMs={0} />,
+    { width: 130, height: 42 },
+  )
+  try {
+    await flush(app)
+    harness.commands.find((command) => command.bind === "2")?.run()
+    await flush(app)
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Sessions (2)")
+    expect(frame).toContain("Worker live")
+    expect(frame).toContain("Root live")
+    expect(frame).toContain("streaming output")
+    expect(frame).toContain("thinking")
+    expect(frame).toContain("shell")
+    expect(frame).not.toContain("supersecret")
+    // 工具调用默认折叠，只有摘要；m 展开完整输入/输出（仍需脱敏）。
+    expect(frame).not.toContain("input:")
+    expect(frame).not.toContain("tool output ok")
+    harness.commands.find((command) => command.bind === "m")?.run()
+    await flush(app)
+    const expanded = app.captureCharFrame()
+    expect(expanded).toContain("input:")
+    expect(expanded).toContain('"api_key": "***"')
+    expect(expanded).toContain("output:")
+    expect(expanded).toContain("tool output ok")
+    expect(expanded).not.toContain("supersecret")
+    // j 切到根会话
+    harness.commands.find((command) => command.bind === "j")?.run()
+    await flush(app)
+    expect(app.captureCharFrame()).toContain("Root live")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("workloop events and config tabs surface observability, evaluations and config validation", async () => {
+  const wall = Date.now()
+  const snapshot: WorkloopSnapshot = {
+    directory: "/project",
+    generatedAt: wall,
+    stats: { pending: 0, running: 0, done: 0, blocked: 0, cancelled: 0, skipped: 0 },
+    tasks: [],
+    autonomy: { configured: true, status: "active", state: { schemaVersion: 1, noCandidateTicks: 0 } },
+  }
+  const harness = context(snapshot, null, {}, {
+    rpc: {
+      observability: async () => ({
+        generatedAt: wall,
+        events: [{ id: 1, at: wall, kind: "task.status", level: "info", message: "R1 running" }],
+        audits: [{ id: 2, at: wall, actor: "web", action: "control.retry", result: "ok", target: "R1" }],
+        metrics: [{ id: 3, at: wall, name: "running", value: 1 }],
+        evaluations: [{ name: "eval-1", generatedAt: wall, hasMarkdown: true, hasJson: true }],
+      }),
+      evaluation: async () => ({ ok: true, name: "eval-1", markdown: "# report markdown", json: null }),
+      config: async () => ({
+        loopProject: {
+          file: "loop-project",
+          exists: true,
+          sourcePath: "/data/files/memory/projects/project/harness/loop-project.toml",
+          targetPath: "/data/files/memory/projects/project/harness/loop-project.toml",
+          legacySource: false,
+          content: 'status = "active"',
+          sha256: "abc",
+          valid: true,
+          parsed: { status: "active" },
+        },
+        pipeline: {
+          file: "pipeline",
+          exists: true,
+          sourcePath: "/data/files/memory/projects/project/harness/superagent/pipeline.toml",
+          targetPath: "/data/files/memory/projects/project/harness/superagent/pipeline.toml",
+          legacySource: false,
+          content: "[stage.dev]",
+          sha256: "def",
+          valid: false,
+          validationError: "missing cmd",
+        },
+      }),
+      saveConfig: async () => ({ ok: true, message: "saved" }),
+    },
+  })
+  const app = await testRender(
+    () => <WorkloopPage context={harness.context} onClose={() => {}} pollMs={0} />,
+    { width: 130, height: 42 },
+  )
+  try {
+    await flush(app)
+    harness.commands.find((command) => command.bind === "4")?.run()
+    await flush(app)
+    const eventsFrame = app.captureCharFrame()
+    expect(eventsFrame).toContain("Events (1)")
+    expect(eventsFrame).toContain("R1 running")
+    expect(eventsFrame).toContain("control.retry")
+    expect(eventsFrame).toContain("running=1")
+    expect(eventsFrame).toContain("Evaluations (1)")
+    expect(eventsFrame).toContain("eval-1")
+    expect(eventsFrame).toContain("# report markdown")
+    harness.commands.find((command) => command.bind === "5")?.run()
+    await flush(app)
+    const configFrame = app.captureCharFrame()
+    expect(configFrame).toContain("Configuration (2)")
+    expect(configFrame).toContain("loop-project.toml")
+    expect(configFrame).toContain("pipeline.toml")
+    expect(configFrame).toContain("invalid")
+    expect(configFrame).toContain("missing cmd")
+    expect(configFrame).toContain('status = "active"')
   } finally {
     app.renderer.destroy()
   }

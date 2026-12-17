@@ -1,9 +1,14 @@
 import {
   Definition,
   type AckInput,
+  type ConfigSnapshot,
   type ControlInput,
   type ControlResult,
   type DecideApprovalInput,
+  type EvaluationDetail,
+  type ObservabilityView,
+  type SaveConfigInput,
+  type SaveConfigResult,
   type TaskDetail,
   type WorkloopSnapshot,
 } from "@opencode/harness/workloop/api"
@@ -35,6 +40,9 @@ export function createWorkloopFeed(context: Plugin.Context, options: { pollMs?: 
   const locationRef = () => ({ location: { directory: directory() } })
   const [snapshot, setSnapshot] = createSignal<WorkloopSnapshot>()
   const [detail, setDetail] = createSignal<TaskDetail | null>()
+  const [config, setConfig] = createSignal<ConfigSnapshot>()
+  const [observability, setObservability] = createSignal<ObservabilityView>()
+  const [evaluation, setEvaluation] = createSignal<EvaluationDetail>()
   const [error, setError] = createSignal<string>()
   const [loading, setLoading] = createSignal(false)
   const seenNotifications = new Set<string>()
@@ -133,6 +141,52 @@ export function createWorkloopFeed(context: Plugin.Context, options: { pollMs?: 
     }
   }
 
+  /** 读取配置/观测/评估：按需加载（只在用户切到对应 TUI 视图时调用），失败返回显式错误不伪造空数据。 */
+  const loadConfig = async (): Promise<ConfigSnapshot | undefined> => {
+    try {
+      const next = await rpc.config({}, locationRef())
+      setConfig(next)
+      return next
+    } catch (cause) {
+      setError(errorMessage(cause))
+      return undefined
+    }
+  }
+
+  const saveConfig = async (input: SaveConfigInput): Promise<SaveConfigResult> => {
+    try {
+      const result = await rpc.saveConfig(input, locationRef())
+      if (result.ok) {
+        await Promise.all([loadConfig(), refresh(true)])
+      }
+      return result
+    } catch (cause) {
+      return { ok: false, message: errorMessage(cause) }
+    }
+  }
+
+  const loadObservability = async (): Promise<ObservabilityView | undefined> => {
+    try {
+      const next = await rpc.observability({}, locationRef())
+      setObservability(next)
+      return next
+    } catch (cause) {
+      setError(errorMessage(cause))
+      return undefined
+    }
+  }
+
+  const loadEvaluation = async (name: string): Promise<EvaluationDetail | undefined> => {
+    try {
+      const next = await rpc.evaluation({ name }, locationRef())
+      setEvaluation(next)
+      return next
+    } catch (cause) {
+      setError(errorMessage(cause))
+      return undefined
+    }
+  }
+
   const start = () => {
     void refresh()
     if (pollMs > 0) timer = setInterval(() => void refresh(true), pollMs)
@@ -169,6 +223,9 @@ export function createWorkloopFeed(context: Plugin.Context, options: { pollMs?: 
     directory,
     snapshot,
     detail,
+    config,
+    observability,
+    evaluation,
     error,
     loading,
     refresh,
@@ -176,6 +233,10 @@ export function createWorkloopFeed(context: Plugin.Context, options: { pollMs?: 
     control,
     ack,
     decideApproval,
+    loadConfig,
+    saveConfig,
+    loadObservability,
+    loadEvaluation,
     acquire,
   }
 }
