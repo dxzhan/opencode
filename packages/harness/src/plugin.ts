@@ -194,7 +194,7 @@ const ReviewInput = Schema.Struct({
   action: Schema.Literals(["roles", "split", "start", "collect", "run"]),
   task: Schema.optionalKey(Schema.String).annotate({ description: "Review task or target description" }),
   roles: Schema.optionalKey(Schema.Array(Schema.String)).annotate({
-    description: "Reviewer role IDs; defaults to every role from global ~/.ai/agents and project .ai/agents",
+    description: "Reviewer role IDs; defaults to every role from global ~/.ai/agents and official project memory harness/agents (legacy .ai/agents read-only fallback)",
   }),
   focus: Schema.optionalKey(Schema.String).annotate({ description: "Optional focus area shared with every role" }),
   context: Schema.optionalKey(Schema.String).annotate({ description: "Optional shared context appended to every role prompt" }),
@@ -391,8 +391,8 @@ export const Plugin = define({
       extractProjectAiMemory({ dataDirectory: global.data, projectDirectory: directory }).catch(() => undefined),
     ).pipe(Effect.ignore)
 
-    // 原生注册表：把 ~/.ai 内置 skills 与评审 agent 暴露给宿主，项目 .ai 同名项覆盖全局。
-    const skills = readHarnessSkills(globalHarness, directory)
+    // 原生注册表：把 ~/.ai 内置 skills 与评审 agent 暴露给宿主；官方项目记忆 harness overlay 覆盖全局与 legacy .ai。
+    const skills = readHarnessSkills(globalHarness, directory, global.data)
     if (skills.length > 0) {
       yield* ctx.skill
         .transform((editor) => {
@@ -410,7 +410,7 @@ export const Plugin = define({
         })
         .pipe(Effect.orDie)
     }
-    const agents = readHarnessAgents(globalHarness, directory)
+    const agents = readHarnessAgents(globalHarness, directory, global.data)
     if (agents.length > 0) {
       yield* ctx.agent
         .transform((editor) => {
@@ -879,7 +879,7 @@ export const Plugin = define({
           description: [
             "Native workloop task pool: add/list/show/ready/retry/cancel/status/autonomy.",
             "Tasks are persisted by OpenCode per project and executed one at a time in a worker session.",
-            "Completion is judged by project pipeline evidence (.ai/superagent/pipeline.toml), never by the worker's own text.",
+            "Completion is judged by project pipeline evidence (official project memory harness/superagent/pipeline.toml, legacy .ai fallback), never by the worker's own text.",
           ].join(" "),
           input: Input,
           output: Output,
@@ -1136,7 +1136,7 @@ export const Plugin = define({
         editor.add({
           name: "review",
           description: [
-            "Native multi-role review: read reviewer roles from global ~/.ai/agents and project .ai/agents (project overrides global).",
+            "Native multi-role review: read reviewer roles from global ~/.ai/agents and official project memory harness/agents (legacy .ai/agents read-only fallback; project overlay overrides global).",
             "Actions: roles lists roles; split builds one role prompt per role; start runs role sessions in the background;",
             "collect reads/wait for role sessions and returns each assistant conclusion; run executes roles serially and collects conclusions.",
             "Does not depend on .opencode/plugins/superagent.",
@@ -1154,7 +1154,7 @@ export const Plugin = define({
                 })
                 .pipe(Effect.mapError(failure))
               const roles = yield* Effect.try({
-                try: () => readReviewRoles(globalHarness, directory),
+                try: () => readReviewRoles(globalHarness, directory, global.data),
                 catch: failure,
               })
               const split = () =>
@@ -1323,7 +1323,7 @@ export const Plugin = define({
         editor.add({
           name: "harness_docs",
           description: [
-            "Query harness rules, best practices and feedback across global ~/.ai and project .ai (project overrides global).",
+            "Query harness rules, best practices and feedback across global ~/.ai and official project memory harness (legacy project .ai read-only fallback; official project overlay overrides global).",
             "Actions: list filters by kind rules/best-practices/feedback and optional query; read returns one document by relative path;",
             "search matches query terms against paths and content. Every entry reports its source scope, relative path and absolute path.",
           ].join(" "),
@@ -1340,17 +1340,19 @@ export const Plugin = define({
                 })
                 .pipe(Effect.mapError(failure))
               const env = { ...process.env, HOME: global.home }
-              const roots = resolveHarnessRoots(directory, env)
+              const roots = resolveHarnessRoots(directory, env, global.data)
+              // 对外只暴露稳定的 global/project 两个根；legacy 仅作为 project 根的只读回退细节，通过条目的 root/absolutePath 可见。
+              const publicRoots = { global: roots.global, project: roots.project }
               if (input.action === "read") {
                 if (!input.path)
                   return yield* Effect.fail(new ToolFailure({ message: "harness_docs read 需要 path" }))
                 const entry = yield* Effect.promise(() =>
-                  readHarnessDoc({ projectDirectory: directory, path: input.path!, env }),
+                  readHarnessDoc({ projectDirectory: directory, path: input.path!, env, dataDirectory: global.data }),
                 ).pipe(Effect.mapError(failure))
                 if (!entry)
                   return yield* Effect.fail(new ToolFailure({ message: `harness document not found: ${input.path}` }))
                 return {
-                  output: { action: input.action, entries: [entry], roots },
+                  output: { action: input.action, entries: [entry], roots: publicRoots },
                   content: `[${entry.source}] ${entry.path}\n${entry.absolutePath}\n\n${entry.content ?? ""}`,
                   metadata: { count: 1, scope: entry.scope, path: entry.path },
                 }
@@ -1364,6 +1366,7 @@ export const Plugin = define({
                   ...(input.query === undefined ? {} : { query: input.query }),
                   includeContent: input.includeContent ?? false,
                   env,
+                  dataDirectory: global.data,
                 }),
               ).pipe(Effect.mapError(failure))
               const content = entries.length
@@ -1377,7 +1380,7 @@ export const Plugin = define({
                     .join("\n\n")
                 : "no matching harness documents"
               return {
-                output: { action: input.action, entries, roots },
+                output: { action: input.action, entries, roots: publicRoots },
                 content,
                 metadata: { count: entries.length },
               }

@@ -8,7 +8,7 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - `assets/default/**` 保存内置的规则、评审专家、skills、feedback 经验、gates 脚本等；构建时由 `script/generate-defaults.ts` 压成 `src/default-bundle.ts`。
    - 新部署若 `~/.ai` 不存在，由原生 `ai-sync.ts` 初始化“仍需文件承载的覆盖层”（rules/agents/skills/memory 模板等），已原生化旧脚本/门禁/engine/adapters/tools 目录不再默认下沉；老部署已有旧脚本只读兼容不删除。
    - 已有 `~/.ai` 使用 `.harness/manifest.json` 基线做三向合并：缺失默认自动补齐（additive）、本地未改过的默认自动升级并先备份、用户改过且默认变化则保留用户版并生成 `.harness/pending` diff 待确认（不覆盖）；老部署无 manifest 安全接管（已有内容保留为本地基线，只补缺失）；用户删除默认文件记 tombstone 不自动复活，可显式 restore；并发写入用 `.harness/lock` 互斥、原子 rename/manifest、失败回滚；只读/初始化失败时回退内嵌默认并告警 `E_AI_INIT_READONLY`。
-   - `bootstrap.ts` 提供 global `~/.ai` + 项目 `<dir>/.ai` 两级只读合并（项目同名文件覆盖全局；忽略 `state/`、`.git/`）；`~/.ai` 缺失/不可读时 registry/docs 读内嵌默认覆盖层作为只读 fallback（不写盘）。
+   - `bootstrap.ts` 提供三层只读合并：global `~/.ai` → 旧项目 `<dir>/.ai`（只读 legacy 回退）→ 官方项目记忆 `<global.data>/files/memory/projects/<project>/harness/`（唯一真源，同名文件优先覆盖前者）；忽略 `state/`、`.git/`；`~/.ai` 缺失/不可读时 registry/docs 读内嵌默认覆盖层作为只读 fallback（不写盘）。条目同时报告实际 `root`/`absolutePath` 与 `legacy` 标记，读取不回写旧路径。
 
 2. **原生记忆系统整合**
    - 与 OpenCode 已有个人工作区 `HomeMemoryPlugin` 对齐：`<global.data>/files/memory/projects/<project>/`（`<project>` 为项目目录名的安全化名称）；旧 `.ai/` 抽取副本位于其中的 `harness/` 子目录。
@@ -54,16 +54,16 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - 自主任务同样走 workloop DAG、优先级、租约与流水线证据结算，worker 自述不采信。
 
 6. **原生技能与评审角色注册**
-   - 启动时把 global `~/.ai/skills` + project `.ai/skills` 注册进 OpenCode 原生 skill 列表；把带 `mode+description` frontmatter 的评审角色（`~/.ai/agents/*.md` / 项目 `.ai/agents/*.md`）注册为原生 agent，项目层覆盖全局层。
+   - 启动时把 global `~/.ai/skills` + 官方项目记忆 `harness/skills`（旧项目 `.ai/skills` 只读回退）注册进 OpenCode 原生 skill 列表；把带 `mode+description` frontmatter 的评审角色（`~/.ai/agents/*.md` / 项目 `harness/agents/*.md`，旧 `.ai/agents/*.md` 只读回退）注册为原生 agent，官方项目 overlay 覆盖 legacy 与全局层。
    - 默认内置多专家评审（architect-reviewer / critic / product-manager / qa-reviewer / senior-dev）与 review-panel 等 skills，新安装无需依赖旧插件或手工符号链接。
 
 7. **原生多角色 review 工具（不依赖 `.opencode/plugins/superagent`）**
-   - `review` 工具每次从 global `~/.ai/agents/*.md` 与项目 `.ai/agents/*.md` 实时读取评审角色（项目同名角色覆盖全局），返回角色 id / 作用域 / 定义路径。
+   - `review` 工具每次从 global `~/.ai/agents/*.md` 与项目官方记忆 `harness/agents/*.md`（旧 `.ai/agents/*.md` 只读回退）实时读取评审角色（官方项目 overlay 覆盖 legacy 与全局），返回角色 id / 作用域 / 定义路径。
    - `action`：`roles` 列出可用评审角色；`split` 把一条评审任务按角色拆成多份带角色定义路径与输出要求的 prompt；`start` 为每个角色创建独立子 Session 并在后台启动；`collect` 等待并读取各子 Session 的最后一条 assistant 文本结论；`run` 串行启动全部角色、等待完成并汇总结论。
    - 角色继承父 Session 的模型，子 Session 通过 `parentID` 关联且带 `metadata.source = harness-review`；启动/等待/读取失败按角色如实返回 `failed` 与错误信息，不伪装成成功。
 
 8. **原生 harness 文档 / 规则查询工具**
-   - `harness_docs` 工具按 global `~/.ai` + 项目 `.ai` 两级合并读取三类知识：`rules`（`harness/`、`stacks/`、项目 `rule.md`/`STACKS.md`/`agents/{decisions,failure-modes,unknowns,project}.md` 等）、`best-practices`（`harness/topics/`、`harness/candidates/`、`playbooks/`、`memory/reference/` 等）与 `feedback`（`memory/feedback/` 等）；同一相对路径项目层覆盖全局层。
+   - `harness_docs` 工具按 global `~/.ai` + 官方项目记忆 `harness/`（旧项目 `.ai/` 只读回退）三层合并读取三类知识：`rules`（`harness/`、`stacks/`、项目 `rule.md`/`STACKS.md`/`agents/{decisions,failure-modes,unknowns,project}.md` 等）、`best-practices`（`harness/topics/`、`harness/candidates/`、`playbooks/`、`memory/reference/` 等）与 `feedback`（`memory/feedback/` 等）；同一相对路径官方项目 overlay 覆盖 legacy 与全局层。
    - `action`：`list` 按类别/关键词列出、`search` 返回命中片段、`read` 按相对路径读取完整合并文档；每条结果都返回 `source`/`scope`（global 或 project）、相对 `path`、所属根目录 `root` 与 `absolutePath`，并拒绝 `..` 路径逃逸。
 
 9. **原生审批闸门（approval）**

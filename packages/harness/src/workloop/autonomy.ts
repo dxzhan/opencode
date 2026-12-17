@@ -33,7 +33,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import type { StorageDomain } from "@opencode/plugin/effect/storage"
 import { Effect, Schema, type Semaphore } from "effect"
-import { memoryLayout } from "../memory.js"
+import { projectHarnessRoot } from "../project-paths.js"
 import { CodedError } from "./errors.js"
 import type { Task } from "./model.js"
 import type { AddTaskInput, WorkloopStore } from "./store.js"
@@ -289,7 +289,7 @@ export function parseAutonomyConfig(src: string): AutonomyConfig {
  */
 export function autonomyConfigPath(projectRoot: string, dataDirectory?: string): string {
   if (dataDirectory) {
-    const global = join(memoryLayout(dataDirectory, projectRoot).projectHarness, "loop-project.toml")
+    const global = join(projectHarnessRoot(dataDirectory, projectRoot), "loop-project.toml")
     if (existsSync(global)) return global
   }
   return join(resolve(projectRoot), ".ai", "loop-project.toml")

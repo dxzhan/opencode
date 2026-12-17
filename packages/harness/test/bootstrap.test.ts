@@ -62,16 +62,91 @@ describe("native harness bootstrap", () => {
       await writeFile(join(project, ".ai", "agents", "project.md"), "project notes\n", "utf8")
 
       const env = { ...process.env, HOME: join(root, "home"), OPENCODE_HARNESS_HOME: "" }
-      expect(resolveHarnessRoots(project, env)).toEqual({ global, project: join(project, ".ai") })
+      const dataDirectory = join(root, "home", ".local", "share", "opencode")
+      const officialProject = join(
+        dataDirectory,
+        "files",
+        "memory",
+        "projects",
+        "project",
+        "harness",
+      )
+      expect(resolveHarnessRoots(project, env)).toEqual({
+        global,
+        project: officialProject,
+        legacy: join(project, ".ai"),
+        dataDirectory,
+      })
 
       const files = await listHarnessFiles(project, env)
-      expect(files.find((f) => f.path === "MEMORY.md")).toMatchObject({ scope: "project", content: "project memory\n" })
+      expect(files.find((f) => f.path === "MEMORY.md")).toMatchObject({
+        scope: "project",
+        root: join(project, ".ai"),
+        legacy: true,
+        content: "project memory\n",
+      })
       expect(files.find((f) => f.path === "agents/critic.md")).toMatchObject({ scope: "global" })
-      expect(files.find((f) => f.path === "agents/project.md")).toMatchObject({ scope: "project" })
+      expect(files.find((f) => f.path === "agents/project.md")).toMatchObject({ scope: "project", legacy: true })
       expect(files.find((f) => f.path === "skills/dev-loop/SKILL.md")).toMatchObject({ scope: "global" })
 
-      expect((await readHarnessDocument("MEMORY.md", project, env))?.content).toBe("project memory\n")
+      expect(await readHarnessDocument("MEMORY.md", project, env)).toMatchObject({
+        scope: "project",
+        root: join(project, ".ai"),
+        legacy: true,
+        content: "project memory\n",
+      })
       expect((await readHarnessDocument("skills/dev-loop/SKILL.md", project, env))?.content).toBe("global skill\n")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("official project memory harness overrides legacy .ai and global; legacy remains read-only fallback", async () => {
+    const root = await tempDir("opencode-harness-overlay-")
+    const global = join(root, "home", ".ai")
+    const project = join(root, "project")
+    const data = join(root, "data")
+    const official = join(data, "files", "memory", "projects", "project", "harness")
+    try {
+      await mkdir(join(global, "harness"), { recursive: true })
+      await mkdir(join(project, ".ai", "harness"), { recursive: true })
+      await mkdir(join(official, "harness"), { recursive: true })
+      await writeFile(join(global, "harness", "core-rules.md"), "global rules\n", "utf8")
+      await writeFile(join(global, "harness", "global-only.md"), "global only\n", "utf8")
+      await writeFile(join(project, ".ai", "harness", "core-rules.md"), "legacy project rules\n", "utf8")
+      await writeFile(join(project, ".ai", "harness", "legacy-only.md"), "legacy only\n", "utf8")
+      await writeFile(join(official, "harness", "core-rules.md"), "official project rules\n", "utf8")
+
+      const env = { ...process.env, HOME: join(root, "home"), OPENCODE_HARNESS_HOME: "" }
+      const files = await listHarnessFiles(project, env, data)
+      expect(files.find((f) => f.path === "harness/core-rules.md")).toMatchObject({
+        scope: "project",
+        root: official,
+        legacy: false,
+        absolute: join(official, "harness", "core-rules.md"),
+        content: "official project rules\n",
+      })
+      expect(files.find((f) => f.path === "harness/legacy-only.md")).toMatchObject({
+        scope: "project",
+        root: join(project, ".ai"),
+        legacy: true,
+        content: "legacy only\n",
+      })
+      expect(files.find((f) => f.path === "harness/global-only.md")).toMatchObject({ scope: "global" })
+
+      expect(await readHarnessDocument("harness/core-rules.md", project, env, data)).toMatchObject({
+        scope: "project",
+        root: official,
+        legacy: false,
+        content: "official project rules\n",
+      })
+      expect(await readHarnessDocument("harness/legacy-only.md", project, env, data)).toMatchObject({
+        scope: "project",
+        root: join(project, ".ai"),
+        legacy: true,
+      })
+      // 读取不得把旧 .ai 写回或迁移到官方目录。
+      expect(await readFile(join(project, ".ai", "harness", "legacy-only.md"), "utf8")).toBe("legacy only\n")
     } finally {
       await rm(root, { recursive: true, force: true })
     }

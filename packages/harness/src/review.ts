@@ -31,14 +31,21 @@ export interface ReviewMessageLike {
   readonly content?: ReadonlyArray<ReviewMessagePart>
 }
 
-/** Reviewer roles from global `~/.ai/agents` and project `<dir>/.ai/agents`, project overrides global. */
-export function readReviewRoles(globalHome: string, projectDirectory: string): ReviewRole[] {
-  return readHarnessAgents(globalHome, projectDirectory)
+/**
+ * Reviewer roles from global `~/.ai/agents`、官方项目记忆 harness/agents 和只读 legacy `.ai/agents`，
+ * 官方项目 overlay 覆盖 legacy 与 global；未传 `dataDirectory` 时保持旧两层行为供兼容调用。
+ */
+export function readReviewRoles(
+  globalHome: string,
+  projectDirectory: string,
+  dataDirectory?: string,
+): ReviewRole[] {
+  return readHarnessAgents(globalHome, projectDirectory, dataDirectory)
 }
 
 function selectRoles(roles: readonly ReviewRole[], selected: readonly string[] | undefined): ReviewRole[] {
   if (selected === undefined || selected.length === 0) {
-    if (roles.length === 0) throw new Error("no review roles found in ~/.ai/agents or .ai/agents")
+    if (roles.length === 0) throw new Error("no review roles found in ~/.ai/agents or project harness/agents")
     return [...roles]
   }
   const byId = new Map(roles.map((role) => [role.id, role] as const))

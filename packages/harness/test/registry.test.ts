@@ -43,6 +43,75 @@ describe("native harness registry", () => {
     }
   })
 
+  test("official project memory harness overrides legacy .ai and global skills/agents", async () => {
+    const root = await tempDir("opencode-registry-overlay-")
+    try {
+      const globalHome = join(root, "home", ".ai")
+      const project = join(root, "project")
+      const dataDirectory = join(root, "data")
+      const official = join(dataDirectory, "files", "memory", "projects", "project", "harness")
+      await mkdir(join(globalHome, "skills", "dev-loop"), { recursive: true })
+      await mkdir(join(project, ".ai", "skills", "dev-loop"), { recursive: true })
+      await mkdir(join(official, "skills", "dev-loop"), { recursive: true })
+      await mkdir(join(globalHome, "agents"), { recursive: true })
+      await mkdir(join(project, ".ai", "agents"), { recursive: true })
+      await mkdir(join(official, "agents"), { recursive: true })
+      await writeFile(
+        join(globalHome, "skills", "dev-loop", "SKILL.md"),
+        "---\nname: Dev Loop\ndescription: global\n---\n\nglobal body\n",
+        "utf8",
+      )
+      await writeFile(
+        join(project, ".ai", "skills", "dev-loop", "SKILL.md"),
+        "---\nname: Dev Loop\ndescription: legacy\n---\n\nlegacy body\n",
+        "utf8",
+      )
+      await writeFile(
+        join(official, "skills", "dev-loop", "SKILL.md"),
+        "---\nname: Dev Loop\ndescription: official\n---\n\nofficial body\n",
+        "utf8",
+      )
+      await writeFile(
+        join(globalHome, "agents", "critic.md"),
+        "---\ndescription: global critic\nmode: subagent\n---\n\nglobal critic\n",
+        "utf8",
+      )
+      await writeFile(
+        join(project, ".ai", "agents", "critic.md"),
+        "---\ndescription: legacy critic\nmode: subagent\n---\n\nlegacy critic\n",
+        "utf8",
+      )
+      await writeFile(
+        join(official, "agents", "critic.md"),
+        "---\ndescription: official critic\nmode: subagent\n---\n\nofficial critic\n",
+        "utf8",
+      )
+
+      const skills = readHarnessSkills(globalHome, project, dataDirectory)
+      expect(skills).toEqual([
+        expect.objectContaining({
+          id: "dev-loop",
+          description: "official",
+          path: join(official, "skills", "dev-loop", "SKILL.md"),
+          scope: "project",
+          content: "official body\n",
+        }),
+      ])
+      const agents = readHarnessAgents(globalHome, project, dataDirectory)
+      expect(agents).toEqual([
+        expect.objectContaining({
+          id: "critic",
+          description: "official critic",
+          path: join(official, "agents", "critic.md"),
+          scope: "project",
+          system: "official critic\n",
+        }),
+      ])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test("loads reviewer agents from .ai agents and ignores plain memory notes", async () => {
     const root = await tempDir("opencode-registry-agents-")
     try {

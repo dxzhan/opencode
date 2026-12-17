@@ -14,10 +14,21 @@
  *   * 配置里的命令属于高信任输入，worker guard 禁止改 pipeline.toml，但人工仍需审查配置变更。
  */
 import { spawnSync } from "node:child_process"
-import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { createHash, type Hash } from "node:crypto"
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  writeFileSync,
+} from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import { projectMemoryName } from "../memory.js"
+import { projectHarnessRoot } from "../project-paths.js"
 import { redactSecrets } from "../redact.js"
 import { collectArtifactPaths, evaluateAssertions, type Artifact, type AssertResult } from "./assert.js"
 import { CodedError } from "./errors.js"
@@ -32,18 +43,11 @@ export interface StageRunOptions {
 
 export function pipelinePath(projectRoot: string, dataDirectory?: string): string {
   if (dataDirectory) {
-    const global = join(
-      resolve(dataDirectory),
-      "files",
-      "memory",
-      "projects",
-      projectMemoryName(projectRoot),
-      "harness",
-      "superagent",
-      "pipeline.toml",
-    )
+    // 主路径：官方项目记忆 harness/superagent/pipeline.toml（唯一真源）。
+    const global = join(projectHarnessRoot(dataDirectory, projectRoot), "superagent", "pipeline.toml")
     if (existsSync(global)) return global
   }
+  // 旧项目 `.ai` 只读回退，便于未迁移项目继续验证；新写入/迁移只落官方项目记忆。
   return join(resolve(projectRoot), ".ai", "superagent", "pipeline.toml")
 }
 
@@ -62,10 +66,37 @@ export function loadPipeline(projectRoot: string, dataDirectory?: string): Pipel
 
 const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex")
 
+function hashArtifact(fd: number): { sha256: string; size: number } {
+  const hash: Hash = createHash("sha256")
+  const buffer = Buffer.allocUnsafe(64 * 1024)
+  let size = 0
+  let position = 0
+  while (true) {
+    const bytesRead = readSync(fd, buffer, 0, buffer.length, position)
+    if (bytesRead <= 0) break
+    hash.update(buffer.subarray(0, bytesRead))
+    size += bytesRead
+    position += bytesRead
+  }
+  return { sha256: hash.digest("hex"), size }
+}
+
+/**
+ * 采集断言产物：只接受普通文件，拒绝符号链接/目录/FIFO/设备；分块流式哈希，
+ * 避免大文件整读造成内存放大，也避免设备/FIFO 在同步读取时把流水线挂死。
+ */
 function artifact(path: string, projectRoot: string): Artifact | undefined {
   const full = isAbsolute(path) ? path : resolve(projectRoot, path)
   try {
-    return { path, sha256: sha256(readFileSync(full)), size: statSync(full).size }
+    const stat = lstatSync(full)
+    if (stat.isSymbolicLink() || !stat.isFile()) return undefined
+    const fd = openSync(full, "r")
+    try {
+      if (!fstatSync(fd).isFile()) return undefined
+      return { path, ...hashArtifact(fd) }
+    } finally {
+      closeSync(fd)
+    }
   } catch {
     return undefined
   }
@@ -174,13 +205,15 @@ function runStage(
       : checks.every((check) => check.ok)
         ? "pass"
         : "fail"
-  const detail =
+  const rawDetail =
     verdict === "pass"
       ? checks.map((check) => `${check.verb}:${check.detail}`).join("; ")
       : checks
           .filter((check) => !check.ok)
           .map((check) => `${check.verb}:${check.detail}`)
           .join("; ")
+  // 断言 detail 可能回显 JSON 字段值，落任务证据/阻塞原因前同样脱敏并截断。
+  const detail = redactSecrets(rawDetail).slice(0, 1_000)
   return {
     stage: stage.code,
     attempt,
@@ -188,7 +221,7 @@ function runStage(
     exitCode,
     logPath,
     logSha256: sha256(log),
-    ...(detail ? { detail: detail.slice(0, 1_000) } : {}),
+    ...(detail ? { detail } : {}),
     at: now,
   }
 }

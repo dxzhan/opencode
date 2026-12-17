@@ -1,4 +1,4 @@
-import { listHarnessFiles, readHarnessDocument, resolveHarnessRoots } from "./bootstrap.js"
+import { listHarnessFiles, readHarnessDocument } from "./bootstrap.js"
 
 export type HarnessDocCategory = "rules" | "best-practices" | "feedback"
 export type HarnessDocKind = HarnessDocCategory | "all"
@@ -20,12 +20,16 @@ export interface ListHarnessDocsInput {
   readonly query?: string
   readonly includeContent?: boolean
   readonly env?: NodeJS.ProcessEnv
+  /** OpenCode 全局数据目录；设置后项目层读取官方项目记忆 harness overlay。 */
+  readonly dataDirectory?: string
 }
 
 export interface ReadHarnessDocInput {
   readonly projectDirectory: string
   readonly path: string
   readonly env?: NodeJS.ProcessEnv
+  /** OpenCode 全局数据目录；设置后项目层读取官方项目记忆 harness overlay。 */
+  readonly dataDirectory?: string
 }
 
 const RULE_AGENT_FILES = new Set(["decisions.md", "failure-modes.md", "unknowns.md", "project.md"])
@@ -90,28 +94,28 @@ export function excerpt(content: string, query: string, radius = 240): string {
 }
 
 /**
- * List queryable harness documents from global `~/.ai` and project `<dir>/.ai`.
- * `listHarnessFiles` already resolves project overrides for identical relative paths.
+ * List queryable harness documents from global `~/.ai`, official project memory
+ * `<global.data>/files/memory/projects/<project>/harness/`, and read-only legacy
+ * `<project>/.ai` fallback. `listHarnessFiles` already resolves layer precedence and
+ * reports each file's actual root.
  */
 export async function listHarnessDocs(input: ListHarnessDocsInput): Promise<HarnessDocEntry[]> {
   const env = input.env ?? process.env
-  const roots = resolveHarnessRoots(input.projectDirectory, env)
   const kind = input.kind ?? "all"
   const query = input.query?.trim()
-  const files = await listHarnessFiles(input.projectDirectory, env)
+  const files = await listHarnessFiles(input.projectDirectory, env, input.dataDirectory)
   const out: HarnessDocEntry[] = []
   for (const file of files) {
     const category = classifyHarnessPath(file.path)
     if (category === undefined) continue
     if (kind !== "all" && category !== kind) continue
     if (query && !matchesQuery({ path: file.path, content: file.content }, query)) continue
-    const root = file.scope === "project" ? roots.project : roots.global
     out.push({
       kind: category,
       path: file.path,
       scope: file.scope,
       source: file.scope,
-      root,
+      root: file.root,
       absolutePath: file.absolute,
       ...(input.includeContent ? { content: file.content } : {}),
       ...(query && !input.includeContent ? { snippet: excerpt(file.content, query) } : {}),
@@ -120,21 +124,19 @@ export async function listHarnessDocs(input: ListHarnessDocsInput): Promise<Harn
   return out
 }
 
-/** Read one harness document with project-over-global precedence. */
+/** Read one harness document with official project overlay > legacy .ai > global precedence. */
 export async function readHarnessDoc(input: ReadHarnessDocInput): Promise<HarnessDocEntry | undefined> {
   const env = input.env ?? process.env
   const relativePath = safeRelativePath(input.path)
   if (!relativePath) return undefined
-  const roots = resolveHarnessRoots(input.projectDirectory, env)
-  const document = await readHarnessDocument(relativePath, input.projectDirectory, env)
+  const document = await readHarnessDocument(relativePath, input.projectDirectory, env, input.dataDirectory)
   if (!document) return undefined
-  const root = document.scope === "project" ? roots.project : roots.global
   return {
     kind: classifyHarnessPath(document.path) ?? "other",
     path: document.path,
     scope: document.scope,
     source: document.scope,
-    root,
+    root: document.root,
     absolutePath: document.absolute,
     content: document.content,
   }

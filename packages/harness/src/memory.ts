@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto"
 import path from "node:path"
+import { projectHarnessRoot, projectMemoryName, projectMemoryRoot } from "./project-paths.js"
+
+export { projectMemoryName }
 
 /**
  * Native memory layout is intentionally aligned with OpenCode's existing personal workspace
@@ -19,24 +22,19 @@ export interface MemoryLayout {
   readonly projectHarness: string
 }
 
-export function projectMemoryName(projectDirectory: string): string {
-  const base = path.basename(path.resolve(projectDirectory)).replace(/[^A-Za-z0-9._-]+/g, "-")
-  return base || "project"
-}
-
 export function memoryLayout(dataDirectory: string, projectDirectory: string): MemoryLayout {
   const workspace = path.join(dataDirectory, "files")
   const memory = path.join(workspace, "memory")
   const projects = path.join(memory, "projects")
   const projectName = projectMemoryName(projectDirectory)
-  const projectMemory = path.join(projects, projectName)
+  const projectMemory = projectMemoryRoot(dataDirectory, projectDirectory)
   return {
     workspace,
     memory,
     projects,
     projectName,
     projectMemory,
-    projectHarness: path.join(projectMemory, "harness"),
+    projectHarness: projectHarnessRoot(dataDirectory, projectDirectory),
   }
 }
 
@@ -135,7 +133,11 @@ function resolveInside(root: string, relativePath: string, label: string): strin
   return target
 }
 
-/** Reject any existing symlink on the path beneath root so global memory cannot read/write outside its workspace. */
+/**
+ * Reject a symlinked root or any existing symlink beneath root so global memory cannot read/write
+ * outside its workspace. 检查根目录本身同样重要：若 `<projectMemory>`（或 legacy `.ai`）被替换成
+ * 指向外部的符号链接，只检查子路径会顺着根符号链接逃逸。
+ */
 async function assertNoSymlinkInPath(root: string, target: string): Promise<void> {
   const fs = await import("node:fs/promises")
   const resolvedRoot = path.resolve(root)
@@ -143,12 +145,18 @@ async function assertNoSymlinkInPath(root: string, target: string): Promise<void
   const relative = path.relative(resolvedRoot, resolvedTarget)
   if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative))
     throw new Error(`memory path escapes project store: ${target}`)
+  const rootStat = await fs.lstat(resolvedRoot).catch(() => undefined)
+  if (rootStat?.isSymbolicLink()) throw new Error(`memory path cannot traverse symlink: ${relative}`)
+  if (rootStat !== undefined && !rootStat.isDirectory())
+    throw new Error(`memory root is not a directory: ${resolvedRoot}`)
   let current = resolvedRoot
   for (const part of relative.split(path.sep)) {
     current = path.join(current, part)
     const stat = await fs.lstat(current).catch(() => undefined)
     if (stat === undefined) return
     if (stat.isSymbolicLink()) throw new Error(`memory path cannot traverse symlink: ${relative}`)
+    if (!stat.isDirectory() && current !== resolvedTarget)
+      throw new Error(`memory path parent is not a directory: ${relative}`)
   }
 }
 
@@ -196,6 +204,7 @@ export async function extractProjectAiMemory(input: {
     return { layout, copied, skipped, unchanged, conflicts, source, marker: markerPath, manifest }
   }
 
+  await assertNoSymlinkInPath(layout.projectMemory, layout.projectHarness)
   await fs.mkdir(layout.projectHarness, { recursive: true })
   const walk = async (dir: string, prefix = ""): Promise<void> => {
     const dirEntries = await fs.readdir(dir, { withFileTypes: true })
@@ -209,6 +218,7 @@ export async function extractProjectAiMemory(input: {
       if (!entry.isFile()) continue
       const from = path.join(dir, entry.name)
       const to = path.join(layout.projectHarness, rel)
+      await assertNoSymlinkInPath(layout.projectMemory, to)
       const sourceBytes = await fs.readFile(from)
       const sourceSha256 = sha256(sourceBytes)
       const existing = await fs
@@ -264,6 +274,7 @@ export async function extractProjectAiMemory(input: {
     conflicts,
     entries,
   }
+  await assertNoSymlinkInPath(layout.projectMemory, markerPath)
   await fs.writeFile(markerPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8")
   return { layout, copied, skipped, unchanged, conflicts, source, marker: markerPath, manifest }
 }

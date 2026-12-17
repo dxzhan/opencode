@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { basename, join } from "node:path"
 import { materializedDefaultFilesSync } from "./bootstrap.js"
+import { legacyProjectHarnessRoot, projectHarnessRoot } from "./project-paths.js"
 
 export interface MarkdownDocument {
   readonly meta: Readonly<Record<string, string>>
@@ -33,12 +34,26 @@ export interface HarnessSkill {
   readonly scope: "global" | "project"
 }
 
-export function readHarnessSkills(globalHome: string, projectDirectory: string): HarnessSkill[] {
+/**
+ * 读取 skills 三层来源：global `~/.ai/skills` → 旧项目 `.ai/skills`（只读回退）→
+ * 官方项目记忆 `<global.data>/files/memory/projects/<project>/harness/skills`（唯一真源，覆盖前者）。
+ * `dataDirectory` 省略时保持旧行为（只读 global + legacy `.ai`），避免测试/外部调用误扫真实用户数据目录；
+ * 生产插件始终传入 `global.data`。
+ */
+export function readHarnessSkills(
+  globalHome: string,
+  projectDirectory: string,
+  dataDirectory?: string,
+): HarnessSkill[] {
   const out = new Map<string, HarnessSkill>()
-  for (const [root, scope] of [
+  const roots: Array<readonly [string, "global" | "project"]> = [
     [join(globalHome, "skills"), "global"],
-    [join(projectDirectory, ".ai", "skills"), "project"],
-  ] as const) {
+    [join(legacyProjectHarnessRoot(projectDirectory), "skills"), "project"],
+  ]
+  if (dataDirectory !== undefined) {
+    roots.push([join(projectHarnessRoot(dataDirectory, projectDirectory), "skills"), "project"])
+  }
+  for (const [root, scope] of roots) {
     if (!existsSync(root)) continue
     for (const entry of readdirSync(root).sort()) {
       const file = join(root, entry, "SKILL.md")
@@ -88,12 +103,24 @@ export interface HarnessAgent {
   readonly scope: "global" | "project"
 }
 
-export function readHarnessAgents(globalHome: string, projectDirectory: string): HarnessAgent[] {
+/**
+ * 读取评审/项目 agents：与 skills 相同的三层优先级（官方项目记忆 harness 最高，旧 `.ai` 只读回退）。
+ * 旧 `.ai/agents` 里混有纯记忆笔记，只接受带合法 `mode` frontmatter 且正文非空的真实 agent 文件。
+ */
+export function readHarnessAgents(
+  globalHome: string,
+  projectDirectory: string,
+  dataDirectory?: string,
+): HarnessAgent[] {
   const out = new Map<string, HarnessAgent>()
-  for (const [root, scope] of [
+  const roots: Array<readonly [string, "global" | "project"]> = [
     [join(globalHome, "agents"), "global"],
-    [join(projectDirectory, ".ai", "agents"), "project"],
-  ] as const) {
+    [join(legacyProjectHarnessRoot(projectDirectory), "agents"), "project"],
+  ]
+  if (dataDirectory !== undefined) {
+    roots.push([join(projectHarnessRoot(dataDirectory, projectDirectory), "agents"), "project"])
+  }
+  for (const [root, scope] of roots) {
     if (!existsSync(root)) continue
     for (const entry of readdirSync(root).sort()) {
       if (!entry.endsWith(".md")) continue

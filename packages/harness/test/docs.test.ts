@@ -113,6 +113,52 @@ describe("native harness document query", () => {
     }
   })
 
+  test("official project memory harness overrides legacy .ai and reports the official root", async () => {
+    const root = await tempDir("opencode-docs-overlay-")
+    const home = join(root, "home")
+    const global = join(home, ".ai")
+    const project = join(root, "project")
+    const dataDirectory = join(home, ".local", "share", "opencode")
+    const official = join(dataDirectory, "files", "memory", "projects", "project", "harness")
+    const env = { ...process.env, HOME: home, OPENCODE_HARNESS_HOME: "" }
+    try {
+      await mkdir(join(global, "harness"), { recursive: true })
+      await mkdir(join(project, ".ai", "harness"), { recursive: true })
+      await mkdir(join(official, "harness"), { recursive: true })
+      await writeFile(join(global, "harness", "core-rules.md"), "global rules\n", "utf8")
+      await writeFile(join(project, ".ai", "harness", "core-rules.md"), "legacy project rules\n", "utf8")
+      await writeFile(join(project, ".ai", "harness", "legacy-only.md"), "legacy docs\n", "utf8")
+      await writeFile(join(official, "harness", "core-rules.md"), "official project rules\n", "utf8")
+
+      const rules = await listHarnessDocs({
+        projectDirectory: project,
+        env,
+        dataDirectory,
+        kind: "rules",
+        includeContent: true,
+      })
+      expect(rules.find((entry) => entry.path === "harness/core-rules.md")).toMatchObject({
+        scope: "project",
+        source: "project",
+        root: official,
+        absolutePath: join(official, "harness", "core-rules.md"),
+        content: "official project rules\n",
+      })
+      expect(rules.find((entry) => entry.path === "harness/legacy-only.md")).toMatchObject({
+        scope: "project",
+        root: join(project, ".ai"),
+        absolutePath: join(project, ".ai", "harness", "legacy-only.md"),
+      })
+      expect((await readHarnessDoc({ projectDirectory: project, path: "harness/core-rules.md", env, dataDirectory }))).toMatchObject({
+        scope: "project",
+        root: official,
+        content: "official project rules\n",
+      })
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test("excerpt centers around the matched query", () => {
     const text = `${"a".repeat(500)} needle ${"b".repeat(500)}`
     const snippet = excerpt(text, "needle", 20)

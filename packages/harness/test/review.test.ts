@@ -59,6 +59,46 @@ describe("native review roles and task split", () => {
     }
   })
 
+  test("official project memory harness agent overrides legacy .ai and global roles", async () => {
+    const root = await tempDir("opencode-review-overlay-")
+    try {
+      const globalHome = join(root, "home", ".ai")
+      const project = join(root, "project")
+      const dataDirectory = join(root, "data")
+      const official = join(dataDirectory, "files", "memory", "projects", "project", "harness")
+      await mkdir(join(globalHome, "agents"), { recursive: true })
+      await mkdir(join(project, ".ai", "agents"), { recursive: true })
+      await mkdir(join(official, "agents"), { recursive: true })
+      await writeFile(
+        join(globalHome, "agents", "critic.md"),
+        "---\nname: Critic\ndescription: global\nmode: subagent\n---\n\nglobal body\n",
+        "utf8",
+      )
+      await writeFile(
+        join(project, ".ai", "agents", "critic.md"),
+        "---\nname: Critic\ndescription: legacy\nmode: subagent\n---\n\nlegacy body\n",
+        "utf8",
+      )
+      await writeFile(
+        join(official, "agents", "critic.md"),
+        "---\nname: Critic\ndescription: official\nmode: subagent\n---\n\nofficial body\n",
+        "utf8",
+      )
+      const roles = readReviewRoles(globalHome, project, dataDirectory)
+      expect(roles).toEqual([
+        expect.objectContaining({
+          id: "critic",
+          description: "official",
+          path: join(official, "agents", "critic.md"),
+          scope: "project",
+          system: "official body\n",
+        }),
+      ])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test("splits a review task into role-specific prompts and honors role selection", async () => {
     const root = await tempDir("opencode-review-split-")
     try {
