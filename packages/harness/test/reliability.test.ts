@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import type { StorageDomain } from "@opencode/plugin/effect/storage"
 import { Effect, Schema } from "effect"
-import { openHarnessDbAt } from "../src/db.js"
+import { harnessDbPath, openHarnessDbAt } from "../src/db.js"
 import {
   createNotificationStore,
   DEFAULT_PUSH_MAX_ATTEMPTS,
@@ -12,8 +13,13 @@ import {
 } from "../src/notify.js"
 import { collectObservation, renderObservationMarkdown } from "../src/observe.js"
 import { isLeaseExpired } from "../src/workloop/lease.js"
-import { decideWorkerMonitor } from "../src/workloop/monitor.js"
-import type { StageEvidence } from "../src/workloop/model.js"
+import {
+  decideWorkerMonitor,
+  isExpectedRecoveryInterrupt,
+  WORKER_RECOVERY_INTERRUPT_TTL_MS,
+} from "../src/workloop/monitor.js"
+import type { StageEvidence, Task } from "../src/workloop/model.js"
+import { runTaskStagesAsync } from "../src/workloop/pipeline.js"
 import { decideFailureRetry } from "../src/workloop/retry.js"
 import { createWorkloopStore } from "../src/workloop/store.js"
 import { parsePipeline } from "../src/workloop/toml.js"
@@ -166,6 +172,41 @@ backoff_s = 30
     expect((await run(store.claimNext(5_000, 500)))?.code).toBe("OK")
   })
 
+  test("底层 SQLite 行 JSON 损坏不被静默丢弃：scan 保留原始值供 reconcile 显式暴露", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-harness-corrupt-row-"))
+    try {
+      const db = openHarnessDbAt(root)
+      const store = createWorkloopStore(db.storage, "/project")
+      await run(store.add({ code: "OK", brief: "ok" }))
+      db.close()
+
+      const prefix = `harness/workloop/${encodeURIComponent("/project")}/task/`
+      const badKey = `${prefix}corrupt-row`
+      const raw = new DatabaseSync(harnessDbPath(root))
+      try {
+        raw
+          .prepare("INSERT INTO harness_state (key, value, updated_at) VALUES (?, ?, ?)")
+          .run(badKey, "{not-json", 1)
+      } finally {
+        raw.close()
+      }
+
+      const reopened = openHarnessDbAt(root)
+      try {
+        const reopenedStore = createWorkloopStore(reopened.storage, "/project")
+        const page = await run(reopened.storage.scan({ prefix }))
+        expect(page.entries.find((entry) => entry.key === badKey)).toEqual({ key: badKey, value: "{not-json" })
+        const reconciled = await run(reopenedStore.reconcile(5_000))
+        expect(reconciled.invalidKeys).toContain(badKey)
+        expect(reconciled.tasks.map((task) => task.code)).toEqual(["OK"])
+      } finally {
+        reopened.close()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test("真实 harness.db 重启后 running/lease/attempts 保持，租约过期后按重派与退避恢复", async () => {
     const root = await mkdtemp(join(tmpdir(), "opencode-harness-reliability-"))
     let db = openHarnessDbAt(root)
@@ -225,6 +266,154 @@ backoff_s = 30
       })
     } finally {
       db.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("running 索引与任务记录部分写入不一致时以任务真源自愈并清理陈旧索引", async () => {
+    const { map, storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    await run(store.add({ code: "IDX", brief: "idx" }))
+    const claimed = await run(store.claimNext(1_000, 500))
+    const bound = await run(store.update(claimed!, { sessionID: "ses_old", workerPhase: "running" }))
+    expect((await run(store.listRunningWorkers())).map((worker) => worker.sessionID)).toEqual(["ses_old"])
+
+    const prefix = `harness/workloop/${encodeURIComponent("/project")}/`
+    const taskKey = `${prefix}task/${bound.id}`
+    const indexKey = `${prefix}running/${bound.id}`
+    let failed = false
+    const flaky: StorageDomain = {
+      ...storage,
+      set: (key, value) => {
+        if (!failed && key === taskKey) {
+          failed = true
+          return Effect.die(new Error("injected task write failure after index write"))
+        }
+        return storage.set(key, value)
+      },
+    }
+    const crashing = createWorkloopStore(flaky, "/project")
+    let exposed = false
+    try {
+      await run(crashing.update(bound, { sessionID: "ses_new" }))
+    } catch (error) {
+      exposed = String(error).includes("injected task write failure after index write")
+    }
+    expect(exposed).toBe(true)
+    // 崩溃窗口：索引已写新 session，任务本体仍是旧 session。
+    expect(JSON.parse(String(map.get(indexKey))).sessionID).toBe("ses_new")
+    expect(JSON.parse(String(map.get(taskKey))).sessionID).toBe("ses_old")
+
+    // 读取 running worker 必须以任务真源修复索引：不能漏掉真正在运行的 ses_old，
+    // 也不能把未运行的 ses_new 误报为 running worker。
+    expect((await run(store.listRunningWorkers())).map((worker) => worker.sessionID)).toEqual(["ses_old"])
+    expect(JSON.parse(String(map.get(indexKey))).sessionID).toBe("ses_old")
+    expect((await run(store.findRunningTaskBySession("ses_old")))?.sessionID).toBe("ses_old")
+    expect(await run(store.findRunningTaskBySession("ses_new"))).toBeUndefined()
+
+    // 残留索引指向不存在/已终态任务时删除，不污染 guard 与事件查找。
+    const ghostKey = `${prefix}running/ghost`
+    map.set(ghostKey, JSON.stringify({ id: "ghost", code: "GHOST", sessionID: "ses_ghost", createdAt: 1 }))
+    expect((await run(store.listRunningWorkers())).map((worker) => worker.code)).toEqual(["IDX"])
+    expect(map.has(ghostKey)).toBe(false)
+  })
+
+  test("monitor 主动中断的期望标记只吞一次恢复中断，真实用户中断仍 blocked，状态迁移会清理标记", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    await run(store.add({ code: "W", brief: "w", maxAttempts: 3 }))
+    const claimed = await run(store.claimNext(1_000, 500))
+    expect(claimed?.status).toBe("running")
+
+    // monitor 决定续作：先更新 resuming，再中断旧执行并记录 recoveryInterruptAt。
+    const resuming = await run(
+      store.update(claimed!, {
+        workerPhase: "resuming",
+        recoveryAttempts: 1,
+        lastRecoveryAction: "resume",
+        recoveryInterruptAt: 2_000,
+      }),
+    )
+    expect(isExpectedRecoveryInterrupt(resuming, 2_000)).toBe(true)
+    expect(isExpectedRecoveryInterrupt(resuming, 2_000 + WORKER_RECOVERY_INTERRUPT_TTL_MS)).toBe(true)
+    expect(isExpectedRecoveryInterrupt(resuming, 2_000 + WORKER_RECOVERY_INTERRUPT_TTL_MS + 1)).toBe(false)
+
+    // 事件处理消费内部中断：只清标记，任务保持 running，不能误 blocked。
+    const consumed = await run(store.update(resuming, { recoveryInterruptAt: undefined }))
+    expect(consumed).toMatchObject({ status: "running", workerPhase: "resuming" })
+    expect(consumed.recoveryInterruptAt).toBeUndefined()
+    expect(isExpectedRecoveryInterrupt(consumed, 2_100)).toBe(false)
+
+    // 之后真正的用户中断没有标记，必须如实收敛为 blocked 并清掉旧标记。
+    const blocked = await run(
+      store.blockTask({ ...consumed, recoveryInterruptAt: 2_500 }, "interrupted by the user", {
+        now: 3_000,
+      }),
+    )
+    expect(blocked).toMatchObject({ status: "blocked", blockedReason: "interrupted by the user" })
+    expect(blocked.recoveryInterruptAt).toBeUndefined()
+
+    // 迁移边界：requeue / claim / cancel 都不能把旧标记带到下一轮执行。
+    const retried = await run(store.retry("W"))
+    const rearmed = await run(store.update(retried, { recoveryInterruptAt: 4_000 }))
+    const requeued = await run(store.requeueTask(rearmed, { nextAutoAt: 4_100, now: 4_000 }))
+    expect(requeued.recoveryInterruptAt).toBeUndefined()
+    const claimedAgain = await run(store.claimNext(4_100, 500))
+    const marked = await run(store.update(claimedAgain!, { recoveryInterruptAt: 4_200 }))
+    const cancelled = await run(store.cancel(marked.code))
+    expect(cancelled.status).toBe("cancelled")
+    expect(cancelled.recoveryInterruptAt).toBeUndefined()
+  })
+
+  test("异步流水线在长阶段期间周期回调进度续租，回调抛错不影响阶段结论且结束后停止", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-workloop-progress-"))
+    try {
+      await mkdir(join(root, ".ai", "superagent"), { recursive: true })
+      await writeFile(
+        join(root, ".ai", "superagent", "pipeline.toml"),
+        `schema_version = 1
+project_coupled_patterns = []
+[stage.dev]
+order_no = 1
+timeout_ms = 5000
+silence_timeout_ms = 5000
+cmd = ["sh", "-c", "sleep 0.12; echo ok"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 1
+backoff_s = 30
+`,
+      )
+      const task: Task = {
+        id: "t-progress",
+        code: "PROGRESS",
+        title: "progress",
+        brief: "progress",
+        directory: root,
+        status: "running",
+        priority: 50,
+        dependsOn: [],
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: 1,
+        updatedAt: 1,
+      }
+      let pulses = 0
+      const result = await runTaskStagesAsync(task, {
+        projectRoot: root,
+        progressIntervalMs: 15,
+        onProgress: () => {
+          pulses += 1
+          if (pulses === 2) throw new Error("progress callback defect must not change stage verdict")
+        },
+      })
+      expect(result.ok).toBe(true)
+      expect(result.evidence.map((item) => `${item.stage}:${item.verdict}`)).toEqual(["dev:pass"])
+      expect(pulses).toBeGreaterThanOrEqual(3)
+      const afterFinish = pulses
+      await Bun.sleep(60)
+      expect(pulses).toBe(afterFinish)
+    } finally {
       await rm(root, { recursive: true, force: true })
     }
   })
@@ -335,6 +524,79 @@ describe("durable notification push delivery", () => {
     expect(markdown).toContain("推送失败")
     expect(markdown).toContain("push sender defect")
     expect(markdown).not.toContain("sk-abcdefghijk")
+  })
+
+  test("单条通知落盘失败不中断同批其它推送重试，错误计入 errored 且该条保持 pending 可恢复", async () => {
+    const { storage } = memoryStorage()
+    const base = createNotificationStore(storage, "/project")
+    const first = await run(
+      base.add({
+        kind: "workloop.blocked",
+        title: "First",
+        body: "first failed push record",
+        level: "error",
+        sessionID: "ses_a",
+        now: 1_000,
+      }),
+    )
+    const second = await run(
+      base.add({
+        kind: "workloop.done",
+        title: "Second",
+        body: "second should still send",
+        level: "success",
+        sessionID: "ses_b",
+        now: 1_000,
+      }),
+    )
+    const firstKey = `harness/notify/${encodeURIComponent("/project")}/entry/${first.id}`
+    let failOnce = true
+    const flaky: StorageDomain = {
+      ...storage,
+      set: (key, value) => {
+        if (failOnce && key === firstKey) {
+          failOnce = false
+          return Effect.die(new Error("injected notification record write failure"))
+        }
+        return storage.set(key, value)
+      },
+    }
+    const store = createNotificationStore(flaky, "/project")
+    const sent: string[] = []
+    const report = await run(
+      retryDueNotificationPushes(
+        store,
+        (notification) => {
+          sent.push(notification.id)
+          return Effect.succeed({ ok: true as const })
+        },
+        1_000,
+      ),
+    )
+    expect(report).toEqual({
+      attempted: 2,
+      sent: 1,
+      retryScheduled: 0,
+      permanentlyFailed: 0,
+      errored: 1,
+    })
+    expect(sent.sort()).toEqual([first.id, second.id].sort())
+    const after = await run(base.list())
+    expect(after.find((item) => item.id === first.id)).toMatchObject({
+      pushState: "pending",
+      pushAttempts: 0,
+    })
+    expect(after.find((item) => item.id === second.id)).toMatchObject({
+      pushState: "sent",
+      pushAttempts: 1,
+    })
+
+    // 下一拍只重试仍 pending 的第一条并恢复成功，不因上一拍局部写失败永久卡死。
+    const next = await run(
+      retryDueNotificationPushes(store, () => Effect.succeed({ ok: true as const }), 2_000),
+    )
+    expect(next).toEqual({ attempted: 1, sent: 1, retryScheduled: 0, permanentlyFailed: 0 })
+    expect((await run(base.list())).find((item) => item.id === first.id)?.pushState).toBe("sent")
   })
 
   test("无 sessionID 的通知不进入推送队列", async () => {

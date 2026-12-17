@@ -1,6 +1,9 @@
-import { existsSync, readFileSync, statSync } from "node:fs"
-import { isAbsolute, join, resolve } from "node:path"
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { CodedError } from "./errors.js"
+
+/** JSON 断言输入上限：避免超大文件/设备/符号链接把断言求值变成内存或阻塞型 DoS。 */
+export const MAX_ASSERT_JSON_BYTES = 8 * 1024 * 1024
 
 export interface Artifact {
   path: string
@@ -31,8 +34,34 @@ function pathArg(arg: string): string {
   return arg.trim().replace(/^["']|["']$/g, "")
 }
 
-function resolvePath(projectRoot: string, p: string): string {
-  return isAbsolute(p) ? p : resolve(projectRoot, p)
+/**
+ * 解析断言输入文件路径：拒绝 `..`/绝对路径逃逸出允许根目录，也拒绝路径中任一父目录是符号链接，
+ * 避免通过中间目录符号链接读取项目外文件或把外部内容写进证据 detail。
+ */
+export function resolveContainedPath(root: string, rawPath: string, label: string): string {
+  if (rawPath.includes("\0")) throw new CodedError("E_ASSERT_INPUT", `${label}路径非法: ${rawPath}`, 2)
+  const resolvedRoot = resolve(root)
+  const target = isAbsolute(rawPath) ? resolve(rawPath) : resolve(resolvedRoot, rawPath)
+  if (target === resolvedRoot || !target.startsWith(resolvedRoot + sep)) {
+    throw new CodedError("E_ASSERT_INPUT", `${label}路径超出允许目录: ${rawPath}`, 2)
+  }
+  const parts = relative(resolvedRoot, target).split(sep).filter(Boolean)
+  let current = resolvedRoot
+  for (let index = 0; index < parts.length - 1; index += 1) {
+    current = join(current, parts[index]!)
+    const stat = (() => {
+      try {
+        return lstatSync(current)
+      } catch {
+        return undefined
+      }
+    })()
+    if (stat === undefined) break
+    if (stat.isSymbolicLink())
+      throw new CodedError("E_ASSERT_INPUT", `${label}拒绝读取符号链接: ${rawPath}`, 2)
+    if (!stat.isDirectory()) break
+  }
+  return target
 }
 
 function compare(a: number, op: string, b: number): boolean {
@@ -48,8 +77,52 @@ function compare(a: number, op: string, b: number): boolean {
 }
 
 function readJson(path: string): unknown {
-  if (!existsSync(path)) throw new CodedError("E_ASSERT_INPUT", `文件不存在: ${path}`, 2)
-  return JSON.parse(readFileSync(path, "utf8")) as unknown
+  const stat = (() => {
+    try {
+      return lstatSync(path)
+    } catch {
+      return undefined
+    }
+  })()
+  if (stat === undefined) throw new CodedError("E_ASSERT_INPUT", `文件不存在: ${path}`, 2)
+  if (stat.isSymbolicLink()) throw new CodedError("E_ASSERT_INPUT", `拒绝读取符号链接: ${path}`, 2)
+  if (!stat.isFile()) throw new CodedError("E_ASSERT_INPUT", `不是普通文件: ${path}`, 2)
+  if (stat.size > MAX_ASSERT_JSON_BYTES)
+    throw new CodedError(
+      "E_ASSERT_INPUT",
+      `文件超过断言输入上限 ${MAX_ASSERT_JSON_BYTES} 字节: ${path}`,
+      2,
+    )
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)
+  let fd: number | undefined
+  try {
+    fd = openSync(path, flags)
+    const opened = fstatSync(fd)
+    if (!opened.isFile()) throw new CodedError("E_ASSERT_INPUT", `不是普通文件: ${path}`, 2)
+    if (opened.size > MAX_ASSERT_JSON_BYTES)
+      throw new CodedError(
+        "E_ASSERT_INPUT",
+        `文件超过断言输入上限 ${MAX_ASSERT_JSON_BYTES} 字节: ${path}`,
+        2,
+      )
+    const buffer = Buffer.allocUnsafe(opened.size)
+    let offset = 0
+    while (offset < opened.size) {
+      const bytesRead = readSync(fd, buffer, offset, opened.size - offset, offset)
+      if (bytesRead <= 0) break
+      offset += bytesRead
+    }
+    return JSON.parse(buffer.subarray(0, offset).toString("utf8")) as unknown
+  } catch (error) {
+    if (error instanceof CodedError) throw error
+    throw new CodedError(
+      "E_ASSERT_INPUT",
+      `无法读取断言输入：${path}（${error instanceof Error ? error.message : String(error)}）`,
+      2,
+    )
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
 }
 
 function atPointer(obj: unknown, pointer: string): unknown {
@@ -180,7 +253,7 @@ export function evaluateAssertions(assertions: string[], ctx: AssertContext): As
         if (name === "exit") actual = ctx.exitCode
         else if (name === "samples") actual = ctx.samples ?? ctx.artifacts.length
         else {
-          const metrics = readJson(join(ctx.runDir, "metrics.json")) as Record<string, unknown>
+          const metrics = readJson(resolveContainedPath(ctx.runDir, "metrics.json", "断言输入")) as Record<string, unknown>
           const value = Number(metrics["value"])
           if (!Number.isFinite(value)) throw new CodedError("E_ASSERT_INPUT", "metrics.json 缺 value", 2)
           actual = value
@@ -191,7 +264,7 @@ export function evaluateAssertions(assertions: string[], ctx: AssertContext): As
 
       if (text.startsWith("json(")) {
         const assertion = parseJsonAssertion(text)
-        const p = resolvePath(ctx.projectRoot, assertion.path)
+        const p = resolveContainedPath(ctx.projectRoot, assertion.path, "断言输入")
         const value = atPointer(readJson(p), assertion.pointer)
         return {
           verb: text,
@@ -206,9 +279,20 @@ export function evaluateAssertions(assertions: string[], ctx: AssertContext): As
       const args = call[2] ?? ""
 
       if (verb === "file_exists" || verb === "file_nonempty") {
-        const p = resolvePath(ctx.projectRoot, pathArg(args))
-        if (!existsSync(p)) return { verb: text, ok: false, detail: `文件不存在: ${p}` }
-        if (verb === "file_nonempty" && statSync(p).size === 0) {
+        const p = resolveContainedPath(ctx.projectRoot, pathArg(args), "断言输入")
+        const stat = (() => {
+          try {
+            return lstatSync(p)
+          } catch {
+            return undefined
+          }
+        })()
+        if (stat === undefined) return { verb: text, ok: false, detail: `文件不存在: ${p}` }
+        if (stat.isSymbolicLink()) return { verb: text, ok: false, detail: `拒绝符号链接: ${p}` }
+        if (verb === "file_nonempty" && !stat.isFile()) {
+          return { verb: text, ok: false, detail: `不是普通文件: ${p}` }
+        }
+        if (verb === "file_nonempty" && stat.size === 0) {
           return { verb: text, ok: false, detail: `文件为空: ${p}` }
         }
         return { verb: text, ok: true, detail: p }

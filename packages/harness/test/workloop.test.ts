@@ -104,6 +104,211 @@ describe("native workloop task store", () => {
     expect((await run(store.byCode("B"))).blockedReason).toBe("upstream_failed:A")
   })
 
+  test("update 把 pending 依赖改为失败上游时立即 skipped 并向下传播", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    const a = await run(store.add({ code: "A", brief: "a" }))
+    const b = await run(store.add({ code: "B", brief: "b" }))
+    await run(store.add({ code: "C", brief: "c", dependsOn: ["B"] }))
+    await run(store.blockTask(a, "boom", { now: 1_000 }))
+
+    const updated = await run(store.update(b, { dependsOn: ["A"] }))
+    expect(updated).toMatchObject({
+      code: "B",
+      status: "skipped",
+      blockedReason: "upstream_failed:A",
+    })
+    expect(updated.finishedAt).toBeGreaterThanOrEqual(1_000)
+    const downstream = await run(store.byCode("C"))
+    expect(downstream).toMatchObject({
+      status: "skipped",
+      blockedReason: "upstream_failed:B",
+    })
+    expect((await run(store.ready())).map((task) => task.code)).not.toContain("B")
+  })
+
+  test("旧快照不能回滚或复活已被并发更新/取消的任务", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    const pending = await run(store.add({ code: "P", brief: "p", priority: 10 }))
+    await run(store.update(pending, { priority: 90 }))
+    // 用更新前的旧快照改另一个字段：必须基于持久化最新任务合并，不能把 priority 回滚成 10。
+    const merged = await run(store.update(pending, { title: "renamed" }))
+    expect(merged).toMatchObject({ title: "renamed", priority: 90 })
+
+    await run(store.add({ code: "S", brief: "s", priority: 100 }))
+    const claimed = await run(store.claimNext(1_000, 500))
+    const cancelled = await run(store.cancel("S"))
+    expect(claimed?.code).toBe("S")
+    expect(claimed?.status).toBe("running")
+    expect(cancelled.status).toBe("cancelled")
+    // 反向样本：长异步结算前拿到的 running 快照不得把 cancelled 覆盖成 done/running/pending/blocked。
+    await expect(run(store.update(claimed!, { status: "done", finishedAt: 2_000 }))).rejects.toThrow(
+      /E_WORKLOOP_STALE/,
+    )
+    await expect(run(store.update(claimed!, { workerPhase: "active" }))).rejects.toThrow(/E_WORKLOOP_STALE/)
+    await expect(run(store.requeueTask(claimed!, { nextAutoAt: 2_000, now: 2_000 }))).rejects.toThrow(
+      /E_WORKLOOP_STALE/,
+    )
+    await expect(run(store.blockTask(claimed!, "interrupted by the user", { now: 2_000 }))).rejects.toThrow(
+      /E_WORKLOOP_STALE/,
+    )
+    const final = await run(store.byCode("S"))
+    expect(final).toMatchObject({ status: "cancelled" })
+    expect(final.finishedAt).toBe(cancelled.finishedAt)
+  })
+
+  test("同状态重排后旧执行快照不得覆盖新执行的结算/中断/重排/阻塞", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    await run(store.add({ code: "R", brief: "r", maxAttempts: 3 }))
+    const first = await run(store.claimNext(1_000, 500))
+    const boundFirst = await run(store.update(first!, { sessionID: "ses_old", workerPhase: "running" }))
+    expect(first?.revision).toBe(2)
+    expect(boundFirst.revision).toBe(2)
+    const requeued = await run(store.requeueTask(boundFirst, { nextAutoAt: 2_000, now: 1_500 }))
+    expect(requeued.revision).toBe(3)
+    const second = await run(store.claimNext(2_000, 500))
+    expect(second).toMatchObject({ code: "R", status: "running", attempts: 2, revision: 4 })
+    const boundSecond = await run(store.update(second!, { sessionID: "ses_new", workerPhase: "running" }))
+
+    // 反向样本：旧 session 快照仍显示 running，但已属于上一轮执行（rev 2 vs 当前 rev 4），
+    // 任何结算/心跳更新/重排/阻塞都必须被拒绝，不能覆盖新执行。
+    await expect(run(store.update(boundFirst, { status: "done", finishedAt: 3_000 }))).rejects.toThrow(
+      /E_WORKLOOP_STALE/,
+    )
+    await expect(run(store.update(boundFirst, { workerPhase: "active", heartbeatAt: 3_000 }))).rejects.toThrow(
+      /E_WORKLOOP_STALE/,
+    )
+    await expect(run(store.requeueTask(boundFirst, { nextAutoAt: 3_000, now: 3_000 }))).rejects.toThrow(
+      /E_WORKLOOP_STALE/,
+    )
+    await expect(run(store.blockTask(boundFirst, "interrupted by the user", { now: 3_000 }))).rejects.toThrow(
+      /E_WORKLOOP_STALE/,
+    )
+    const afterStale = await run(store.byCode("R"))
+    expect(afterStale).toMatchObject({
+      status: "running",
+      attempts: 2,
+      sessionID: "ses_new",
+      revision: boundSecond.revision,
+    })
+    expect(afterStale.finishedAt).toBeUndefined()
+    expect(afterStale.blockedReason).toBeUndefined()
+
+    // 新执行自己的新鲜快照仍可正常结算。
+    const done = await run(store.update(boundSecond, { status: "done", finishedAt: 3_100 }))
+    expect(done).toMatchObject({ status: "done", finishedAt: 3_100, revision: 5 })
+  })
+
+  test("已删除任务不能被旧快照复活，终态任务不能被阻塞/重排", async () => {
+    const { map, storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    const task = await run(store.add({ code: "D", brief: "d" }))
+    const key = `harness/workloop/${encodeURIComponent("/project")}/task/${task.id}`
+    map.delete(key)
+    await expect(run(store.update(task, { title: "resurrect" }))).rejects.toThrow(/E_WORKLOOP_STALE/)
+    await expect(run(store.requeueTask(task, { nextAutoAt: 1_000, now: 1_000 }))).rejects.toThrow(
+      /E_WORKLOOP_STALE/,
+    )
+    await expect(run(store.blockTask(task, "boom", { now: 1_000 }))).rejects.toThrow(/E_WORKLOOP_STALE/)
+    expect(map.has(key)).toBe(false)
+
+    const done = await run(store.add({ code: "DONE", brief: "done" }))
+    const finished = await run(store.update(done, { status: "done", finishedAt: 2_000 }))
+    await expect(run(store.blockTask(finished, "late failure", { now: 2_100 }))).rejects.toThrow(
+      /E_WORKLOOP_TRANSITION/,
+    )
+    await expect(run(store.requeueTask(finished, { nextAutoAt: 2_200, now: 2_200 }))).rejects.toThrow(
+      /E_WORKLOOP_TRANSITION/,
+    )
+    await expect(run(store.cancel("DONE"))).rejects.toThrow(/E_WORKLOOP_TRANSITION/)
+    const cancelTarget = await run(store.add({ code: "CANCEL", brief: "cancel" }))
+    const cancelled = await run(store.cancel("CANCEL"))
+    expect(cancelled.status).toBe("cancelled")
+    await expect(run(store.blockTask(cancelTarget, "late failure", { now: 2_300 }))).rejects.toThrow(
+      /E_WORKLOOP_STALE/,
+    )
+    await expect(run(store.blockTask(cancelled, "late failure", { now: 2_300 }))).rejects.toThrow(
+      /E_WORKLOOP_TRANSITION/,
+    )
+    await expect(run(store.requeueTask(cancelled, { nextAutoAt: 2_350, now: 2_350 }))).rejects.toThrow(
+      /E_WORKLOOP_TRANSITION/,
+    )
+
+    const root = await run(store.add({ code: "ROOT", brief: "root" }))
+    const skipped = await run(store.add({ code: "SKIP", brief: "skip", dependsOn: ["ROOT"] }))
+    await run(store.blockTask(root, "boom", { now: 2_400 }))
+    const skippedNow = await run(store.byCode("SKIP"))
+    expect(skippedNow).toMatchObject({ status: "skipped" })
+    expect(skippedNow.revision).toBe((skipped.revision ?? 0) + 1)
+    await expect(run(store.blockTask(skippedNow, "late failure", { now: 2_500 }))).rejects.toThrow(
+      /E_WORKLOOP_TRANSITION/,
+    )
+    await expect(run(store.requeueTask(skippedNow, { nextAutoAt: 2_600, now: 2_600 }))).rejects.toThrow(
+      /E_WORKLOOP_TRANSITION/,
+    )
+  })
+
+  test("非法状态迁移、不可变字段/非法 schema patch 与损坏租约参数均被拒绝且不产生部分写入", async () => {
+    const { map, storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    const pending = await run(store.add({ code: "P", brief: "p" }))
+    await expect(run(store.retry("P"))).rejects.toThrow(/E_WORKLOOP_TRANSITION/)
+    const claimed = await run(store.claimNext(1_000, 500))
+    expect(claimed).toMatchObject({ code: "P", status: "running", revision: 2 })
+    await expect(run(store.retry("P"))).rejects.toThrow(/E_WORKLOOP_TRANSITION/)
+
+    // update 运行时边界：不可变字段、非数组依赖与非法状态都必须在写盘前拒绝。
+    await expect(run(store.update(pending, { code: "HACK" } as never))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    await expect(run(store.update(pending, { revision: 99 } as never))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    await expect(run(store.update(pending, { dependsOn: "P" } as never))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    await expect(run(store.update(claimed!, { status: "bogus" } as never))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    await expect(run(store.update(claimed!, { attempts: Number.NaN }))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    expect(await run(store.byCode("P"))).toMatchObject({
+      code: "P",
+      status: "running",
+      revision: 2,
+      attempts: 1,
+    })
+    expect([...map.keys()].filter((key) => key.endsWith("/task/" + pending.id))).toHaveLength(1)
+
+    // claimNext 租约参数反向样本：0/负数/NaN/溢出都不得写 running 或损坏 leaseExpiresAt。
+    const leaseTask = await run(store.add({ code: "L", brief: "l" }))
+    await expect(run(store.claimNext(2_000, 0))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    await expect(run(store.claimNext(2_000, -10))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    await expect(run(store.claimNext(2_000, Number.NaN))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    await expect(run(store.claimNext(Number.NaN, 500))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    await expect(run(store.claimNext(Number.MAX_VALUE, Number.MAX_VALUE))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    expect(await run(store.byCode("L"))).toMatchObject({
+      id: leaseTask.id,
+      status: "pending",
+      attempts: 0,
+      revision: 1,
+    })
+  })
+
+  test("update 拒绝跨多跳依赖成环/缺失/自依赖且不产生部分写入", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    await run(store.add({ code: "A", brief: "a" }))
+    await run(store.add({ code: "B", brief: "b", dependsOn: ["A"] }))
+    await run(store.add({ code: "C", brief: "c", dependsOn: ["B"] }))
+    await run(store.add({ code: "D", brief: "d", dependsOn: ["C"] }))
+    const a = await run(store.byCode("A"))
+    const b = await run(store.byCode("B"))
+    // 多跳成环：A -> D -> C -> B -> A；自依赖；缺失依赖；重复依赖归一化不误伤。
+    await expect(run(store.update(a, { dependsOn: ["D"] }))).rejects.toThrow(/E_WORKLOOP_DAG/)
+    await expect(run(store.update(b, { dependsOn: ["B"] }))).rejects.toThrow(/E_WORKLOOP_DAG/)
+    await expect(run(store.update(b, { dependsOn: ["missing"] }))).rejects.toThrow(/依赖不存在/)
+    const sameDeps = await run(store.update(b, { dependsOn: ["A", "A"] }))
+    expect(sameDeps.dependsOn).toEqual(["A"])
+    const snapshot = await run(store.list())
+    expect(snapshot.find((item) => item.code === "A")?.dependsOn).toEqual([])
+    expect(snapshot.find((item) => item.code === "B")?.dependsOn).toEqual(["A"])
+    expect(snapshot.find((item) => item.code === "D")?.status).toBe("pending")
+  })
+
   test("retry returns a blocked task to pending and cancel closes it", async () => {
     const { storage } = memoryStorage()
     const store = createWorkloopStore(storage, "/project")
@@ -432,6 +637,39 @@ backoff_s = 30
       defaultBackoffMs: 5_000,
     })
     expect(executionFailure).toMatchObject({ retry: true, nextAutoAt: 6_000, backoffMs: 5_000 })
+  })
+
+  test("本次失败证据优先：历史失败不把 worker/prompt 失败误判为旧阶段耗尽", () => {
+    const history = [evidence(1), evidence(2)]
+    const withHistory = { ...task(2, 5), evidence: history }
+    // 当前失败没有新流水线证据（例如 prompt/worker 失败）：必须走默认退避，
+    // 不能套用历史已耗尽的 dev 阶段 max_attempts/backoff。
+    const workerFailure = decideFailureRetry({
+      task: withHistory,
+      evidence: history,
+      currentEvidence: [],
+      pipeline,
+      defaultBackoffMs: 5_000,
+      now: 1_000,
+    })
+    expect(workerFailure).toMatchObject({ retry: true, nextAutoAt: 6_000, backoffMs: 5_000 })
+    expect(workerFailure.stage).toBeUndefined()
+    expect(workerFailure.stageAttempts).toBeUndefined()
+
+    // 当前确实是 dev 失败：仍按累计 history 计算 stageAttempts 并触发阶段上限。
+    const stageFailure = decideFailureRetry({
+      task: withHistory,
+      evidence: history,
+      currentEvidence: [evidence(2)],
+      pipeline,
+      now: 1_000,
+    })
+    expect(stageFailure).toMatchObject({
+      retry: false,
+      stage: "dev",
+      stageAttempts: 2,
+      stageMaxAttempts: 2,
+    })
   })
 })
 

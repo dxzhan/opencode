@@ -100,6 +100,10 @@ export const AutonomyStateView = Schema.Struct({
   suspendedReason: Schema.optionalKey(Schema.String),
   manualPaused: Schema.optionalKey(Schema.Boolean),
   manualPausedAt: Schema.optionalKey(Schema.Finite),
+  /** 持久化自主运行态损坏/不可读的安全暂停标记；与普通 suspended 区分，需用户显式 resume/reset 才清除。 */
+  stateCorrupt: Schema.optionalKey(Schema.Boolean),
+  /** 损坏恢复告警是否已发过（一次性通知标记），随运行态投影给 TUI/审计观测。 */
+  stateCorruptNotified: Schema.optionalKey(Schema.Boolean),
 }).annotate({ identifier: "Workloop.AutonomyStateView" })
 export type AutonomyStateView = typeof AutonomyStateView.Type
 
@@ -121,6 +125,9 @@ export const AutonomyHeartbeatView = Schema.Struct({
   lastCheckAt: Schema.optionalKey(Schema.Finite),
   lastCheckExit: Schema.optionalKey(Schema.Finite),
   suspendedAt: Schema.optionalKey(Schema.Finite),
+  suspendedReason: Schema.optionalKey(Schema.String),
+  /** 心跳同步暴露自主运行态损坏标记，避免外部只读门禁把损坏安全暂停误判成普通挂起。 */
+  stateCorrupt: Schema.optionalKey(Schema.Boolean),
 }).annotate({ identifier: "Workloop.AutonomyHeartbeatView" })
 export type AutonomyHeartbeatView = typeof AutonomyHeartbeatView.Type
 

@@ -4,6 +4,7 @@ import { memoryLayout } from "../memory.js"
 import { createNotificationStore } from "../notify.js"
 import {
   autonomyConfigPath,
+  corruptAutonomyState,
   initialAutonomyState,
   loadAutonomyConfig,
   pauseAutonomyState,
@@ -28,6 +29,7 @@ import { pipelinePath, loadPipeline, runDirectory } from "../workloop/pipeline.j
 import { parsePipeline } from "../workloop/toml.js"
 import {
   closeSync,
+  constants,
   existsSync,
   fstatSync,
   lstatSync,
@@ -38,7 +40,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs"
-import { basename, join, resolve, sep } from "node:path"
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { Effect, Result } from "effect"
 
 /**
@@ -126,6 +128,33 @@ function safeJson(text: string): unknown {
   } catch {
     return undefined
   }
+}
+
+function isSupportedDirectory(directory: string): boolean {
+  return directory.startsWith("/") || /^[A-Za-z]:[\\/]/.test(directory)
+}
+
+/**
+ * O(1 前缀探测) 判断目录是否属于已发现项目：
+ * 管理台每个按项目范围的读/写请求都校验 directory，旧实现每次调用 discoverProjects 全量扫描
+ * workloop/notify/approval 三个前缀；这里只按该目录编码后的精确前缀各取 1 行（命中即止），
+ * 在保留“该目录在任一数据集下存在任一 key 即算已发现”语义的同时避免按全局数据量放大。
+ */
+export async function isDiscoveredProject(
+  db: Pick<HarnessDb, "storage">,
+  directory: string,
+): Promise<boolean> {
+  if (!isSupportedDirectory(directory)) return false
+  const encoded = encodeURIComponent(directory)
+  for (const prefix of [
+    `${WORKLOOP_PREFIX}${encoded}/`,
+    `${NOTIFY_PREFIX}${encoded}/`,
+    `${APPROVAL_PREFIX}${encoded}/`,
+  ]) {
+    const page = await Effect.runPromise(db.storage.scan({ prefix, limit: 1 }))
+    if (page.entries.length > 0) return true
+  }
+  return false
 }
 
 export async function discoverProjects(db: HarnessDb): Promise<ProjectInfo[]> {
@@ -259,7 +288,9 @@ export function readAutonomyView(
 } {
   const state = Effect.runSync(
     readAutonomyState(db.storage, directory).pipe(
-      Effect.catchCause(() => Effect.succeed(initialAutonomyState())),
+      Effect.catchCause(() =>
+        Effect.succeed(corruptAutonomyState("读取持久化自主运行态失败，已按安全侧暂停")),
+      ),
     ),
   )
   const heartbeat = Effect.runSync(
@@ -278,11 +309,11 @@ export function readAutonomyView(
   if (configError !== undefined) status = "config_error"
   else if (config === undefined) {
     if (state.manualPaused === true) status = "paused"
-    else if (state.suspendedAt !== undefined) status = "suspended"
+    else if (state.stateCorrupt === true || state.suspendedAt !== undefined) status = "suspended"
     else status = "not_configured"
   } else if (config.status !== "active") status = config.status
   else if (state.manualPaused === true) status = "paused"
-  else if (state.suspendedAt !== undefined) status = "suspended"
+  else if (state.stateCorrupt === true || state.suspendedAt !== undefined) status = "suspended"
   else if (state.safeMode === true) status = "safe_mode"
   else status = "active"
   return {
@@ -464,22 +495,31 @@ export async function setWorkloopControl(
   }
 }
 
-/** 停止 workloop 时把指定项目 running 任务退回 pending，返回原 sessionID 列表供 HTTP 层中断主 server 会话。 */
+/**
+ * 停止 workloop 时把指定项目 running 任务退回 pending，返回成功列表供 HTTP 层中断主 server 会话；
+ * 写入失败单独记录在 failed 中，调用方必须暴露而不是伪装成全部停止成功。
+ */
 export async function requeueRunningTasksForStop(
   db: HarnessDb,
   directory: string,
-): Promise<Array<{ readonly code: string; readonly sessionID?: string }>> {
+): Promise<{
+  readonly requeued: Array<{ readonly code: string; readonly sessionID?: string }>
+  readonly failed: Array<{ readonly code: string; readonly message: string }>
+}> {
   const store = createWorkloopStore(db.storage, directory)
   const tasks = await Effect.runPromise(store.list())
-  const interrupted: Array<{ code: string; sessionID?: string }> = []
+  const requeued: Array<{ code: string; sessionID?: string }> = []
+  const failed: Array<{ code: string; message: string }> = []
   for (const task of tasks) {
     if (task.status !== "running") continue
-    interrupted.push({ code: task.code, ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }) })
-    await Effect.runPromise(
-      store.requeueTask(task, { nextAutoAt: Date.now(), now: Date.now() }),
-    ).catch(() => undefined)
+    try {
+      await Effect.runPromise(store.requeueTask(task, { nextAutoAt: Date.now(), now: Date.now() }))
+      requeued.push({ code: task.code, ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }) })
+    } catch (error) {
+      failed.push({ code: task.code, message: error instanceof Error ? error.message : String(error) })
+    }
   }
-  return interrupted
+  return { requeued, failed }
 }
 
 export async function setAutonomyState(
@@ -545,7 +585,47 @@ export async function decideApproval(
   return { ok: true, message: `${outcome.success.kind} ${outcome.success.status} (${outcome.success.id})` }
 }
 
-/** 运行日志读取：仅允许读取运行日志根目录内的普通文件，拒绝路径穿越、符号链接与超大文件整读。 */
+/**
+ * 检查 base 之下到 target 的路径组件：任一组件是符号链接或非目录都拒绝，防止把 `.ai/state`/runs
+ * 替换成符号链接后让允许根目录“跟随”到项目/数据目录之外。base 本身可为合法项目路径（允许其祖先含符号链接）。
+ */
+function hasUnsafePathBelow(base: string, target: string): boolean {
+  const basePath = resolve(base)
+  const targetPath = resolve(target)
+  const rel = relative(basePath, targetPath)
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return true
+  let current = basePath
+  for (const part of rel.split(sep).filter(Boolean)) {
+    current = join(current, part)
+    try {
+      const stat = lstatSync(current)
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return true
+    } catch {
+      return true
+    }
+  }
+  return false
+}
+
+/** 检查 filePath 的每一级组件（含末级）都不是符号链接，拒绝父目录被替换成符号链接的读取路径。 */
+function hasSymlinkComponentOrEscape(root: string, filePath: string): boolean {
+  const rootPath = resolve(root)
+  const targetPath = resolve(filePath)
+  const rel = relative(rootPath, targetPath)
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return true
+  let current = rootPath
+  for (const part of rel.split(sep).filter(Boolean)) {
+    current = join(current, part)
+    try {
+      if (lstatSync(current).isSymbolicLink()) return true
+    } catch {
+      return true
+    }
+  }
+  return false
+}
+
+/** 运行日志读取：仅允许读取运行日志根目录内的普通文件，拒绝路径穿越、符号链接（含根目录被替换）与超大文件整读。 */
 export function readEvidenceLog(
   db: HarnessDb,
   directory: string,
@@ -567,19 +647,27 @@ export function readEvidenceLog(
     if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
       return { ok: false, message: "日志不可读：不是普通文件或为符号链接" }
     }
-    const roots = [
-      join(resolve(directory), ".ai", "state", "workloop", "runs"),
-      ...(dataDirectory === undefined ? [] : [runDirectory(directory, dataDirectory)]),
+    const roots: Array<{ root: string; base: string }> = [
+      { root: join(resolve(directory), ".ai", "state", "workloop", "runs"), base: directory },
+      ...(dataDirectory === undefined
+        ? []
+        : [{ root: runDirectory(directory, dataDirectory), base: dataDirectory }]),
     ]
     const candidateReal = realpathSync(logPath)
-    const allowed = roots.some((root) => {
-      const rootReal = existsSync(root) ? realpathSync(root) : undefined
-      if (rootReal === undefined) return false
+    const allowed = roots.some(({ root, base }) => {
+      if (!existsSync(root)) return false
+      if (hasUnsafePathBelow(base, root)) return false
+      const baseReal = existsSync(base) ? realpathSync(base) : undefined
+      const rootReal = realpathSync(root)
+      if (baseReal === undefined) return false
+      // 允许根必须仍位于项目/数据目录之下，且日志到根的路径无符号链接组件。
+      if (rootReal === baseReal || !rootReal.startsWith(baseReal + sep)) return false
+      if (hasSymlinkComponentOrEscape(root, logPath)) return false
       return candidateReal !== rootReal && candidateReal.startsWith(rootReal + sep)
     })
     if (!allowed) return { ok: false, message: "日志路径超出允许的运行日志目录" }
     const limit = Math.max(0, Math.min(1024 * 1024, Math.floor(maxBytes)))
-    const fd = openSync(candidateReal, "r")
+    const fd = openSync(candidateReal, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
     let content: string
     let truncated: boolean
     try {

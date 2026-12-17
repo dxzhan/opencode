@@ -1,7 +1,8 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
+import { existsSync, readdirSync } from "node:fs"
 import { basename, join } from "node:path"
 import { materializedDefaultFilesSync } from "./bootstrap.js"
 import { legacyProjectHarnessRoot, projectHarnessRoot } from "./project-paths.js"
+import { isPlainDirectorySync, readTextFileWithinSync } from "./safe-file.js"
 
 export interface MarkdownDocument {
   readonly meta: Readonly<Record<string, string>>
@@ -54,11 +55,12 @@ export function readHarnessSkills(
     roots.push([join(projectHarnessRoot(dataDirectory, projectDirectory), "skills"), "project"])
   }
   for (const [root, scope] of roots) {
-    if (!existsSync(root)) continue
+    if (!isPlainDirectorySync(root)) continue
     for (const entry of readdirSync(root).sort()) {
+      const content = readTextFileWithinSync(root, `${entry}/SKILL.md`)
+      if (content === undefined) continue
       const file = join(root, entry, "SKILL.md")
-      if (!existsSync(file) || !statSync(file).isFile()) continue
-      const parsed = parseFrontmatter(readFileSync(file, "utf8"))
+      const parsed = parseFrontmatter(content)
       const name = parsed.meta.name?.trim() || entry
       const description = parsed.meta.description?.trim()
       out.set(entry, {
@@ -121,12 +123,13 @@ export function readHarnessAgents(
     roots.push([join(projectHarnessRoot(dataDirectory, projectDirectory), "agents"), "project"])
   }
   for (const [root, scope] of roots) {
-    if (!existsSync(root)) continue
+    if (!isPlainDirectorySync(root)) continue
     for (const entry of readdirSync(root).sort()) {
       if (!entry.endsWith(".md")) continue
+      const content = readTextFileWithinSync(root, entry)
+      if (content === undefined) continue
       const file = join(root, entry)
-      if (!statSync(file).isFile()) continue
-      const parsed = parseFrontmatter(readFileSync(file, "utf8"))
+      const parsed = parseFrontmatter(content)
       const mode = parsed.meta.mode
       // Project .ai/agents also stores memory notes; only real agent files carry agent frontmatter.
       if (mode !== "subagent" && mode !== "primary" && mode !== "all") continue

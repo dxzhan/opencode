@@ -2,6 +2,7 @@ import path from "node:path"
 import { gunzipSync } from "node:zlib"
 import { defaultHarnessBundle } from "./default-bundle.js"
 import { legacyProjectHarnessRoot, projectHarnessRoot } from "./project-paths.js"
+import { isPlainDirectorySync, readTextFileWithin, readTextFileWithinResult } from "./safe-file.js"
 
 /**
  * 旧默认可执行资产前缀：新部署只物化覆盖层，不默认下发旧脚本/门禁；老部署已有文件只读兼容。
@@ -148,6 +149,7 @@ export async function ensureHarnessHome(root: string): Promise<BootstrapResult> 
 
 async function readTree(root: string): Promise<Array<{ path: string; absolute: string; content: string }>> {
   const fs = await import("node:fs/promises")
+  if (!isPlainDirectorySync(root)) return []
   const out: Array<{ path: string; absolute: string; content: string }> = []
   async function walk(dir: string, prefix = "") {
     const entries = await fs
@@ -157,7 +159,11 @@ async function readTree(root: string): Promise<Array<{ path: string; absolute: s
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name
       const full = path.join(dir, entry.name)
       if (entry.isDirectory()) await walk(full, rel)
-      else if (entry.isFile()) out.push({ path: rel, absolute: full, content: await fs.readFile(full, "utf8") })
+      else if (entry.isFile()) {
+        // 逐文件重新校验符号链接与大小上限，避免读取巨型文档/竞态替换成符号链接时放大或越界。
+        const content = await readTextFileWithin(root, rel)
+        if (content !== undefined) out.push({ path: rel, absolute: full, content })
+      }
     }
   }
   await walk(root)
@@ -219,7 +225,6 @@ export async function readHarnessDocument(
   dataDirectory?: string,
 ): Promise<HarnessFile | undefined> {
   const roots = resolveHarnessRoots(projectDirectory, env, dataDirectory)
-  const fs = await import("node:fs/promises")
   const candidates = [
     { scope: "project" as const, base: roots.project, legacy: false },
     { scope: "project" as const, base: roots.legacy, legacy: true },
@@ -227,16 +232,18 @@ export async function readHarnessDocument(
   ]
   for (const candidate of candidates) {
     const absolute = path.join(candidate.base, relativePath)
-    const content = await fs.readFile(absolute, "utf8").catch(() => undefined)
-    if (content !== undefined)
+    const result = await readTextFileWithinResult(candidate.base, relativePath)
+    if (result.ok)
       return {
         path: relativePath,
         scope: candidate.scope,
         root: candidate.base,
         legacy: candidate.legacy,
         absolute,
-        content,
+        content: result.content,
       }
+    // 高优先级层若命中符号链接/越界/超限等不安全路径，直接 fail-closed，不静默回退到下层掩盖篡改。
+    if (result.reason === "unsafe") return undefined
   }
   // 磁盘缺失/只读时回退内嵌默认覆盖层，避免无 ~/.ai 部署能力空缺；不写回磁盘。
   const embedded = materializedDefaultFilesSync()[relativePath]

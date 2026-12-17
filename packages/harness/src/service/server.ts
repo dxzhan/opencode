@@ -12,6 +12,7 @@ import {
   decideApproval,
   discoverProjects,
   evaluationsDirectory,
+  isDiscoveredProject,
   listEvaluationReports,
   loadTaskDetail,
   mutateTask,
@@ -539,11 +540,6 @@ export async function startWorkloopServiceServer(
     }
   }
 
-  const isDiscoveredProject = async (directory: string): Promise<boolean> => {
-    const projects = await discoverProjects(db)
-    return projects.some((item) => item.directory === directory)
-  }
-
   const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const method = request.method ?? "GET"
     const urlObj = new URL(request.url ?? "/", `http://${hostname}:${port}`)
@@ -589,7 +585,7 @@ export async function startWorkloopServiceServer(
     if (method === "GET" && path === "/api/session/list") {
       const directory = urlObj.searchParams.get("directory") ?? ""
       if (!directory) return sendJson(response, 400, { ok: false, message: "缺少 directory" })
-      if (!(await isDiscoveredProject(directory)))
+      if (!(await isDiscoveredProject(db, directory)))
         return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
       if (!mainServerOnline)
         return sendJson(response, 503, { ok: false, message: "主 opencode 服务离线，无法读取会话列表" })
@@ -680,7 +676,7 @@ export async function startWorkloopServiceServer(
       const directory = urlObj.searchParams.get("directory") ?? ""
       const sessionID = urlObj.searchParams.get("sessionID") ?? ""
       if (!directory || !sessionID) return sendJson(response, 400, { ok: false, message: "缺少 directory/sessionID" })
-      if (!(await isDiscoveredProject(directory)))
+      if (!(await isDiscoveredProject(db, directory)))
         return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
       if (!mainServerOnline)
         return sendJson(response, 503, { ok: false, message: "主 opencode 服务离线，无法读取会话时间线" })
@@ -764,7 +760,7 @@ export async function startWorkloopServiceServer(
       const messageID = typeof input.messageID === "string" ? input.messageID : ""
       if (!directory || !sessionID || !messageID)
         return sendJson(response, 400, { ok: false, message: "需要 directory/sessionID/messageID" })
-      if (!(await isDiscoveredProject(directory)))
+      if (!(await isDiscoveredProject(db, directory)))
         return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
       if (!(await sessionBelongsToDirectory(sessionID, directory)))
         return sendJson(response, 404, { ok: false, message: "会话不存在或不属于当前项目" })
@@ -817,7 +813,7 @@ export async function startWorkloopServiceServer(
       const directory = urlObj.searchParams.get("directory") ?? ""
       const code = urlObj.searchParams.get("code") ?? ""
       if (!directory || !code) return sendJson(response, 400, { ok: false, message: "缺少 directory/code" })
-      if (!(await isDiscoveredProject(directory)))
+      if (!(await isDiscoveredProject(db, directory)))
         return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
       const detail = loadTaskDetail(db, directory, code)
       if (detail === null) return sendJson(response, 404, { ok: false, message: "任务不存在" })
@@ -831,7 +827,7 @@ export async function startWorkloopServiceServer(
       const attemptRaw = urlObj.searchParams.get("attempt")
       const attempt = attemptRaw === null ? undefined : Number(attemptRaw)
       if (!directory || !code || !stage) return sendJson(response, 400, { ok: false, message: "缺少参数" })
-      if (!(await isDiscoveredProject(directory)))
+      if (!(await isDiscoveredProject(db, directory)))
         return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
       const result = readEvidenceLog(
         db,
@@ -846,7 +842,7 @@ export async function startWorkloopServiceServer(
     }
     if (method === "GET" && path === "/api/observability") {
       const directory = urlObj.searchParams.get("directory") ?? undefined
-      if (directory !== undefined && !(await isDiscoveredProject(directory)))
+      if (directory !== undefined && !(await isDiscoveredProject(db, directory)))
         return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
       const now = Date.now()
       const hoursRaw = Number(urlObj.searchParams.get("hours") ?? "6")
@@ -876,7 +872,7 @@ export async function startWorkloopServiceServer(
     if (method === "GET" && path === "/api/config") {
       const directory = urlObj.searchParams.get("directory") ?? ""
       if (!directory) return sendJson(response, 400, { ok: false, message: "缺少 directory" })
-      if (!(await isDiscoveredProject(directory)))
+      if (!(await isDiscoveredProject(db, directory)))
         return sendJson(response, 404, { ok: false, message: "项目不在已发现列表中" })
       sendJson(response, 200, {
         loopProject: readWorkloopConfig(options.dataDirectory, directory, "loop-project"),
@@ -1010,23 +1006,40 @@ export async function startWorkloopServiceServer(
           const targetDirectories =
             scope === "global" ? projects.map((item) => item.directory) : [directory]
           const registration = readMainServiceRegistration(options.stateDirectory)
+          const stopFailures: string[] = []
           for (const target of targetDirectories) {
-            const interrupted = await requeueRunningTasksForStop(db, target)
-            for (const item of interrupted) {
-              if (item.sessionID !== undefined && registration !== undefined) {
-                await fetch(
-                  new URL(`/api/session/${encodeURIComponent(item.sessionID)}/interrupt`, registration.url),
-                  {
-                    method: "POST",
-                    headers: { ...mainServiceAuthHeaders(registration), "content-type": "application/json" },
-                    body: JSON.stringify({ resume: false }),
-                    signal: AbortSignal.timeout(5_000),
-                  },
-                ).catch(() => undefined)
+            const stopped = await requeueRunningTasksForStop(db, target)
+            for (const item of stopped.failed)
+              stopFailures.push(`${target}:${item.code}: requeue failed: ${item.message}`)
+            for (const item of stopped.requeued) {
+              if (item.sessionID === undefined) continue
+              if (registration === undefined) {
+                stopFailures.push(`${target}:${item.code}: interrupt failed: main service registration missing`)
+                continue
+              }
+              const response = await fetch(
+                new URL(`/api/session/${encodeURIComponent(item.sessionID)}/interrupt`, registration.url),
+                {
+                  method: "POST",
+                  headers: { ...mainServiceAuthHeaders(registration), "content-type": "application/json" },
+                  body: JSON.stringify({ resume: false }),
+                  signal: AbortSignal.timeout(5_000),
+                },
+              ).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))))
+              if (response instanceof Error) {
+                stopFailures.push(`${target}:${item.code}: interrupt failed: ${response.message}`)
+              } else if (!response.ok) {
+                stopFailures.push(`${target}:${item.code}: interrupt HTTP ${response.status}`)
               }
             }
             if (target !== directory) broadcast("refresh", { directory: target })
           }
+          // 停止开关已写入，但部分任务退回/中断失败必须如实返回，不能伪装全部成功。
+          if (stopFailures.length > 0)
+            outcome = {
+              ok: false,
+              message: `${outcome.message}；停止处理失败 ${stopFailures.length} 项：${stopFailures.join("; ")}`,
+            }
         }
       } else if (action === "pause_autonomy" || action === "resume_autonomy" || action === "reset_autonomy") {
         outcome = await setAutonomyState(db, directory, action)

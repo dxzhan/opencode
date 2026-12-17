@@ -7,9 +7,9 @@ const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bsk-[A-Za-z0-9_-]{8,}\b/g, "***"],
   [/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1***"],
   [/\b(Basic\s+)[A-Za-z0-9+/]+=*/gi, "$1***"],
-  [/(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1$2:***@"],
   [
-    /\b(password|passwd|token|secret|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token)(["']?\s*[=:]\s*["']?)[^\s"'`,;]+/gi,
+    // 前缀只允许单词字符避免连字符串触发多次 \b 回溯；复合键至少会从关键字起匹配并把值脱敏。
+    /\b([A-Za-z0-9_]*(?:password|passwd|passphrase|token|secret|credentials?|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token))(["']?\s*[=:]\s*["']?)[^\s"'`,;]+/gi,
     "$1$2***",
   ],
 ]
@@ -52,14 +52,97 @@ function redactPrivateKeys(text: string): string {
   return out + text.slice(last)
 }
 
+const isSchemeChar = (code: number): boolean => {
+  const lower = code | 32
+  return (
+    (lower >= 97 && lower <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 43 ||
+    code === 45 ||
+    code === 46
+  )
+}
+
+const isWordChar = (code: number): boolean =>
+  (code >= 48 && code <= 57) ||
+  (code >= 65 && code <= 90) ||
+  (code >= 97 && code <= 122) ||
+  code === 95
+
+/** Linear scan for scheme://user:pass@host so long hyphenated/host-like text cannot trigger regex backtracking. */
+function redactUrlCredentials(text: string): string {
+  if (!text.includes("://")) return text
+  let out = ""
+  let copied = 0
+  let searchFrom = 0
+  while (searchFrom < text.length) {
+    const marker = text.indexOf("://", searchFrom)
+    if (marker < 0) break
+    let runStart = marker
+    while (runStart > 0 && isSchemeChar(text.charCodeAt(runStart - 1))) runStart -= 1
+    let schemeStart = -1
+    for (let index = runStart; index < marker; index += 1) {
+      const code = text.charCodeAt(index)
+      const lower = code | 32
+      if (lower >= 97 && lower <= 122 && (index === 0 || !isWordChar(text.charCodeAt(index - 1)))) {
+        schemeStart = index
+        break
+      }
+    }
+    const authStart = marker + 3
+    if (schemeStart >= 0 && schemeStart < marker && authStart < text.length) {
+      let userEnd = authStart
+      while (userEnd < text.length) {
+        const ch = text[userEnd]!
+        if (ch === "/" || ch === ":" || ch === "@" || /\s/.test(ch)) break
+        userEnd += 1
+      }
+      if (userEnd > authStart && text[userEnd] === ":") {
+        let at = userEnd + 1
+        while (at < text.length) {
+          const ch = text[at]!
+          if (ch === "/" || ch === "@" || /\s/.test(ch)) break
+          at += 1
+        }
+        if (at > userEnd + 1 && text[at] === "@") {
+          out += `${text.slice(copied, userEnd + 1)}***@`
+          copied = at + 1
+          searchFrom = copied
+          continue
+        }
+      }
+    }
+    searchFrom = authStart
+  }
+  return out + text.slice(copied)
+}
+
 /** Mask obvious credentials before persisting approval or notification text. */
 export function redactSecrets(text: string): string {
   const withoutKeys = redactPrivateKeys(text)
-  return SECRET_PATTERNS.reduce((current, [pattern, replacement]) => current.replace(pattern, replacement), withoutKeys)
+  const withoutUrls = redactUrlCredentials(withoutKeys)
+  return SECRET_PATTERNS.reduce((current, [pattern, replacement]) => current.replace(pattern, replacement), withoutUrls)
 }
 
-const SENSITIVE_KEY =
-  /^(?:password|passwd|token|secret|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token)$/i
+const SENSITIVE_KEY_SUFFIXES = [
+  "password",
+  "passwd",
+  "passphrase",
+  "token",
+  "secret",
+  "credential",
+  "credentials",
+  "accesskey",
+  "privatekey",
+  "authorization",
+  "api" + "key",
+] as const
+
+/** 键名归一化后按后缀识别：覆盖蛇形、驼峰、大写环境变量等键名变体，避免复合键漏脱敏。 */
+function isSensitiveKey(key: string): boolean {
+  const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, "")
+  return SENSITIVE_KEY_SUFFIXES.some((suffix) => normalized.endsWith(suffix))
+}
 
 /** Recursively redact string values in JSON-like data before writing logs/audit/metrics. */
 export function redactUnknown<T>(value: T): T {
@@ -69,7 +152,7 @@ export function redactUnknown<T>(value: T): T {
     const out: Record<string, unknown> = {}
     for (const [key, item] of Object.entries(value)) {
       out[key] =
-        SENSITIVE_KEY.test(key) && typeof item === "string" ? "***" : redactUnknown(item)
+        isSensitiveKey(key) && typeof item === "string" ? "***" : redactUnknown(item)
     }
     return out as T
   }

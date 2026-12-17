@@ -70,6 +70,12 @@ export const Task = Schema.Struct({
   model: Schema.optionalKey(Schema.String),
   attempts: Schema.Finite,
   maxAttempts: Schema.Finite,
+  /**
+   * 内部状态版本号：状态迁移/认领/重排/重试/终态写入时递增，metadata patch 不递增。
+   * 用于 store 旧快照保护，避免同一状态重新认领后旧执行快照（如旧 session 结算/中断）覆盖新执行；
+   * 旧持久化记录缺省按 0 处理，不进入 RPC 投影契约。
+   */
+  revision: Schema.optionalKey(Schema.Finite),
   blockedReason: Schema.optionalKey(Schema.String),
   /** blocked 归因：task=内容/验证失败；environment=模型/凭据/服务/资源配置等可恢复环境失败；worker/approval 对应执行体或审批。 */
   blockedKind: Schema.optionalKey(Schema.Literals(["task", "environment", "worker", "approval", "unknown"])),
@@ -98,6 +104,11 @@ export const Task = Schema.Struct({
   recoveryAttempts: Schema.optionalKey(Schema.Finite),
   lastRecoveryAction: Schema.optionalKey(Schema.String),
   lastRecoveryAt: Schema.optionalKey(Schema.Finite),
+  /**
+   * monitor 自己为续作/重派发出的中断时间戳：事件处理据此忽略对应的 user 中断事件，
+   * 避免恢复动作反被当成人工中断把 running 任务 blocked；正常状态迁移时清除。
+   */
+  recoveryInterruptAt: Schema.optionalKey(Schema.Finite),
   createdAt: Schema.Finite,
   updatedAt: Schema.Finite,
   startedAt: Schema.optionalKey(Schema.Finite),

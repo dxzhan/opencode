@@ -158,10 +158,10 @@ export function createNotificationStore(storage: StorageDomain, directory: strin
       })),
     )
 
+  /** 单条确认按 id 直接单 key 读取/写入，避免为定位一条通知扫描整个 feed。 */
   const ack = (id: string, now = Date.now()) =>
     Effect.gen(function* () {
-      const notifications = yield* scan()
-      const current = notifications.find((item) => item.id === id)
+      const current = yield* readOne(id)
       if (!current) return yield* Effect.fail(new CodedError("E_NOTIFICATION_NOT_FOUND", `通知不存在: ${id}`, 2))
       if (current.readAt !== undefined) return current
       const next: Notification = { ...current, readAt: now }
@@ -283,9 +283,15 @@ export interface PushRetryReport {
   readonly sent: number
   readonly retryScheduled: number
   readonly permanentlyFailed: number
+  /** 单条通知落盘结果失败（例如存储写错误）的条数；仅在 >0 时出现，不伪装成已重试/已发送。 */
+  readonly errored?: number
 }
 
-/** 扫描到期推送并逐个重试（tick 每拍调用）；失败只记录状态并继续处理其他通知。 */
+/**
+ * 扫描到期推送并逐个重试（tick 每拍调用）。
+ * 单条通知的投递/落盘异常被隔离并计入 `errored`，不中断同一批其它通知的重试；
+ * 该通知保持 pending 等待下一拍恢复，错误同时写日志供审计。
+ */
 export function retryDueNotificationPushes(
   store: NotificationStore,
   send: NotificationPushSender,
@@ -294,14 +300,27 @@ export function retryDueNotificationPushes(
   return Effect.gen(function* () {
     const due = yield* store.listDuePushes(now)
     const report = { attempted: 0, sent: 0, retryScheduled: 0, permanentlyFailed: 0 }
+    let errored = 0
     for (const notification of due) {
       report.attempted += 1
-      const updated = yield* deliverNotificationPush(store, notification, send, now)
+      const outcome = yield* deliverNotificationPush(store, notification, send, now).pipe(
+        Effect.map((value) => ({ ok: true as const, value })),
+        Effect.catchCause((cause) => Effect.succeed({ ok: false as const, cause })),
+      )
+      if (!outcome.ok) {
+        errored += 1
+        yield* Effect.logWarning("failed to record notification push outcome; will retry next tick", {
+          id: notification.id,
+          cause: outcome.cause,
+        })
+        continue
+      }
+      const updated = outcome.value
       if (updated?.pushState === "sent") report.sent += 1
       else if (updated?.pushState === "failed") report.permanentlyFailed += 1
       else report.retryScheduled += 1
     }
-    return report
+    return errored === 0 ? report : { ...report, errored }
   })
 }
 

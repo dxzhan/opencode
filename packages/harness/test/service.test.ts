@@ -7,7 +7,9 @@ import { Effect } from "effect"
 import { openHarnessDbAt } from "../src/db.js"
 import { memoryLayout } from "../src/memory.js"
 import { createWorkloopStore } from "../src/workloop/store.js"
+import { readWorkloopControlView } from "../src/workloop/control.js"
 import { startWorkloopServiceServer } from "../src/service/server.js"
+import { mutateTask } from "../src/service/store.js"
 import {
   readWorkloopServiceState,
   workloopServiceStatePath,
@@ -503,6 +505,128 @@ describe("workloop service HTTP API", () => {
       await new Promise<void>((resolve) => (mockServer ? mockServer.close(() => resolve()) : resolve()))
     }
     expect(readWorkloopServiceState(stateDir)).toBeUndefined()
+  })
+
+  test("set_control stopped reports missing main service registration instead of faking success", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-workloop-stop-missing-registration-"))
+    dirs.push(root)
+    const dataDir = join(root, "data")
+    const stateDir = join(root, "state")
+    const projectDir = join(root, "project")
+    await mkdir(stateDir, { recursive: true })
+    await mkdir(projectDir, { recursive: true })
+    const db = openHarnessDbAt(dataDir)
+    try {
+      const store = createWorkloopStore(db.storage, projectDir)
+      await Effect.runPromise(store.add({ code: "RUN", title: "Running", brief: "run until stopped" }))
+      const claimed = await Effect.runPromise(store.claimNext(Date.now(), 60_000))
+      expect(claimed).toMatchObject({ status: "running" })
+      await Effect.runPromise(store.update(claimed!, { sessionID: "ses_worker" }))
+    } finally {
+      db.close()
+    }
+    const mockServer = createServer((request, response) => {
+      if (new URL(request.url ?? "/", "http://127.0.0.1").pathname === "/api/info") {
+        response.writeHead(200, { "content-type": "application/json" })
+        response.end(JSON.stringify({ version: "test", pid: process.pid, urls: [] }))
+        return
+      }
+      response.writeHead(404)
+      response.end()
+    })
+    await new Promise<void>((resolve) => mockServer.listen(0, "127.0.0.1", () => resolve()))
+    const address = mockServer.address() as { port: number }
+    const registrationPath = join(stateDir, "service.json")
+    await writeFile(
+      registrationPath,
+      JSON.stringify({ url: `http://127.0.0.1:${address.port}`, password: "pw", pid: process.pid, version: "test" }),
+    )
+    // 主服务探测间隔拉长，确保删除注册文件后、下一次探测前到达控制请求，模拟主服务注册丢失窗口。
+    const server = await startWorkloopServiceServer({
+      dataDirectory: dataDir,
+      stateDirectory: stateDir,
+      version: "test",
+      hostname: "127.0.0.1",
+      port: 0,
+      pollMs: 200,
+      mainServerProbeMs: 60_000,
+    })
+    try {
+      await waitFor(async () => {
+        const health = (await fetch(server.url + "/api/health").then((r) => r.json())) as {
+          mainServer?: { online?: boolean }
+        }
+        return health.mainServer?.online === true ? health : undefined
+      })
+      await rm(registrationPath, { force: true })
+      const stopped = await fetch(server.url + "/api/control", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-wl-csrf": server.csrfToken },
+        body: JSON.stringify({ directory: projectDir, action: "set_control", scope: "project", mode: "stopped" }),
+      })
+      expect(stopped.status).toBe(409)
+      const body = (await stopped.json()) as { ok: boolean; message: string }
+      expect(body.ok).toBe(false)
+      expect(body.message).toContain("registration missing")
+      const verify = openHarnessDbAt(dataDir)
+      try {
+        // 任务已安全退回 pending、开关已生效，但中断失败必须如实暴露而不是伪装全部成功。
+        const store = createWorkloopStore(verify.storage, projectDir)
+        expect(await Effect.runPromise(store.byCode("RUN"))).toMatchObject({ status: "pending" })
+        expect(await Effect.runPromise(readWorkloopControlView(verify.storage, projectDir, {}))).toMatchObject({
+          effective: "stopped",
+        })
+      } finally {
+        verify.close()
+      }
+    } finally {
+      await server.close()
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()))
+    }
+  })
+})
+
+describe("workloop service task update parity", () => {
+  test("update_task supports maxAttempts/agent/model and rejects invalid values or empty patches", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-workloop-update-"))
+    dirs.push(root)
+    const db = openHarnessDbAt(root)
+    try {
+      const added = await mutateTask(db, "/project", "add", {
+        code: "U1",
+        title: "Update task",
+        brief: "update fields",
+        maxAttempts: 2,
+      })
+      expect(added.ok).toBe(true)
+
+      const updated = await mutateTask(db, "/project", "update", {
+        code: "U1",
+        maxAttempts: 5,
+        agent: "reviewer",
+        model: "test/model",
+      })
+      expect(updated.ok).toBe(true)
+      const store = createWorkloopStore(db.storage, "/project")
+      expect(await Effect.runPromise(store.byCode("U1"))).toMatchObject({
+        maxAttempts: 5,
+        agent: "reviewer",
+        model: "test/model",
+      })
+
+      const invalid = await mutateTask(db, "/project", "update", { code: "U1", maxAttempts: 0 })
+      expect(invalid.ok).toBe(false)
+      expect(invalid.message).toContain("maxAttempts")
+      const badType = await mutateTask(db, "/project", "update", { code: "U1", maxAttempts: "5" })
+      expect(badType.ok).toBe(false)
+      expect(badType.message).toContain("maxAttempts")
+      const empty = await mutateTask(db, "/project", "update", { code: "U1" })
+      expect(empty.ok).toBe(false)
+      expect(empty.message).toContain("至少需要")
+      expect((await Effect.runPromise(store.byCode("U1"))).maxAttempts).toBe(5)
+    } finally {
+      db.close()
+    }
   })
 })
 

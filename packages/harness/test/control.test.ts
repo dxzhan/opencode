@@ -5,7 +5,8 @@ import { join } from "node:path"
 import type { StorageDomain } from "@opencode/plugin/effect/storage"
 import { Effect, Schema } from "effect"
 import { openHarnessDbAt } from "../src/db.js"
-import { setWorkloopControl } from "../src/service/store.js"
+import { setWorkloopControl, requeueRunningTasksForStop } from "../src/service/store.js"
+import { createWorkloopStore } from "../src/workloop/store.js"
 import {
   readWorkloopControlView,
   writeWorkloopControl,
@@ -80,6 +81,24 @@ describe("workloop control switch (global/project pause & stop)", () => {
     expect(workloopControlMessage("enabled")).toContain("已启用")
     expect(workloopControlMessage("paused")).toContain("已暂停")
     expect(workloopControlMessage("stopped")).toContain("已停止")
+  })
+
+  test("service stop requeue returns explicit requeued/failed result and requeues running tasks", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-workloop-stop-requeue-"))
+    dirs.push(root)
+    const db = openHarnessDbAt(join(root, "data"))
+    try {
+      const store = createWorkloopStore(db.storage, "/p")
+      await run(store.add({ code: "RUN", brief: "run" }))
+      const claimed = await run(store.claimNext(1_000, 500))
+      expect(claimed).toMatchObject({ status: "running" })
+      await run(store.update(claimed!, { sessionID: "ses_worker" }))
+      const result = await requeueRunningTasksForStop(db, "/p")
+      expect(result).toEqual({ requeued: [{ code: "RUN", sessionID: "ses_worker" }], failed: [] })
+      expect(await run(store.byCode("RUN"))).toMatchObject({ status: "pending" })
+    } finally {
+      db.close()
+    }
   })
 
   test("service control writer persists project/global switch and snapshot exposes effective status", async () => {

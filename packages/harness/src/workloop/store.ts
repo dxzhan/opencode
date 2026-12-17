@@ -11,7 +11,14 @@ import { decodeTask, type Candidate, type StageEvidence, type Task, type TaskSta
  * - 隔离：key 前缀 `harness/workloop/<encodeURIComponent(directory)>/task/`，不同项目互不可见。
  * - DAG：add/update 会校验依赖存在、无自依赖、无环；ready/claimNext 只认所有前置 done 的 pending。
  * - 失败传播：任何任务进入 blocked/cancelled/skipped，会递归把其 pending 后继标 skipped
- *   （blockedReason=upstream_failed:<code>），避免后继永远占位 pending；skipped 可手动 retry。
+ *   （blockedReason=upstream_failed:<code>），避免后继永远占位 pending；add/update 把依赖指向失败上游
+ *   时同样立即标 skipped 并向下传播；skipped 可手动 retry。
+ * - 旧快照保护：Task.revision 在认领/重排/重试/取消/终态等生命周期迁移时递增；update/requeueTask/
+ *   blockTask 落库前按 id 读取当前持久化任务并核对状态与 revision，旧执行快照（即使同为 running）
+ *   返回 E_WORKLOOP_STALE；update 对同一执行内的 metadata patch 基于最新持久化任务合并，避免旧字段
+ *   回滚并发更新。同一个执行身份下旧快照仍可合并普通字段（如 priority/title），但不得跨状态/重排覆盖。
+ * - 状态迁移边界：retry 只允许 blocked/cancelled/skipped；blockTask/requeueTask 拒绝 done/cancelled/
+ *   skipped 终态；claimNext 校验租约参数与任务新鲜度后才写 running，避免旧快照或非法参数破坏状态机。
  * - 候选四要素机械门禁：`origin` 以 `workloop:` 开头时必须带完整 candidate，缺项直接拒绝。
  * - 认领：claimNext 写 running/attempts+1/leaseExpiresAt/heartbeatAt/workerPhase=dispatched，并清掉上一轮
  *   session/stalledSince/blockedReason/nextAutoAt；保留 recoveryAttempts 等审计字段。
@@ -51,6 +58,8 @@ function drop<T extends object, K extends keyof T>(obj: T, ...keys: K[]): Omit<T
 }
 
 const failedStatuses = new Set<TaskStatus>(["blocked", "cancelled", "skipped"])
+const terminalStatuses = new Set<TaskStatus>(["done", "cancelled", "skipped"])
+const revisionOf = (task: Pick<Task, "revision">): number => task.revision ?? 0
 
 /**
  * 纯函数：从任务快照选出 ready 任务（priority desc、createdAt asc、id 字典序）。
@@ -118,6 +127,7 @@ export function findUpstreamSkips(tasks: ReadonlyArray<Task>, now: number): Task
     skipped.push({
       ...drop(task, "nextAutoAt", "blockedReason"),
       status: "skipped",
+      revision: revisionOf(task) + 1,
       blockedReason: `upstream_failed:${upstream}`,
       finishedAt: now,
       updatedAt: now,
@@ -134,8 +144,58 @@ export interface WorkloopReconcileResult {
   readonly invalidKeys: string[]
 }
 
+/** 工具执行前 worker guard 所需的 running worker 最小投影（避免每次工具调用全量解码任务池）。 */
+export interface RunningWorkerTask {
+  readonly id: string
+  readonly code: string
+  readonly status: "running"
+  readonly sessionID: string
+  readonly createdAt: number
+}
+
+interface RunningWorkerIndexRecord {
+  readonly id: string
+  readonly code: string
+  readonly sessionID: string
+  readonly createdAt: number
+}
+
+function decodeRunningWorkerIndex(raw: unknown): RunningWorkerIndexRecord | undefined {
+  if (typeof raw !== "string") return undefined
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed === null || typeof parsed !== "object") return undefined
+    const record = parsed as Record<string, unknown>
+    if (
+      typeof record.id !== "string" ||
+      typeof record.code !== "string" ||
+      typeof record.sessionID !== "string" ||
+      typeof record.createdAt !== "number" ||
+      !Number.isFinite(record.createdAt)
+    )
+      return undefined
+    return {
+      id: record.id,
+      code: record.code,
+      sessionID: record.sessionID,
+      createdAt: record.createdAt,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+const runningWorkerIndexRecord = (task: Task): RunningWorkerIndexRecord | undefined =>
+  task.status === "running" && task.sessionID !== undefined
+    ? { id: task.id, code: task.code, sessionID: task.sessionID, createdAt: task.createdAt }
+    : undefined
+
 export function createWorkloopStore(storage: StorageDomain, directory: string) {
   const prefix = prefixFor(directory)
+  const directoryPrefix = prefix.slice(0, -"task/".length)
+  const runningPrefix = `${directoryPrefix}running/`
+  const runningIndexMarkerKey = `${directoryPrefix}worker-index-v1`
+  const runningIndexKey = (id: string) => `${runningPrefix}${id}`
 
   const inspect = () =>
     Effect.gen(function* () {
@@ -165,7 +225,209 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
 
   const scan = () => inspect().pipe(Effect.map((result) => result.tasks))
 
-  const write = (task: Task) => storage.set(keyFor(directory, task.id), JSON.stringify(task))
+  /**
+   * 写任务时同步维护 running 索引：
+   * - 进入/保持在 running 且带 sessionID：先写索引再写任务，崩溃窗口也只留下保守的 stale 拦截记录；
+   * - 其它状态：先写任务再删索引，崩溃窗口最多留下不会放行的旧索引，不会漏拦正在运行的 worker。
+   * - 已知上一条持久化任务（previous）时，running 索引投影未变化就跳过重复索引写：
+   *   tick 心跳只改 lastProbeAt/heartbeatAt 等字段，索引里的 id/code/sessionID/createdAt 不变，
+   *   避免每个 running worker 每拍多写一条无意义的索引记录。
+   */
+  const write = (task: Task, previous?: Task) =>
+    Effect.gen(function* () {
+      // 写前 schema 校验：任何非法状态/NaN/缺字段/不可序列化值都在落盘前拒绝，避免写坏记录后下次 scan 变成 invalidKey。
+      let encoded: string
+      try {
+        encoded = JSON.stringify(task)
+      } catch (error) {
+        return yield* Effect.fail(
+          new CodedError(
+            "E_WORKLOOP_INPUT",
+            `任务记录无法序列化，拒绝写入：${task.code}（${error instanceof Error ? error.message : String(error)}）`,
+            2,
+          ),
+        )
+      }
+      const validated = decodeTask(encoded)
+      if (validated._tag !== "Some")
+        return yield* Effect.fail(
+          new CodedError("E_WORKLOOP_INPUT", `任务记录不符合 schema，拒绝写入：${task.code}`, 2),
+        )
+      const record = runningWorkerIndexRecord(task)
+      if (record !== undefined) {
+        const previousRecord = previous === undefined ? undefined : runningWorkerIndexRecord(previous)
+        const unchanged =
+          previousRecord !== undefined &&
+          previousRecord.id === record.id &&
+          previousRecord.code === record.code &&
+          previousRecord.sessionID === record.sessionID &&
+          previousRecord.createdAt === record.createdAt
+        if (!unchanged) yield* storage.set(runningIndexKey(task.id), JSON.stringify(record))
+        yield* storage.set(keyFor(directory, task.id), encoded)
+        return
+      }
+      yield* storage.set(keyFor(directory, task.id), encoded)
+      yield* storage.remove(runningIndexKey(task.id))
+    })
+
+  /**
+   * 仅返回运行中的 worker 任务（含 sessionID），供工具执行前 guard 使用。
+   * 索引存在标记时只扫描 `running/` 前缀；升级前/直接写入的旧记录在首次调用时懒回填一次
+   * （全量 scan + 重建索引 + 写标记），之后每次工具调用不再解码/排序整个任务池。
+   */
+  const listRunningWorkers = () =>
+    Effect.gen(function* () {
+      const marker = yield* storage.get(runningIndexMarkerKey)
+      if (marker === true) {
+        const running: RunningWorkerTask[] = []
+        let after: string | undefined
+        let needsRebuild = false
+        while (true) {
+          const page = yield* storage.scan({ prefix: runningPrefix, after, limit: 500 })
+          for (const entry of page.entries) {
+            const record = decodeRunningWorkerIndex(entry.value)
+            if (record === undefined) {
+              // 索引记录本身损坏/不可解码：不能静默漏掉可能仍在 running 的 worker，
+              // 清标记后走一次全量重建，以任务记录为唯一真源。
+              needsRebuild = true
+              continue
+            }
+            const task = yield* readStoredTask(record.id)
+            const actual = task === undefined ? undefined : runningWorkerIndexRecord(task)
+            if (actual === undefined) {
+              // 索引残留指向已结束/已删除任务（例如终态写后删索引前崩溃）：删除陈旧索引。
+              yield* storage.remove(entry.key)
+              continue
+            }
+            if (
+              actual.id !== record.id ||
+              actual.code !== record.code ||
+              actual.sessionID !== record.sessionID ||
+              actual.createdAt !== record.createdAt
+            ) {
+              // 部分写入/崩溃窗口导致索引与任务不一致（例如索引已写新 session、任务仍是旧 session）：
+              // 以任务真源修复索引并返回真实 running worker，避免 guard 放行真正在跑的旧 session。
+              yield* storage.set(runningIndexKey(actual.id), JSON.stringify(actual))
+            }
+            running.push({
+              id: actual.id,
+              code: actual.code,
+              status: "running",
+              sessionID: actual.sessionID,
+              createdAt: actual.createdAt,
+            })
+          }
+          if (page.next === undefined) break
+          after = page.next
+        }
+        if (!needsRebuild) {
+          return running.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+        }
+        yield* storage.remove(runningIndexMarkerKey)
+      }
+      // 首次懒回填或索引损坏重建：旧数据/测试直接写入的 task key 也保证不漏拦（安全性优先于一次性开销）。
+      const tasks = (yield* scan())
+        .filter((task) => task.status === "running" && task.sessionID !== undefined)
+        .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+      const runningIds = new Set(tasks.map((task) => task.id))
+      let after: string | undefined
+      while (true) {
+        const page = yield* storage.scan({ prefix: runningPrefix, after, limit: 500 })
+        for (const entry of page.entries) {
+          const id = entry.key.slice(runningPrefix.length)
+          if (!runningIds.has(id)) yield* storage.remove(entry.key)
+        }
+        if (page.next === undefined) break
+        after = page.next
+      }
+      for (const task of tasks) {
+        const record = runningWorkerIndexRecord(task)
+        if (record !== undefined) yield* storage.set(runningIndexKey(task.id), JSON.stringify(record))
+      }
+      yield* storage.set(runningIndexMarkerKey, true)
+      return tasks.map((task) => ({
+        id: task.id,
+        code: task.code,
+        status: "running" as const,
+        sessionID: task.sessionID as string,
+        createdAt: task.createdAt,
+      }))
+    })
+
+  /**
+   * 按 id 读取当前持久化任务（单 key get，不触发全量 scan）。
+   * 状态迁移前用它做新鲜度校验：调用方内存里可能是长时间异步（pipeline/session probe）前的旧快照，
+   * 若另一个进程/控制面已经把任务取消/完成/重排，旧快照不得用 update/requeue/block 覆盖新状态。
+   */
+  const readStoredTask = (id: string) =>
+    storage.get(keyFor(directory, id)).pipe(
+      Effect.map((value) => {
+        if (typeof value !== "string") return undefined
+        const decoded = decodeTask(value)
+        if (decoded._tag !== "Some" || decoded.value.directory !== directory) return undefined
+        return decoded.value
+      }),
+    )
+
+  /**
+   * 按 sessionID 查找当前 running worker 的完整任务：
+   * 走已维护的 running 索引定位候选（通常只有 0~1 条），再单 key 读取任务并二次校验状态/会话，
+   * 避免每次 session 事件都全量解码整个任务池。索引懒回填保证旧数据/直接写入记录同样可查到；
+   * 排序沿用 listRunningWorkers（createdAt asc, id asc），与原 list().find 的首个匹配语义一致。
+   */
+  const findRunningTaskBySession = (sessionID: string) =>
+    Effect.gen(function* () {
+      const workers = yield* listRunningWorkers()
+      for (const worker of workers) {
+        if (worker.sessionID !== sessionID) continue
+        const task = yield* readStoredTask(worker.id)
+        if (task !== undefined && task.status === "running" && task.sessionID === sessionID) return task
+      }
+      return undefined
+    })
+
+  /**
+   * 旧快照保护：必须同时满足“仍存在 + 状态相同 + revision 相同”；对 running 还核对执行归属
+   * （sessionID/startedAt），兼容升级前没有 revision 的旧记录。任何一项不符都拒绝写入，
+   * 避免旧执行（旧 session/旧 attempts）在同一状态重新认领后覆盖新执行。
+   */
+  const assertFreshTask = (task: Task) =>
+    readStoredTask(task.id).pipe(
+      Effect.flatMap((stored) => {
+        if (stored === undefined)
+          return Effect.fail(
+            new CodedError("E_WORKLOOP_STALE", `任务已不存在或已被并发删除：${task.code}`, 1),
+          )
+        if (stored.status !== task.status)
+          return Effect.fail(
+            new CodedError(
+              "E_WORKLOOP_STALE",
+              `任务状态已变化（快照 ${task.status}，当前 ${stored.status}）：${task.code}`,
+              1,
+            ),
+          )
+        if (revisionOf(stored) !== revisionOf(task))
+          return Effect.fail(
+            new CodedError(
+              "E_WORKLOOP_STALE",
+              `任务执行版本已变化（快照 rev ${revisionOf(task)}，当前 rev ${revisionOf(stored)}）：${task.code}`,
+              1,
+            ),
+          )
+        if (
+          task.status === "running" &&
+          (stored.sessionID !== task.sessionID || stored.startedAt !== task.startedAt)
+        )
+          return Effect.fail(
+            new CodedError(
+              "E_WORKLOOP_STALE",
+              `任务执行归属已变化（快照 session=${task.sessionID ?? "none"}，当前 session=${stored.sessionID ?? "none"}）：${task.code}`,
+              1,
+            ),
+          )
+        return Effect.void
+      }),
+    )
 
   const list = () => scan().pipe(Effect.map((tasks) => tasks.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))))
 
@@ -177,7 +439,24 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
   const propagateSkips = (tasks: ReadonlyArray<Task>, now: number) =>
     Effect.gen(function* () {
       const skipped = findUpstreamSkips(tasks, now)
-      for (const task of skipped) yield* write(task)
+      for (const task of skipped) {
+        const stored = yield* readStoredTask(task.id)
+        // skipped 由 snapshot（revision N）派生为 revision N+1；写回前确认持久化记录仍是同一 pending 源快照，
+        // 防止并发取消/重排后的任务被旧传播快照覆盖。
+        if (
+          stored === undefined ||
+          stored.status !== "pending" ||
+          revisionOf(stored) + 1 !== revisionOf(task)
+        )
+          return yield* Effect.fail(
+            new CodedError(
+              "E_WORKLOOP_STALE",
+              `任务状态已变化，放弃写入上游失败传播：${task.code}`,
+              1,
+            ),
+          )
+        yield* write(task)
+      }
       return skipped
     })
 
@@ -204,6 +483,40 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
     if (!task) throw new CodedError("E_WORKLOOP_NOT_FOUND", `任务不存在：${ref}`, 2)
     return task
   }
+
+  /** 输入校验在 add 与 update 共用，避免 RPC/Web 更新绕过 maxAttempts/priority 边界。 */
+  const validateTaskPriority = (priority: number) =>
+    Number.isFinite(priority)
+      ? Effect.void
+      : Effect.fail(new CodedError("E_WORKLOOP_INPUT", `priority 必须是有限数字：${priority}`, 2))
+
+  const validateTaskMaxAttempts = (maxAttempts: number) =>
+    Number.isInteger(maxAttempts) && maxAttempts >= 1
+      ? Effect.void
+      : Effect.fail(
+          new CodedError("E_WORKLOOP_INPUT", `maxAttempts 必须是 >= 1 的整数：${maxAttempts}`, 2),
+        )
+
+  const validateFiniteTimestamp = (label: string, value: number) =>
+    Number.isFinite(value)
+      ? Effect.void
+      : Effect.fail(new CodedError("E_WORKLOOP_INPUT", `${label} 必须是有限毫秒时间戳：${value}`, 2))
+
+  const validateLeaseMs = (leaseMs: number) =>
+    Number.isFinite(leaseMs) && leaseMs > 0
+      ? Effect.void
+      : Effect.fail(new CodedError("E_WORKLOOP_INPUT", `leaseMs 必须是 > 0 的有限数字：${leaseMs}`, 2))
+
+  const assertBlockableStatus = (task: Task, action: string) =>
+    terminalStatuses.has(task.status)
+      ? Effect.fail(
+          new CodedError(
+            "E_WORKLOOP_TRANSITION",
+            `终态任务不能${action}（当前 ${task.status}）：${task.code}`,
+            1,
+          ),
+        )
+      : Effect.void
 
   const assertDag = (tasks: ReadonlyArray<Task>, code: string, dependsOn: ReadonlyArray<string>) => {
     const byCode = new Map(tasks.map((task) => [task.code, task]))
@@ -232,13 +545,9 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
       const code = input.code.trim()
       if (!code) return yield* Effect.fail(new CodedError("E_WORKLOOP_INPUT", "code 不能为空", 2))
       const priority = input.priority ?? 50
-      if (!Number.isFinite(priority))
-        return yield* Effect.fail(new CodedError("E_WORKLOOP_INPUT", `priority 必须是有限数字：${priority}`, 2))
+      yield* validateTaskPriority(priority)
       const maxAttempts = input.maxAttempts ?? 2
-      if (!Number.isInteger(maxAttempts) || maxAttempts < 1)
-        return yield* Effect.fail(
-          new CodedError("E_WORKLOOP_INPUT", `maxAttempts 必须是 >= 1 的整数：${maxAttempts}`, 2),
-        )
+      yield* validateTaskMaxAttempts(maxAttempts)
       // 候选准入四要素是机械门禁：自动候选缺证据/完成判据/收益/指纹 => 拒绝入池，不靠模型自觉补全。
       const candidateValues =
         input.candidate === undefined
@@ -289,6 +598,7 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
         ...(input.model === undefined ? {} : { model: input.model }),
         attempts: 0,
         maxAttempts,
+        revision: 1,
         createdAt: now,
         updatedAt: now,
       }
@@ -311,14 +621,34 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
    */
   const claimNext = (now = Date.now(), leaseMs = DEFAULT_WORKER_LEASE_MS) =>
     Effect.gen(function* () {
+      yield* validateFiniteTimestamp("now", now)
+      yield* validateLeaseMs(leaseMs)
+      if (!Number.isFinite(now + leaseMs))
+        return yield* Effect.fail(
+          new CodedError("E_WORKLOOP_INPUT", `leaseExpiresAt 溢出：now=${now} leaseMs=${leaseMs}`, 2),
+        )
       const tasks = yield* scan()
       const next = selectReadyTasks(tasks, now)[0]
       if (!next) return undefined
+      // 写认领前按 id 复核：scan 与写之间若被并发取消/重排，旧 pending 快照不得覆盖当前状态。
+      yield* assertFreshTask(next)
       // 认领即进入 dispatched：清掉上一轮会话/停滞状态，但保留 recoveryAttempts 作为跨重派的审计累计。
       const claimed: Task = {
-        ...drop(next, "blockedReason", "blockedKind", "blockedRetryAt", "finishedAt", "nextAutoAt", "sessionID", "stalledSince", "lastProgressKey"),
+        ...drop(
+          next,
+          "blockedReason",
+          "blockedKind",
+          "blockedRetryAt",
+          "finishedAt",
+          "nextAutoAt",
+          "sessionID",
+          "stalledSince",
+          "lastProgressKey",
+          "recoveryInterruptAt",
+        ),
         status: "running",
         attempts: next.attempts + 1,
+        revision: revisionOf(next) + 1,
         startedAt: now,
         heartbeatAt: now,
         lastProbeAt: now,
@@ -332,23 +662,106 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
       return claimed
     })
 
-  const update = (task: Task, patch: Partial<Omit<Task, "id" | "code" | "directory" | "createdAt">>) =>
+  const update = (task: Task, patch: Partial<Omit<Task, "id" | "code" | "directory" | "createdAt" | "revision">>) =>
     Effect.gen(function* () {
-      const normalizedPatch =
-        patch.dependsOn === undefined ? patch : { ...patch, dependsOn: [...new Set(patch.dependsOn)] }
+      // 运行时边界：即便调用方绕过 TS 类型塞入不可变字段/revision，也直接拒绝而不是静默改写/忽略。
+      const forbiddenKeys = new Set(["id", "code", "directory", "createdAt", "revision"])
+      const safePatch: Record<string, unknown> = {}
+      for (const [key, value] of Object.entries(patch as Record<string, unknown>)) {
+        if (forbiddenKeys.has(key))
+          return yield* Effect.fail(
+            new CodedError("E_WORKLOOP_INPUT", `update 不允许修改不可变字段：${key}`, 2),
+          )
+        safePatch[key] = value
+      }
+      if (
+        safePatch.dependsOn !== undefined &&
+        (!Array.isArray(safePatch.dependsOn) || safePatch.dependsOn.some((item) => typeof item !== "string"))
+      )
+        return yield* Effect.fail(new CodedError("E_WORKLOOP_INPUT", "dependsOn 必须是字符串数组", 2))
+      const normalizedPatch = (
+        safePatch.dependsOn === undefined
+          ? safePatch
+          : { ...safePatch, dependsOn: [...new Set(safePatch.dependsOn as ReadonlyArray<string>)] }
+      ) as Partial<Omit<Task, "id" | "code" | "directory" | "createdAt" | "revision">>
+      if (normalizedPatch.priority !== undefined) yield* validateTaskPriority(normalizedPatch.priority)
+      if (normalizedPatch.maxAttempts !== undefined) yield* validateTaskMaxAttempts(normalizedPatch.maxAttempts)
+      if (normalizedPatch.nextAutoAt !== undefined)
+        yield* validateFiniteTimestamp("nextAutoAt", normalizedPatch.nextAutoAt)
+      const stored = yield* readStoredTask(task.id)
+      if (stored === undefined)
+        return yield* Effect.fail(
+          new CodedError("E_WORKLOOP_STALE", `任务已不存在或已被并发删除：${task.code}`, 1),
+        )
+      // 显式对齐当前非 running 状态（例如重复写 blocked+新证据）是允许的幂等写法；
+      // 其余跨 revision 写入一律视为旧执行快照拒绝（尤其 running 同状态重排后的旧 session）。
+      const alignsCurrentStatus =
+        normalizedPatch.status !== undefined &&
+        normalizedPatch.status === stored.status &&
+        stored.status !== "running"
+      if (revisionOf(stored) !== revisionOf(task) && !alignsCurrentStatus)
+        return yield* Effect.fail(
+          new CodedError(
+            "E_WORKLOOP_STALE",
+            `任务执行版本已变化（快照 rev ${revisionOf(task)}，当前 rev ${revisionOf(stored)}）：${task.code}`,
+            1,
+          ),
+        )
+      // 旧快照更新：除显式对齐当前状态的幂等写法外，状态已变化就拒绝，避免把取消/完成/重排覆盖回旧状态。
+      if (stored.status !== task.status && normalizedPatch.status !== stored.status) {
+        return yield* Effect.fail(
+          new CodedError(
+            "E_WORKLOOP_STALE",
+            `任务状态已变化（快照 ${task.status}，当前 ${stored.status}）：${task.code}`,
+            1,
+          ),
+        )
+      }
+      // 始终基于最新持久化任务合并 patch，避免旧快照里的字段把并发更新的字段回滚。
+      const base = stored
       const needsDagCheck = normalizedPatch.dependsOn !== undefined
       const now = Date.now()
-      const next: Task = { ...task, ...normalizedPatch, updatedAt: now }
-      const needsPropagation = next.status === "blocked" || next.status === "cancelled" || next.status === "skipped"
-      if (!needsDagCheck && !needsPropagation) {
-        yield* write(next)
+      let next: Task = { ...base, ...normalizedPatch, updatedAt: now }
+      const statusNeedsPropagation = (item: Task) =>
+        item.status === "blocked" || item.status === "cancelled" || item.status === "skipped"
+      if (!needsDagCheck && !statusNeedsPropagation(next)) {
+        next =
+          next.status === base.status
+            ? { ...next, ...(base.revision === undefined ? {} : { revision: base.revision }) }
+            : { ...next, revision: revisionOf(base) + 1 }
+        yield* write(next, stored)
         return next
       }
       // 一次全量扫描同时服务 DAG 校验与失败传播，避免同一 update 内重复 scan。
       const tasks = yield* scan()
-      if (needsDagCheck) assertDag(tasks, task.code, normalizedPatch.dependsOn!)
-      yield* write(next)
-      if (needsPropagation) {
+      if (needsDagCheck) {
+        assertDag(tasks, base.code, normalizedPatch.dependsOn!)
+        // 与 add 一致：把 pending 任务的依赖改成已失败上游时，必须立即机械标 skipped 并继续向下传播，
+        // 不能先返回一个永远不可 ready 的 pending 等下一拍 reconcile 兜底。
+        if (next.status === "pending") {
+          const byCode = new Map(tasks.map((item) => [item.code, item] as const))
+          const upstream = next.dependsOn.find((dep) => {
+            const status = byCode.get(dep)?.status
+            return status !== undefined && failedStatuses.has(status)
+          })
+          if (upstream !== undefined) {
+            next = {
+              ...drop(next, "nextAutoAt"),
+              status: "skipped",
+              blockedReason: `upstream_failed:${upstream}`,
+              finishedAt: now,
+              updatedAt: now,
+            }
+          }
+        }
+      }
+      // revision 不受 patch 控制：只有真实状态迁移才递增，同一执行内的 metadata patch 保持 revision。
+      next =
+        next.status === base.status
+          ? { ...next, ...(base.revision === undefined ? {} : { revision: base.revision }) }
+          : { ...next, revision: revisionOf(base) + 1 }
+      yield* write(next, stored)
+      if (statusNeedsPropagation(next)) {
         const replaced = tasks.map((item) => (item.id === next.id ? next : item))
         if (!tasks.some((item) => item.id === next.id)) replaced.push(next)
         yield* propagateSkips(replaced, now)
@@ -365,47 +778,53 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
    * 坑点：不自动校验上游是否已恢复；skipped 后继重试后若上游仍失败会保持 pending，等待上游 done。
    */
   const retry = (code: string) =>
-    byCode(code).pipe(
-      Effect.flatMap((task) => {
-        if (task.status !== "blocked" && task.status !== "cancelled" && task.status !== "skipped")
-          return Effect.fail(
-            new CodedError("E_WORKLOOP_TRANSITION", `只有 blocked/cancelled/skipped 可重试，当前 ${task.status}`, 1),
-          )
-        // 手动 retry 重置失败阶段尝试，但保留已 pass 阶段证据，使流水线后续跳过已通过阶段。
-        const passed = task.evidence?.filter((item) => item.verdict === "pass") ?? []
-        const next: Task = {
-          ...drop(
-            task,
-            "blockedReason",
-            "blockedKind",
-            "blockedRetryAt",
-            "infraFailures",
-            "sessionID",
-            "startedAt",
-            "finishedAt",
-            "nextAutoAt",
-            "leaseExpiresAt",
-            "heartbeatAt",
-            "evidence",
-          ),
-          status: "pending",
-          attempts: 0,
-          updatedAt: Date.now(),
-          ...(passed.length === 0 ? {} : { evidence: passed }),
-        }
-        return write(next).pipe(Effect.as(next))
-      }),
-    )
+    Effect.gen(function* () {
+      const task = yield* byCode(code)
+      if (task.status !== "blocked" && task.status !== "cancelled" && task.status !== "skipped")
+        return yield* Effect.fail(
+          new CodedError("E_WORKLOOP_TRANSITION", `只有 blocked/cancelled/skipped 可重试，当前 ${task.status}`, 1),
+        )
+      // byCode 扫描与写回之间仍可能被并发取消/重试；写前复核状态与 revision，避免重复迁移。
+      yield* assertFreshTask(task)
+      // 手动 retry 重置失败阶段尝试，但保留已 pass 阶段证据，使流水线后续跳过已通过阶段。
+      const passed = task.evidence?.filter((item) => item.verdict === "pass") ?? []
+      const next: Task = {
+        ...drop(
+          task,
+          "blockedReason",
+          "blockedKind",
+          "blockedRetryAt",
+          "infraFailures",
+          "sessionID",
+          "startedAt",
+          "finishedAt",
+          "nextAutoAt",
+          "leaseExpiresAt",
+          "heartbeatAt",
+          "recoveryInterruptAt",
+          "evidence",
+        ),
+        status: "pending",
+        attempts: 0,
+        revision: revisionOf(task) + 1,
+        updatedAt: Date.now(),
+        ...(passed.length === 0 ? {} : { evidence: passed }),
+      }
+      yield* write(next)
+      return next
+    })
 
   const cancel = (code: string) =>
     Effect.gen(function* () {
       const tasks = yield* scan()
       const task = resolve(tasks, code)
       if (task.status === "done") return yield* Effect.fail(new CodedError("E_WORKLOOP_TRANSITION", "已完成任务不能取消", 1))
+      yield* assertFreshTask(task)
       const now = Date.now()
       const next: Task = {
-        ...drop(task, "nextAutoAt", "leaseExpiresAt", "heartbeatAt"),
+        ...drop(task, "nextAutoAt", "leaseExpiresAt", "heartbeatAt", "recoveryInterruptAt"),
         status: "cancelled",
+        revision: revisionOf(task) + 1,
         finishedAt: now,
         updatedAt: now,
       }
@@ -430,11 +849,27 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
     input: { readonly nextAutoAt: number; readonly evidence?: readonly StageEvidence[]; readonly now?: number },
   ) =>
     Effect.gen(function* () {
+      yield* assertBlockableStatus(task, "重排")
+      yield* validateFiniteTimestamp("nextAutoAt", input.nextAutoAt)
       const now = input.now ?? Date.now()
+      yield* validateFiniteTimestamp("now", now)
+      yield* assertFreshTask(task)
       const next: Task = {
-        ...drop(task, "blockedReason", "blockedKind", "blockedRetryAt", "sessionID", "startedAt", "finishedAt", "leaseExpiresAt", "heartbeatAt"),
+        ...drop(
+          task,
+          "blockedReason",
+          "blockedKind",
+          "blockedRetryAt",
+          "sessionID",
+          "startedAt",
+          "finishedAt",
+          "leaseExpiresAt",
+          "heartbeatAt",
+          "recoveryInterruptAt",
+        ),
         status: "pending",
         nextAutoAt: input.nextAutoAt,
+        revision: revisionOf(task) + 1,
         updatedAt: now,
         ...appendEvidence(task, input.evidence),
       }
@@ -452,10 +887,14 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
     input: { readonly evidence?: readonly StageEvidence[]; readonly now?: number } = {},
   ) =>
     Effect.gen(function* () {
+      yield* assertBlockableStatus(task, "阻塞")
       const now = input.now ?? Date.now()
+      yield* validateFiniteTimestamp("now", now)
+      yield* assertFreshTask(task)
       const next: Task = {
-        ...drop(task, "nextAutoAt", "leaseExpiresAt", "heartbeatAt"),
+        ...drop(task, "nextAutoAt", "leaseExpiresAt", "heartbeatAt", "recoveryInterruptAt"),
         status: "blocked",
+        revision: revisionOf(task) + 1,
         blockedReason: reason,
         finishedAt: now,
         updatedAt: now,
@@ -474,6 +913,8 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
     directory,
     scan,
     list,
+    listRunningWorkers,
+    findRunningTaskBySession,
     reconcile,
     byCode,
     ready,

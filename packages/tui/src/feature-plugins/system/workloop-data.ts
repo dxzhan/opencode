@@ -175,9 +175,11 @@ export interface AutonomySummary {
 /** 把 autonomy 投影转成紧凑展示：状态 + 色调 + 原因（挂起原因/配置错误/人工暂停）。 */
 export function autonomySummary(autonomy: AutonomyView | undefined): AutonomySummary {
   if (autonomy === undefined) return { status: "not_configured", label: "not configured", tone: "muted" }
+  const corrupt = autonomy.state.stateCorrupt === true
   const reason =
     autonomy.configError ??
     autonomy.state.suspendedReason ??
+    (corrupt ? "autonomy state corrupt" : undefined) ??
     (autonomy.state.manualPaused === true ? "paused manually" : undefined)
   switch (autonomy.status) {
     case "active":
@@ -197,7 +199,12 @@ export function autonomySummary(autonomy: AutonomyView | undefined): AutonomySum
         ...(reason === undefined ? {} : { reason }),
       }
     case "suspended":
-      return { status: "suspended", label: "suspended", tone: "error", ...(reason === undefined ? {} : { reason }) }
+      return {
+        status: "suspended",
+        label: corrupt ? "suspended (state corrupt)" : "suspended",
+        tone: "error",
+        ...(reason === undefined ? {} : { reason }),
+      }
     case "config_error":
       return { status: "config_error", label: "config error", tone: "error", ...(reason === undefined ? {} : { reason }) }
     case "draft":

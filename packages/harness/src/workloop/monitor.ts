@@ -44,6 +44,24 @@ export interface WorkerMonitorInput {
 }
 
 export const DEFAULT_WORKER_PROGRESS_STALL_MS = 15 * 60_000
+/**
+ * 内部恢复中断的消费窗口：worker monitor 为“续作/重派”主动中断旧执行时会在任务上写
+ * recoveryInterruptAt；随后的 session.execution.interrupted(reason=user) 必须被识别为内部动作，
+ * 不能误判成人工打断并把正在恢复的任务永久 blocked。事件若在此窗口内未到达则过期失效，
+ * 之后真正的用户中断仍按用户意图阻塞任务（fail-closed）。
+ */
+export const WORKER_RECOVERY_INTERRUPT_TTL_MS = 60_000
+
+export function isExpectedRecoveryInterrupt(
+  task: Pick<Task, "recoveryInterruptAt">,
+  now: number,
+  ttlMs = WORKER_RECOVERY_INTERRUPT_TTL_MS,
+): boolean {
+  const at = task.recoveryInterruptAt
+  if (at === undefined) return false
+  const age = now - at
+  return age >= 0 && age <= ttlMs
+}
 
 export interface WorkerMonitorNotice {
   readonly level: "info" | "warning" | "error"

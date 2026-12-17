@@ -27,13 +27,13 @@ import { maintainHarnessDb, openHarnessDbAt } from "./db.js"
 import { listHarnessDocs, readHarnessDoc } from "./docs.js"
 import {
   buildLessonPrompt,
-  extractMechanicalLesson,
-  lessonInsertInputFromMechanical,
   mergeTaskBriefWithLessons,
+  planRetrospectivePass,
   promoteGlobalLessons,
   selectLessonsForTask,
   validateLessonSummary,
   writeLessonsProjection,
+  type RetrospectiveCache,
 } from "./lessons.js"
 import { readWorkloopConfig, writeWorkloopConfig, type WorkloopConfigFile } from "./service/config-store.js"
 import {
@@ -64,6 +64,7 @@ import { collectRoleConclusion, readReviewRoles, splitReviewTask } from "./revie
 import {
   autonomyConfigPath,
   autonomyStateKey,
+  corruptAutonomyState,
   heartbeatKey,
   initialAutonomyState,
   initialHeartbeat,
@@ -103,7 +104,7 @@ import {
   infrastructureBackoffMs,
   type FailureKind,
 } from "./workloop/retry.js"
-import { guardWorkloopToolCall, workerTaskForSession } from "./workloop/guard.js"
+import { guardWorkloopToolCall, workerTaskForSession, type WorkerGuardTask } from "./workloop/guard.js"
 import { createWorkloopStore, selectReadyTasks, type WorkloopStore } from "./workloop/store.js"
 
 /**
@@ -481,6 +482,7 @@ export const Plugin = define({
     const notificationStore = createNotificationStore(storage, directory)
     const lock = Semaphore.makeUnsafe(1)
     const maintenance = { lastAt: 0, intervalMs: 60 * 60 * 1000 }
+    const retrospectiveCache: RetrospectiveCache = new Map()
     const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
     // changed 事件发布器：rpc 注册完成后才可用，先用占位避免 rpc handler ↔ store 的相互类型推断环。
     let publishChanged: () => Effect.Effect<void, never> = () => Effect.void
@@ -554,11 +556,13 @@ export const Plugin = define({
           )
     const retryDuePushes = () =>
       retryDueNotificationPushes(notificationStore, pushNotification, Date.now()).pipe(
-        Effect.tap((report) =>
-          report.attempted === 0
+        Effect.tap((report) => {
+          if (report.errored !== undefined && report.errored > 0)
+            return Effect.logWarning("harness push retry pass had record failures", { ...report })
+          return report.attempted === 0
             ? Effect.void
-            : Effect.logInfo("harness push retry pass", { ...report }),
-        ),
+            : Effect.logInfo("harness push retry pass", { ...report })
+        }),
         Effect.catchCause((cause) => Effect.logWarning("failed to retry due harness pushes", { cause })),
         Effect.asVoid,
       )
@@ -612,7 +616,9 @@ export const Plugin = define({
     const autonomyView = () =>
       Effect.gen(function* () {
         const state = yield* readAutonomyState(storage, directory).pipe(
-          Effect.catchCause(() => Effect.succeed(initialAutonomyState())),
+          Effect.catchCause(() =>
+            Effect.succeed(corruptAutonomyState("读取持久化自主运行态失败，已按安全侧暂停")),
+          ),
         )
         const heartbeat = yield* readHeartbeat(storage, directory).pipe(
           Effect.catchCause(() => Effect.succeed(undefined)),
@@ -630,11 +636,13 @@ export const Plugin = define({
           if (control.effective === "stopped" || control.effective === "paused") return control.effective
           if (config === undefined) {
             if (state.manualPaused === true) return "paused"
+            if (state.stateCorrupt === true) return "suspended"
             if (state.suspendedAt !== undefined) return "suspended"
             return "not_configured"
           }
           if (config.status !== "active") return config.status
           if (state.manualPaused === true) return "paused"
+          if (state.stateCorrupt === true) return "suspended"
           if (state.suspendedAt !== undefined) return "suspended"
           if (state.safeMode === true) return "safe_mode"
           return "active"
@@ -787,20 +795,31 @@ export const Plugin = define({
                     })
                     if (mode === "stopped") {
                       const tasks = yield* store.list()
+                      const failures: string[] = []
+                      let stoppedCount = 0
                       for (const task of tasks.filter((item) => item.status === "running")) {
                         const sid = task.sessionID
-                        yield* store
+                        const requeued = yield* store
                           .requeueTask(task, { nextAutoAt: Date.now(), now: Date.now() })
-                          .pipe(Effect.catchCause(() => Effect.void))
+                          .pipe(Effect.result)
+                        if (Result.isSuccess(requeued)) stoppedCount += 1
+                        else failures.push(`${task.code}: requeue failed: ${errorText(requeued.failure)}`)
                         if (sid !== undefined) {
-                          yield* ctx.session
+                          const interrupted = yield* ctx.session
                             .interrupt({ sessionID: sid as never, resume: false })
-                            .pipe(
-                              Effect.timeoutOption(WORKER_CONTROL_TIMEOUT),
-                              Effect.catchCause(() => Effect.void),
-                            )
+                            .pipe(Effect.timeoutOption(WORKER_CONTROL_TIMEOUT), Effect.result)
+                          if (Result.isFailure(interrupted))
+                            failures.push(`${task.code}: interrupt failed: ${errorText(interrupted.failure)}`)
+                          else if (Option.isNone(interrupted.success))
+                            failures.push(`${task.code}: interrupt timeout`)
                         }
                       }
+                      // 停止动作不能让部分失败伪装成功：写入失败/中断失败如实返回，仍已切换到 stopped 防继续派发。
+                      if (failures.length > 0)
+                        return {
+                          ok: false,
+                          message: `Workloop 已停止，但部分运行中任务处理失败（已退回 ${stoppedCount} 个）：${failures.join("; ")}`,
+                        }
                     }
                     return { ok: true, message: workloopControlMessage(mode) }
                   }
@@ -969,7 +988,7 @@ export const Plugin = define({
       }
     }
 
-    const findWorkerAncestorTask = (sessionID: string, tasks: readonly Task[]) =>
+    const findWorkerAncestorTask = (sessionID: string, tasks: readonly WorkerGuardTask[]) =>
       Effect.gen(function* () {
         const ancestors: string[] = []
         const seen = new Set<string>([sessionID])
@@ -1000,19 +1019,18 @@ export const Plugin = define({
      * 1) 若调用方是 running workloop worker 会话（含其派生的子 agent 祖先链），先过 guardWorkloopToolCall：
      *    禁止自批审批、禁止改受保护门禁配置；bail 时返回 ToolFailure，不进入实际执行。
      * 2) 非 harness 元工具再按文本匹配审批类别；命中且无 approved ⇒ 建/复用 pending 并阻断。
-     * 坑点：任务列表从 harness.db 每次读取以保证重入后状态最新；不要为性能在内存缓存而忽略外部状态变化。
+     * 性能边界：worker guard 读取持久化 running 索引（写任务时同步维护，首次懒回填旧记录），
+     * 避免每次工具调用都全量解码/排序任务池；审批闸门单次扫描同时完成过期结算、approved 查询与
+     * pending 复用/新建，不缓存授权状态，跨进程变更仍即时可见。
      */
     yield* ctx.tool.hook("execute.before", (event) =>
       Effect.gen(function* () {
-        const tasks = yield* baseStore.list()
+        const runningWorkers = yield* baseStore.listRunningWorkers()
         const eventSessionID = String(event.sessionID)
-        const directWorker = workerTaskForSession(tasks, eventSessionID)
-        const hasRunningWorker = tasks.some(
-          (task) => task.status === "running" && task.sessionID !== undefined,
-        )
+        const directWorker = workerTaskForSession(runningWorkers, eventSessionID)
         const workerTask =
           directWorker ??
-          (hasRunningWorker ? yield* findWorkerAncestorTask(eventSessionID, tasks) : undefined)
+          (runningWorkers.length > 0 ? yield* findWorkerAncestorTask(eventSessionID, runningWorkers) : undefined)
         if (workerTask !== undefined) {
           const decision = guardWorkloopToolCall({
             tool: event.tool,
@@ -1031,34 +1049,44 @@ export const Plugin = define({
         if (kind === undefined) return
         const now = Date.now()
         const sessionID = String(event.sessionID)
-        yield* expireApprovals(now)
-        const scope: ApprovalScope = { sessionID }
-        const approved = yield* approvalStore.findApproved(kind, scope)
-        if (approved) return
-        const existing = yield* approvalStore.findPending(kind, scope, now)
-        const result =
-          existing === undefined
-            ? yield* approvalStore.request({
-                kind,
-                action: text,
-                reason: `gated tool: ${event.tool}`,
-                sessionID,
-                now,
-              })
-            : { approval: existing, created: false }
-        if (result.created) {
+        const gate = yield* approvalStore.gate({
+          kind,
+          action: text,
+          reason: `gated tool: ${event.tool}`,
+          sessionID,
+          now,
+        })
+        if (gate.expired.length > 0) {
+          yield* changed()
+          yield* Effect.forEach(
+            gate.expired,
+            (item) =>
+              notifyBestEffort({
+                level: "warning",
+                kind: "approval.expired",
+                title: `Approval expired: ${item.kind}`,
+                body: `Approval ${item.id} expired with default=${item.defaultAction} (${item.status}).`,
+                approvalId: item.id,
+                ...(item.sessionID === undefined ? {} : { sessionID: item.sessionID }),
+              }),
+            { discard: true },
+          )
+        }
+        if (gate.allowed) return
+        if (gate.created) {
           yield* notifyBestEffort({
             level: "warning",
             kind: "approval.requested",
-            title: `Approval needed: ${kind}`,
-            body: `Tool ${event.tool} requested ${kind} approval (${result.approval.id}, default=deny). Decide with the approval tool.`,
-            approvalId: result.approval.id,
+            title: `Approval needed: ${gate.kind}`,
+            body: `Tool ${event.tool} requested ${gate.kind} approval (${gate.approvalId}, default=deny). Decide with the approval tool.`,
+            ...(gate.approvalId === undefined ? {} : { approvalId: gate.approvalId }),
             sessionID,
           })
         }
+        const expiresAt = gate.approval?.expiresAt
         return yield* Effect.fail(
           new ToolFailure({
-            message: `harness gate blocked ${event.tool}: ${kind} requires approval ${result.approval.id} (default=deny, expires=${new Date(result.approval.expiresAt).toISOString()}); use approval action=decide id=${result.approval.id} decision=approve|deny`,
+            message: `harness gate blocked ${event.tool}: ${gate.kind} requires approval ${gate.approvalId} (default=deny${expiresAt === undefined ? "" : `, expires=${new Date(expiresAt).toISOString()}`}); use approval action=decide id=${gate.approvalId} decision=approve|deny`,
           }),
         )
       }).pipe(Effect.mapError(failure)),
@@ -1190,6 +1218,8 @@ export const Plugin = define({
                   )
                   if (input.reset) {
                     yield* run(writeAutonomyState(storage, directory, initialAutonomyState()))
+                    // 工具侧 reset 也是状态写操作：emit changed 让 TUI/RPC 订阅者立即刷新，而不是等 2s 轮询。
+                    yield* changed()
                   }
                   const state = yield* run(readAutonomyState(storage, directory))
                   const heartbeat = yield* run(readHeartbeat(storage, directory))
@@ -1635,6 +1665,7 @@ export const Plugin = define({
                     })
                     .pipe(Effect.mapError(failure))
                   if (result.created) {
+                    yield* changed()
                     yield* notifyBestEffort({
                       level: "warning",
                       kind: "approval.requested",
@@ -1675,6 +1706,7 @@ export const Plugin = define({
                     })
                     .pipe(Effect.mapError(failure))
                   if (result.created) {
+                    yield* changed()
                     yield* notifyBestEffort({
                       level: "warning",
                       kind: "approval.requested",
@@ -1714,6 +1746,7 @@ export const Plugin = define({
                   const approval = yield* approvalStore
                     .decide(input.id, input.decision, input.note)
                     .pipe(Effect.mapError(failure))
+                  yield* changed()
                   yield* notifyBestEffort({
                     level: approval.status === "approved" ? "info" : "warning",
                     kind: "approval.decided",
@@ -1781,6 +1814,7 @@ export const Plugin = define({
                 case "ack": {
                   if (!input.id) return yield* Effect.fail(new ToolFailure({ message: "notify ack 需要 id" }))
                   const notification = yield* notificationStore.ack(input.id).pipe(Effect.mapError(failure))
+                  yield* changed()
                   return {
                     output: { action: input.action, notification, count: 1 },
                     content: `read ${notification.id}`,
@@ -2222,111 +2256,84 @@ export const Plugin = define({
      */
     const processRetrospectives = Effect.fnUntraced(function* () {
       const tasks = yield* store.list().pipe(Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<Task>)))
-      let projectionDirty = false
+      // 规划阶段按终态任务签名缓存：未变化的已终结任务不再重复机械脱敏/哈希与逐任务 list 查询。
+      const plan = planRetrospectivePass({
+        projectDirectory: directory,
+        tasks,
+        store: harnessDb.lessons,
+        cache: retrospectiveCache,
+      })
       let launchedModel = false
-      for (const task of tasks) {
-        if (
-          task.status !== "done" &&
-          task.status !== "blocked" &&
-          task.status !== "cancelled" &&
-          task.status !== "skipped"
-        )
+      for (const item of plan.pendingModels) {
+        if (launchedModel) continue
+        const { task, recordId, mechanical } = item
+        if (task.sessionID === undefined) {
+          harnessDb.lessons.update(recordId, { modelStatus: "failed", status: "active", at: Date.now() })
           continue
-        const mechanical = extractMechanicalLesson(task)
-        const existing = harnessDb.lessons.list({
-          projectDirectory: directory,
-          source: "task",
-          taskCode: task.code,
-          fingerprint: mechanical.fingerprint,
-          limit: 1,
-        })
-        let record = existing[0]
-        if (record !== undefined) {
-          // 已有记录：只补跑上次未发出的 pending 模型摘要；skipped/failed/done/generation 中不重复调用。
-          if (record.modelStatus !== "pending") continue
-        } else {
-          record = harnessDb.lessons.insert(
-            lessonInsertInputFromMechanical({
-              projectDirectory: directory,
-              task,
-              mechanical,
-              at: Date.now(),
-            }),
-          )
-          if (!mechanical.hasSignal) continue
         }
-        projectionDirty = true
-        if (record.modelStatus === "pending") {
-          if (launchedModel) continue
-          if (task.sessionID === undefined) {
-            harnessDb.lessons.update(record.id, { modelStatus: "failed", status: "active", at: Date.now() })
-            continue
-          }
-          // 先标 running 防重复派发；fork 失败会在 catch 中写 failed。
-          harnessDb.lessons.update(record.id, { modelStatus: "running", at: Date.now() })
-          launchedModel = true
-          const recordId = record.id
-          const mechanicalForModel = mechanical
-          const sessionID = task.sessionID as never
-          yield* Effect.forkScoped(
-            Effect.gen(function* () {
-              const generated = yield* ctx.session
-                .generate({
-                  sessionID,
-                  prompt: buildLessonPrompt(task, mechanicalForModel),
-                })
-                .pipe(
-                  Effect.timeoutOption(Duration.seconds(60)),
-                  Effect.catchCause((cause) =>
-                    Effect.logWarning("retrospective model summary failed", { code: task.code, cause }).pipe(
-                      Effect.as(undefined),
-                    ),
-                  ),
-                )
-              const text =
-                generated === undefined || Option.isNone(generated) ? undefined : generated.value.text
-              if (text === undefined) {
-                harnessDb.lessons.update(recordId, { modelStatus: "failed", status: "active", at: Date.now() })
-                yield* refreshLessons()
-                return
-              }
-              const validated = validateLessonSummary(text, mechanicalForModel)
-              if (!validated.ok) {
-                yield* Effect.logWarning("retrospective model summary rejected by validation", {
-                  code: task.code,
-                  reason: validated.error,
-                })
-                harnessDb.lessons.update(recordId, { modelStatus: "failed", status: "active", at: Date.now() })
-                yield* refreshLessons()
-                return
-              }
-              harnessDb.lessons.update(recordId, {
-                modelStatus: "done",
-                status: "active",
-                structured: validated.value,
-                title: validated.value.title,
-                summaryText: validated.value.summary,
-                guidance: validated.value.guidance,
-                tags: validated.value.tags,
-                at: Date.now(),
+        // 先标 running 防重复派发；fork 失败会在 catch 中写 failed。
+        harnessDb.lessons.update(recordId, { modelStatus: "running", at: Date.now() })
+        launchedModel = true
+        const mechanicalForModel = mechanical
+        const sessionID = task.sessionID as never
+        yield* Effect.forkScoped(
+          Effect.gen(function* () {
+            const generated = yield* ctx.session
+              .generate({
+                sessionID,
+                prompt: buildLessonPrompt(task, mechanicalForModel),
               })
-              yield* refreshLessons()
-            }).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("retrospective worker failed", { code: task.code, cause }).pipe(
-                  Effect.tap(() =>
-                    Effect.sync(() => {
-                      harnessDb.lessons.update(recordId, { modelStatus: "failed", status: "active", at: Date.now() })
-                    }),
+              .pipe(
+                Effect.timeoutOption(Duration.seconds(60)),
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("retrospective model summary failed", { code: task.code, cause }).pipe(
+                    Effect.as(undefined),
                   ),
-                  Effect.asVoid,
                 ),
+              )
+            const text =
+              generated === undefined || Option.isNone(generated) ? undefined : generated.value.text
+            if (text === undefined) {
+              harnessDb.lessons.update(recordId, { modelStatus: "failed", status: "active", at: Date.now() })
+              yield* refreshLessons()
+              return
+            }
+            const validated = validateLessonSummary(text, mechanicalForModel)
+            if (!validated.ok) {
+              yield* Effect.logWarning("retrospective model summary rejected by validation", {
+                code: task.code,
+                reason: validated.error,
+              })
+              harnessDb.lessons.update(recordId, { modelStatus: "failed", status: "active", at: Date.now() })
+              yield* refreshLessons()
+              return
+            }
+            harnessDb.lessons.update(recordId, {
+              modelStatus: "done",
+              status: "active",
+              structured: validated.value,
+              title: validated.value.title,
+              summaryText: validated.value.summary,
+              guidance: validated.value.guidance,
+              tags: validated.value.tags,
+              at: Date.now(),
+            })
+            yield* refreshLessons()
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("retrospective worker failed", { code: task.code, cause }).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    harnessDb.lessons.update(recordId, { modelStatus: "failed", status: "active", at: Date.now() })
+                  }),
+                ),
+                Effect.asVoid,
               ),
             ),
-          )
-        }
+          ),
+        )
       }
-      if (projectionDirty) yield* refreshLessons()
+      if (plan.projectionDirty) yield* refreshLessons()
     })
 
     const resumePrompt = (task: Task, reason: string) =>
@@ -2396,28 +2403,55 @@ export const Plugin = define({
           const tasks = reconciled.tasks
           const running = tasks.filter((task) => task.status === "running")
           if (control.effective === "stopped") {
-            let stoppedCount = 0
+            let requeuedCount = 0
+            const failures: string[] = []
             for (const task of running) {
+              if (!loopLease.verify(Date.now())) return
               const sessionID = task.sessionID
-              yield* store
+              const requeued = yield* store
                 .requeueTask(task, { nextAutoAt: Date.now(), now: Date.now() })
-                .pipe(Effect.catchCause(() => Effect.void))
-              if (sessionID !== undefined) {
-                yield* ctx.session
-                  .interrupt({ sessionID: sessionID as never, resume: false })
-                  .pipe(Effect.timeoutOption(WORKER_CONTROL_TIMEOUT), Effect.catchCause(() => Effect.void))
+                .pipe(Effect.result)
+              if (Result.isSuccess(requeued)) requeuedCount += 1
+              else {
+                failures.push(`${task.code}: requeue failed: ${errorText(requeued.failure)}`)
+                yield* Effect.logWarning("workloop stop requeue failed", {
+                  code: task.code,
+                  cause: requeued.failure,
+                })
               }
-              stoppedCount += 1
+              if (sessionID !== undefined) {
+                const interrupted = yield* ctx.session
+                  .interrupt({ sessionID: sessionID as never, resume: false })
+                  .pipe(Effect.timeoutOption(WORKER_CONTROL_TIMEOUT), Effect.result)
+                if (Result.isFailure(interrupted)) {
+                  failures.push(`${task.code}: interrupt failed: ${errorText(interrupted.failure)}`)
+                  yield* Effect.logWarning("workloop stop interrupt failed", {
+                    code: task.code,
+                    cause: interrupted.failure,
+                  })
+                } else if (Option.isNone(interrupted.success)) {
+                  failures.push(`${task.code}: interrupt timeout`)
+                  yield* Effect.logWarning("workloop stop interrupt timed out", { code: task.code })
+                }
+              }
             }
-            if (stoppedCount > 0) {
+            if (requeuedCount > 0) {
               yield* Effect.logInfo("workloop stopped: running workers interrupted and requeued", {
-                count: stoppedCount,
+                count: requeuedCount,
               })
               yield* notifyBestEffort({
                 level: "warning",
                 kind: "workloop.stopped",
                 title: "Workloop stopped",
-                body: `Workloop 已停止：中断 ${stoppedCount} 个运行中 worker 并退回 pending，等待用户恢复。`,
+                body: `Workloop 已停止：中断 ${requeuedCount} 个运行中 worker 并退回 pending，等待用户恢复。`,
+              })
+            }
+            if (failures.length > 0) {
+              yield* notifyBestEffort({
+                level: "error",
+                kind: "workloop.stopped_failed",
+                title: "Workloop stop partially failed",
+                body: `Workloop 已停止，但 ${failures.length} 项处理失败（成功退回 ${requeuedCount} 个）：${failures.join("; ")}`,
               })
             }
             return
@@ -2542,7 +2576,8 @@ export const Plugin = define({
           const recent = yield* ctx.session
             .list({ directory, parentID: null, order: "desc", limit: 20, archived: false })
             .pipe(
-              Effect.map((page) => page.data),
+              Effect.timeoutOption(WORKER_CONTROL_TIMEOUT),
+              Effect.map((result) => (Option.isSome(result) ? result.value.data : [])),
               Effect.catchCause(() => Effect.succeed([])),
             )
           // 取宿主当前可用模型，用于在“工作区已开通 OpenCode Go”时避免继承 free 模型
@@ -2550,7 +2585,8 @@ export const Plugin = define({
           const availableModels = yield* ctx.model
             .list()
             .pipe(
-              Effect.map((result) => result.data),
+              Effect.timeoutOption(WORKER_CONTROL_TIMEOUT),
+              Effect.map((result) => (Option.isSome(result) ? result.value.data : [])),
               Effect.catchCause(() => Effect.succeed([])),
             )
           const modelRef = resolveTaskModel(task.model, recent, { available: availableModels })
@@ -2562,11 +2598,16 @@ export const Plugin = define({
               ...(modelRef === undefined ? {} : { model: Model.Ref.parse(modelRef) }),
             })
             .pipe(
-              Effect.map((session) => ({ ok: true as const, session })),
-              Effect.catchCause((cause) => Effect.succeed({ ok: false as const, cause })),
+              Effect.timeoutOption(WORKER_CONTROL_TIMEOUT),
+              Effect.map((result) =>
+                Option.isSome(result)
+                  ? { ok: true as const, session: result.value }
+                  : { ok: false as const, cause: "session create timeout" },
+              ),
+              Effect.catchCause((cause) => Effect.succeed({ ok: false as const, cause: Cause.pretty(cause) })),
             )
           if (!created.ok) {
-            yield* failTask(task, `session create failed: ${Cause.pretty(created.cause)}`)
+            yield* failTask(task, `session create failed: ${created.cause}`)
             return
           }
           yield* Effect.logInfo("harness workloop task dispatched", {
@@ -2589,9 +2630,23 @@ export const Plugin = define({
             workerPhase: "running",
             lastProbeAt: Date.now(),
           })
-          yield* ctx.session.prompt({ sessionID: created.session.id, text: dispatchPrompt }).pipe(
-            Effect.catchCause((cause) => failTask(withSession, `prompt failed: ${Cause.pretty(cause)}`).pipe(Effect.asVoid)),
-          )
+          // 派发 prompt 与恢复/中断一样必须有硬超时：宿主 prompt RPC 卡住时不能让 tick fiber
+          // 永久停在锁内，超时后按可重试失败处理（failTask 走有界退避/阻塞）。
+          const promptResult = yield* ctx.session
+            .prompt({ sessionID: created.session.id, text: dispatchPrompt })
+            .pipe(
+              Effect.as({ ok: true as const }),
+              Effect.timeoutOption(WORKER_CONTROL_TIMEOUT),
+              Effect.map((result) =>
+                Option.isSome(result)
+                  ? result.value
+                  : ({ ok: false as const, cause: "dispatch prompt timeout" }),
+              ),
+              Effect.catchCause((cause) => Effect.succeed({ ok: false as const, cause: Cause.pretty(cause) })),
+            )
+          if (!promptResult.ok) {
+            yield* failTask(withSession, `prompt failed: ${promptResult.cause}`)
+          }
         }),
       ).pipe(Effect.catchCause((cause) => Effect.logWarning("harness workloop tick failed", { cause })))
       let heartbeatVerdict: string = control.effective === "enabled" ? "tick" : control.effective
@@ -2709,6 +2764,8 @@ export const Plugin = define({
         ...(autonomyState.lastCheckAt === undefined ? {} : { lastCheckAt: autonomyState.lastCheckAt }),
         ...(autonomyState.lastCheckExit === undefined ? {} : { lastCheckExit: autonomyState.lastCheckExit }),
         ...(autonomyState.suspendedAt === undefined ? {} : { suspendedAt: autonomyState.suspendedAt }),
+        ...(autonomyState.suspendedReason === undefined ? {} : { suspendedReason: autonomyState.suspendedReason }),
+        ...(autonomyState.stateCorrupt === true ? { stateCorrupt: true } : {}),
       }).pipe(Effect.catchCause((cause) => Effect.logWarning("workloop heartbeat write failed", { cause })))
     })
 
@@ -2727,10 +2784,7 @@ export const Plugin = define({
           Effect.gen(function* () {
             // 事件回调同样受 fence 约束：只有当前租约持有者可以结算/阻塞任务。
             if (!loopLease.verify(Date.now())) return
-            const tasks = yield* store.list()
-            const task = tasks.find(
-              (item) => item.status === "running" && item.sessionID === event.data.sessionID,
-            )
+            const task = yield* store.findRunningTaskBySession(event.data.sessionID)
             if (!task) return
             if (event.type === "session.execution.succeeded") return yield* settle(task)
             if (event.type === "session.execution.failed" && event.data.error !== undefined)
@@ -2784,7 +2838,11 @@ export const Plugin = define({
 
     yield* Effect.gen(function* () {
       while (true) {
-        yield* tick()
+        // 单拍异常/defect 只记日志并继续下一拍，绝不让一次未预期错误永久终止整个 tick 循环
+        //（否则心跳、租约续期、恢复探测全部停止）。
+        yield* tick().pipe(
+          Effect.catchCause((cause) => Effect.logError("harness workloop tick loop failure", { cause })),
+        )
         yield* Effect.sleep(TICK)
       }
     }).pipe(Effect.forkScoped({ startImmediately: true }))

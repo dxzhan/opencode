@@ -12,6 +12,8 @@
  *   shell/execute 类工具只要命令文本提及受保护配置名即拒绝（无法可靠静态解析任意脚本，取 fail-closed）。
  * - 子会话：`execute.before` 通过父会话链把 worker 派生出的子 agent 也映射回 worker 任务（见 workerTaskForSession），
  *   避免子会话绕过自批审批与配置保护。
+ * - 控制面：worker 只被允许 `workloop add` 追加后续任务与只读查询；`retry`/`cancel` 与
+ *   `autonomy reset` 属人类/主会话控制动作，避免 worker 解除 SAFE/暂停或绕过人工重排。
  * - 待完善点：接入任务级 allowed_paths / human_stop 结构化校验后，可把 guard 扩展为完整范围门禁。
  */
 export interface WorkerGuardTask {
@@ -221,6 +223,20 @@ export function guardWorkloopToolCall(input: {
       allowed: false,
       code: "E_WORKER_SELF_APPROVAL",
       reason: `workloop worker ${input.task.code} cannot decide approvals; a non-worker session must approve or deny`,
+    }
+  }
+
+  // 规则 1b：workloop 控制面动作只允许人类/主会话；worker 可 add 后续任务（任务合同明确允许），
+  // 但不得 retry/cancel 他人任务或 reset 自主状态（否则可绕过 SAFE/suspended/人工重排闸门）。
+  if (input.tool === "workloop") {
+    const action = typeof payload.action === "string" ? payload.action.trim() : ""
+    const resetRequested = payload.reset !== undefined && payload.reset !== false
+    if (action === "cancel" || action === "retry" || (action === "autonomy" && resetRequested)) {
+      return {
+        allowed: false,
+        code: "E_WORKER_PERMISSION",
+        reason: `workloop worker ${input.task.code} cannot ${action === "autonomy" ? "reset autonomy state" : `${action} tasks`}; ask the human/main session instead`,
+      }
     }
   }
 

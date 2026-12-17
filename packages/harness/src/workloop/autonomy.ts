@@ -317,6 +317,13 @@ const AutonomyStateSchema = Schema.Struct({
   /** 人工在 TUI/RPC 显式暂停自主补货；与自动 suspended/safeMode 分离，resume 时一并清除。 */
   manualPaused: Schema.optionalKey(Schema.Boolean),
   manualPausedAt: Schema.optionalKey(Schema.Finite),
+  /**
+   * 持久化运行态损坏/不可解码/读取失败时置 true：按安全侧暂停自动补货，不静默回初始态继续跑。
+   * 保留到用户显式 resume/reset（或写回修复后的安全态），供视图/观测暴露，避免伪装“从未暂停”。
+   */
+  stateCorrupt: Schema.optionalKey(Schema.Boolean),
+  /** 损坏恢复告警只发一次，避免每拍重复通知；resume/reset 清除。 */
+  stateCorruptNotified: Schema.optionalKey(Schema.Boolean),
 })
 export interface AutonomyState extends Schema.Schema.Type<typeof AutonomyStateSchema> {}
 
@@ -333,12 +340,29 @@ export function resumeAutonomyState(state: AutonomyState): AutonomyState {
   const next = { ...resetEmptyState(state) } as Record<string, unknown>
   delete next.manualPaused
   delete next.manualPausedAt
+  delete next.stateCorrupt
+  delete next.stateCorruptNotified
   return next as unknown as AutonomyState
 }
 
 const decodeState = Schema.decodeUnknownOption(Schema.fromJsonString(AutonomyStateSchema))
 
 export const initialAutonomyState = (): AutonomyState => ({ schemaVersion: 1, noCandidateTicks: 0 })
+
+/**
+ * 损坏运行态的安全侧表示：不伪装成 initial（否则会清掉 manualPaused/suspendedAt/safeMode 与计数，
+ * 让自主补货在损坏后突然恢复运行）。保留 `stateCorrupt` 供 view/heartbeat 暴露，suspendedAt 不伪造
+ * 具体时间；replenish 会按 suspended 处理并写回合法的安全态说明，直到用户显式 resume/reset。
+ */
+export function corruptAutonomyState(
+  reason = "持久化自主运行态损坏或不可解码，已按安全侧暂停",
+): AutonomyState {
+  return {
+    ...initialAutonomyState(),
+    stateCorrupt: true,
+    suspendedReason: reason,
+  }
+}
 
 export function autonomyStateKey(directory: string): string {
   return `harness/workloop/${encodeURIComponent(directory)}/autonomy/state`
@@ -350,9 +374,13 @@ export function readAutonomyState(
 ): Effect.Effect<AutonomyState> {
   return storage.get(autonomyStateKey(directory)).pipe(
     Effect.map((value) => {
-      if (typeof value !== "string") return initialAutonomyState()
+      if (value === undefined) return initialAutonomyState()
+      if (typeof value !== "string")
+        return corruptAutonomyState("持久化自主运行态不是合法 JSON 字符串，已按安全侧暂停")
       const decoded = decodeState(value)
-      return decoded._tag === "Some" ? decoded.value : initialAutonomyState()
+      return decoded._tag === "Some"
+        ? decoded.value
+        : corruptAutonomyState("持久化自主运行态无法通过 schema 校验，已按安全侧暂停")
     }),
   )
 }
@@ -390,6 +418,9 @@ const HeartbeatSchema = Schema.Struct({
   lastCheckAt: Schema.optionalKey(Schema.Finite),
   lastCheckExit: Schema.optionalKey(Schema.Finite),
   suspendedAt: Schema.optionalKey(Schema.Finite),
+  suspendedReason: Schema.optionalKey(Schema.String),
+  /** 持久化自主运行态损坏时的安全暂停标记；让 view/heartbeat 对外可区分损坏挂起与自动挂起。 */
+  stateCorrupt: Schema.optionalKey(Schema.Boolean),
 })
 export interface WorkloopHeartbeat extends Schema.Schema.Type<typeof HeartbeatSchema> {}
 
@@ -962,6 +993,14 @@ function normalizeState(
 ): { state: AutonomyState; changed: boolean } {
   const fingerprint = configFingerprint(config)
   if (state.configFingerprint === fingerprint) return { state, changed: false }
+  // 损坏态的安全暂停不能被配置指纹变化自动清除（clearSuspension 会清掉 suspendedReason/safeMode）；
+  // 只补指纹使其可落盘为合法记录，恢复必须由用户显式 resume/reset 触发。
+  if (state.stateCorrupt === true) {
+    return {
+      state: { ...state, configFingerprint: fingerprint, noCandidateTicks: 0 },
+      changed: true,
+    }
+  }
   const base = clearSuspension(state)
   return {
     state: {
@@ -1005,6 +1044,163 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
   const runner = options.runCheck ?? runShellCheck
   const { storage, store, directory, dataDirectory, lock } = options
   const fenced = () => options.fence !== undefined && !options.fence()
+  const fencedResult = (created: readonly Task[] = []): ReplenishResult => ({
+    status: "fenced",
+    created,
+    state: initialAutonomyState(),
+    notices: [],
+  })
+
+  /**
+   * 损坏运行态处理（两段锁共用）：安全侧 suspended、不跑 check/不建任务；首次发现写回合法的安全态
+   * 并返回一次性告警，之后保持 suspended 直到用户显式 resume/reset，避免配置变更或进程重启自动解除。
+   */
+  const handleCorrupt = (normalized: { readonly state: AutonomyState; readonly changed: boolean }) =>
+    Effect.gen(function* () {
+      const state = normalized.state
+      if (state.stateCorrupt !== true) return undefined
+      const firstNotice = state.stateCorruptNotified !== true
+      const next: AutonomyState = firstNotice ? { ...state, stateCorruptNotified: true } : state
+      if (normalized.changed || firstNotice) {
+        if (fenced()) return fencedResult()
+        yield* writeAutonomyState(storage, directory, next)
+      }
+      const result: ReplenishResult = {
+        status: "suspended",
+        created: [],
+        state: next,
+        notices: firstNotice
+          ? [
+              {
+                level: "warning",
+                kind: "workloop.autonomy_state_corrupt",
+                title: "Workloop autonomy state corrupt; safe-paused",
+                body: `自主运行态损坏/不可读，已按安全侧暂停自动补货（${state.suspendedReason ?? "corrupt state"}）；执行 autonomy resume/reset 可显式恢复。`,
+              },
+            ]
+          : [],
+      }
+      return result
+    })
+
+  const commit = (input: {
+    readonly config: AutonomyConfig
+    readonly normalized: { readonly state: AutonomyState; readonly changed: boolean }
+    readonly tasks: Task[]
+    readonly check: CheckResult | undefined
+    readonly now: number
+  }) =>
+    Effect.gen(function* () {
+      const { config, normalized, tasks, check, now } = input
+      // 第二段锁内仍可能在读配置/任务期间被新实例接管：进入任何写入前再校验一次 fence，
+      // 被接管则绝不建任务/覆盖自主状态（不能只在锁入口检查一次）。
+      if (fenced()) return fencedResult()
+      let state = normalized.state
+      const notices: AutonomyNotice[] = []
+      const checkFailed = check !== undefined && (check.timedOut || check.exitCode !== 0)
+      if (check !== undefined) {
+        const failures = check.timedOut
+          ? ["check-timeout"]
+          : check.exitCode === 0
+            ? []
+            : parseCheckFailures(check.output).map((failure) => failure.name)
+        state = {
+          ...state,
+          lastCheckAt: now,
+          lastCheckExit: check.exitCode,
+          lastCheckFailures: failures,
+        }
+        const drafts = planCheckDrafts(config, tasks, check, { directory, now })
+        const created: Task[] = []
+        for (const draft of drafts) {
+          if (fenced()) return fencedResult(created)
+          const task = yield* store.add(draft)
+          tasks.push(task)
+          created.push(task)
+        }
+        if (created.length > 0) {
+          state = resetEmptyState(state)
+          if (fenced()) return fencedResult(created)
+          yield* writeAutonomyState(storage, directory, state)
+          for (const task of created) {
+            notices.push({
+              level: "info",
+              kind: "workloop.auto_task",
+              title: `Workloop auto task: ${task.code}`,
+              body: `${task.code} (${task.title}) 由门禁检查失败自动补货：${task.origin ?? "check"}`,
+              taskCode: task.code,
+            })
+          }
+          return { status: "created_check" as const, created, state, notices }
+        }
+      }
+      if (!checkFailed) {
+        const decision = nextSelfDraft(config, tasks, {
+          directory,
+          now,
+          safeMode: state.safeMode === true,
+        })
+        if (decision.kind === "task") {
+          if (fenced()) return fencedResult()
+          const task = yield* store.add(decision.draft)
+          state = {
+            ...resetEmptyState(state),
+            lastAutoAt: now,
+            lastAutoCode: task.code,
+            lastFocus: decision.focus,
+          }
+          if (fenced()) return fencedResult([task])
+          yield* writeAutonomyState(storage, directory, state)
+          const notice: AutonomyNotice = {
+            level: "info",
+            kind: "workloop.auto_task",
+            title: `Workloop auto task: ${task.code}`,
+            body: `${task.code} (${task.title}) 由自主迭代聚焦 ${decision.focus} 自动补货。`,
+            taskCode: task.code,
+          }
+          return { status: "created_self" as const, created: [task], state, notices: [notice] }
+        }
+        if (decision.kind === "cooldown") {
+          if (normalized.changed || check !== undefined) {
+            if (fenced()) return fencedResult()
+            yield* writeAutonomyState(storage, directory, state)
+          }
+          return emptyResult("cooldown", state)
+        }
+        if (decision.kind === "rate_limited") {
+          const escalated = escalateNoCandidate(
+            state,
+            config,
+            now,
+            `达到每日自动任务上限 ${config.dailyTaskLimit}`,
+          )
+          if (fenced()) return fencedResult()
+          yield* writeAutonomyState(storage, directory, escalated.state)
+          const status =
+            escalated.state.suspendedAt !== undefined
+              ? ("suspended" as const)
+              : escalated.state.safeMode === true
+                ? ("safe_mode" as const)
+                : ("rate_limited" as const)
+          return { status, created: [], state: escalated.state, notices: escalated.notices }
+        }
+      }
+      const reason = checkFailed
+        ? "check 失败但未产出新候选"
+        : state.safeMode === true
+          ? "SAFE 模式暂停自我迭代补货"
+          : "check 通过且 self_improve 未产出或未启用"
+      const escalated = escalateNoCandidate(state, config, now, reason)
+      if (fenced()) return fencedResult()
+      yield* writeAutonomyState(storage, directory, escalated.state)
+      const status =
+        escalated.state.suspendedAt !== undefined
+          ? ("suspended" as const)
+          : escalated.state.safeMode === true
+            ? ("safe_mode" as const)
+            : ("no_candidates" as const)
+      return { status, created: [], state: escalated.state, notices: escalated.notices }
+    })
 
   return Effect.gen(function* () {
     const initial = yield* lock.withPermit(
@@ -1015,6 +1211,8 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
         const now = clock()
         const rawState = yield* readAutonomyState(storage, directory)
         const normalized = normalizeState(rawState, config)
+        const corrupt = yield* handleCorrupt(normalized)
+        if (corrupt !== undefined) return { kind: "return" as const, result: corrupt }
         if (config.status !== "active") {
           if (normalized.changed) yield* writeAutonomyState(storage, directory, normalized.state)
           return { kind: "return" as const, result: emptyResult(config.status, normalized.state) }
@@ -1039,11 +1237,12 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
           }
           return { kind: "return" as const, result: emptyResult("busy", reset) }
         }
-        return {
-          kind: "go" as const,
-          config,
-          due: checkDue(config, normalized.state, now),
+        // check 未到期时不存在锁外异步窗口：直接在同一段锁内规划/写入，避免第二次全量 store.list 与状态重读。
+        if (!checkDue(config, normalized.state, now)) {
+          const result = yield* commit({ config, normalized, tasks, check: undefined, now })
+          return { kind: "return" as const, result }
         }
+        return { kind: "go" as const, config, due: true }
       }),
     )
     if (initial.kind === "return") return initial.result
@@ -1069,7 +1268,9 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
         const now = clock()
         const rawState = yield* readAutonomyState(storage, directory)
         const normalized = normalizeState(rawState, config)
-        let state = normalized.state
+        const corrupt = yield* handleCorrupt(normalized)
+        if (corrupt !== undefined) return corrupt
+        const state = normalized.state
         if (config.status !== "active") {
           if (normalized.changed) yield* writeAutonomyState(storage, directory, state)
           return emptyResult(config.status, state)
@@ -1089,101 +1290,7 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
           if (normalized.changed || reset !== state) yield* writeAutonomyState(storage, directory, reset)
           return emptyResult("busy", reset)
         }
-        const notices: AutonomyNotice[] = []
-        const checkFailed = check !== undefined && (check.timedOut || check.exitCode !== 0)
-        if (check !== undefined) {
-          const failures = check.timedOut
-            ? ["check-timeout"]
-            : check.exitCode === 0
-              ? []
-              : parseCheckFailures(check.output).map((failure) => failure.name)
-          state = {
-            ...state,
-            lastCheckAt: now,
-            lastCheckExit: check.exitCode,
-            lastCheckFailures: failures,
-          }
-          const drafts = planCheckDrafts(config, tasks, check, { directory, now })
-          const created: Task[] = []
-          for (const draft of drafts) {
-            const task = yield* store.add(draft)
-            tasks.push(task)
-            created.push(task)
-          }
-          if (created.length > 0) {
-            state = resetEmptyState(state)
-            yield* writeAutonomyState(storage, directory, state)
-            for (const task of created) {
-              notices.push({
-                level: "info",
-                kind: "workloop.auto_task",
-                title: `Workloop auto task: ${task.code}`,
-                body: `${task.code} (${task.title}) 由门禁检查失败自动补货：${task.origin ?? "check"}`,
-                taskCode: task.code,
-              })
-            }
-            return { status: "created_check" as const, created, state, notices }
-          }
-        }
-        if (!checkFailed) {
-          const decision = nextSelfDraft(config, tasks, {
-            directory,
-            now,
-            safeMode: state.safeMode === true,
-          })
-          if (decision.kind === "task") {
-            const task = yield* store.add(decision.draft)
-            state = {
-              ...resetEmptyState(state),
-              lastAutoAt: now,
-              lastAutoCode: task.code,
-              lastFocus: decision.focus,
-            }
-            yield* writeAutonomyState(storage, directory, state)
-            const notice: AutonomyNotice = {
-              level: "info",
-              kind: "workloop.auto_task",
-              title: `Workloop auto task: ${task.code}`,
-              body: `${task.code} (${task.title}) 由自主迭代聚焦 ${decision.focus} 自动补货。`,
-              taskCode: task.code,
-            }
-            return { status: "created_self" as const, created: [task], state, notices: [notice] }
-          }
-          if (decision.kind === "cooldown") {
-            if (normalized.changed || check !== undefined) yield* writeAutonomyState(storage, directory, state)
-            return emptyResult("cooldown", state)
-          }
-          if (decision.kind === "rate_limited") {
-            const escalated = escalateNoCandidate(
-              state,
-              config,
-              now,
-              `达到每日自动任务上限 ${config.dailyTaskLimit}`,
-            )
-            yield* writeAutonomyState(storage, directory, escalated.state)
-            const status =
-              escalated.state.suspendedAt !== undefined
-                ? ("suspended" as const)
-                : escalated.state.safeMode === true
-                  ? ("safe_mode" as const)
-                  : ("rate_limited" as const)
-            return { status, created: [], state: escalated.state, notices: escalated.notices }
-          }
-        }
-        const reason = checkFailed
-          ? "check 失败但未产出新候选"
-          : state.safeMode === true
-            ? "SAFE 模式暂停自我迭代补货"
-            : "check 通过且 self_improve 未产出或未启用"
-        const escalated = escalateNoCandidate(state, config, now, reason)
-        yield* writeAutonomyState(storage, directory, escalated.state)
-        const status =
-          escalated.state.suspendedAt !== undefined
-            ? ("suspended" as const)
-            : escalated.state.safeMode === true
-              ? ("safe_mode" as const)
-              : ("no_candidates" as const)
-        return { status, created: [], state: escalated.state, notices: escalated.notices }
+        return yield* commit({ config, normalized, tasks, check, now })
       }),
     )
   })

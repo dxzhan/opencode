@@ -7,6 +7,7 @@ import { Effect, Schema, Semaphore } from "effect"
 import { memoryLayout } from "../src/memory.js"
 import {
   autonomyConfigPath,
+  autonomyStateKey,
   initialAutonomyState,
   loadAutonomyConfig,
   nextSelfDraft,
@@ -353,6 +354,46 @@ describe("native autonomy replenish loop", () => {
     }
   })
 
+  test("第二段锁入口通过后租约被接管时仍拒绝写入（fence 在 commit 写入前再次校验）", async () => {
+    const env = await setup(
+      configSource({
+        check_command: '"true"',
+        check_interval_ms: "60000",
+        focus_cycle: '["correctness"]',
+        self_improve: "true",
+      }),
+    )
+    try {
+      let checks = 0
+      const runner: CheckRunner = async () => {
+        checks += 1
+        return { exitCode: 0, output: "ok", timedOut: false }
+      }
+      const sentinel = { ...initialAutonomyState(), noCandidateTicks: 1 }
+      await run(writeAutonomyState(env.storage, env.work, sentinel))
+      let calls = 0
+      const lostBeforeCommit = await env.replenish({
+        now: 1_000,
+        runCheck: runner,
+        fence: () => {
+          calls += 1
+          return calls <= 2
+        },
+      })
+      expect(lostBeforeCommit).toEqual({
+        status: "fenced",
+        created: [],
+        state: initialAutonomyState(),
+        notices: [],
+      })
+      expect(checks).toBe(1)
+      expect(await run(env.store.list())).toEqual([])
+      expect(await run(readAutonomyState(env.storage, env.work))).toEqual(sentinel)
+    } finally {
+      await env.cleanup()
+    }
+  })
+
   test("repairs failing gates first and deduplicates same failure", async () => {
     const env = await setup(configSource({ check_command: '"false"', self_improve: "true" }))
     try {
@@ -593,6 +634,63 @@ describe("native autonomy replenish loop", () => {
       })
     } finally {
       await gateEnv.cleanup()
+    }
+  })
+
+  test("corrupt persisted state stays safe-paused with one warning, is repaired, survives config change until explicit resume", async () => {
+    const env = await setup(configSource({ check_command: '"true"', check_interval_ms: "60000" }))
+    try {
+      // 非 JSON 字符串与 schema 非法都按损坏态读取，不静默伪装成 initial（否则会丢掉暂停/挂起并继续跑）。
+      await run(env.storage.set(autonomyStateKey(env.work), "{not-json"))
+      const corrupt = await run(readAutonomyState(env.storage, env.work))
+      expect(corrupt).toMatchObject({
+        stateCorrupt: true,
+        suspendedReason: expect.stringContaining("安全侧暂停"),
+      })
+      expect(corrupt.manualPaused).toBeUndefined()
+      expect(corrupt.suspendedAt).toBeUndefined()
+
+      let checks = 0
+      const passing: CheckRunner = async () => {
+        checks += 1
+        return { exitCode: 0, output: "ok", timedOut: false }
+      }
+      const first = await env.replenish({ now: 1_000, runCheck: passing })
+      expect(first.status).toBe("suspended")
+      expect(first.created).toEqual([])
+      expect(checks).toBe(0)
+      expect(first.state).toMatchObject({ stateCorrupt: true, stateCorruptNotified: true })
+      expect(first.notices).toEqual([
+        expect.objectContaining({ kind: "workloop.autonomy_state_corrupt", level: "warning" }),
+      ])
+      expect(await run(env.store.list())).toEqual([])
+      // 首拍已把安全态写回为合法 JSON，后续保持 suspended 且不重复告警/不跑 check。
+      const repaired = await run(env.storage.get(autonomyStateKey(env.work)))
+      expect(typeof repaired).toBe("string")
+      const second = await env.replenish({ now: 2_000, runCheck: passing })
+      expect(second.status).toBe("suspended")
+      expect(second.notices).toEqual([])
+      expect(checks).toBe(0)
+
+      // 配置指纹变化也不能自动解除损坏态安全暂停（clearSuspension 不得清掉 stateCorrupt 暂停）。
+      await writeAnchor(
+        env.data,
+        env.work,
+        configSource({ check_command: '"true"', check_interval_ms: "30000" }),
+      )
+      const afterConfigChange = await env.replenish({ now: 3_000, runCheck: passing })
+      expect(afterConfigChange.status).toBe("suspended")
+      expect(afterConfigChange.notices).toEqual([])
+      expect(checks).toBe(0)
+
+      // 只有用户显式 resume 才清除损坏标记并恢复正常补货。
+      const current = await run(readAutonomyState(env.storage, env.work))
+      await run(writeAutonomyState(env.storage, env.work, resumeAutonomyState(current)))
+      const resumed = await env.replenish({ now: 4_000, runCheck: passing })
+      expect(resumed.status).toBe("created_self")
+      expect(checks).toBe(1)
+    } finally {
+      await env.cleanup()
     }
   })
 

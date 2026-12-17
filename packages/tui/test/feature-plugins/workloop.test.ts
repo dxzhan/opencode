@@ -269,6 +269,29 @@ describe("workloop TUI formatting", () => {
       tone: "error",
       reason: "连续 3 拍无候选",
     })
+    // 损坏态安全暂停在 TUI 必须可区分：不能只显示普通 suspended，且原因可读。
+    expect(
+      autonomySummary({
+        ...snapshot.autonomy,
+        state: {
+          schemaVersion: 1,
+          noCandidateTicks: 0,
+          stateCorrupt: true,
+          stateCorruptNotified: true,
+          suspendedReason: "持久化自主运行态无法通过 schema 校验，已按安全侧暂停",
+        },
+        heartbeat: {
+          ...snapshot.autonomy.heartbeat,
+          stateCorrupt: true,
+          suspendedReason: "持久化自主运行态无法通过 schema 校验，已按安全侧暂停",
+        },
+      }),
+    ).toEqual({
+      status: "suspended",
+      label: "suspended (state corrupt)",
+      tone: "error",
+      reason: "持久化自主运行态无法通过 schema 校验，已按安全侧暂停",
+    })
     expect(heartbeatLabel(snapshot.autonomy, 70_000)).toBe("tick #7 · 1m 09s ago · STALE")
     expect(unreadNotifications(snapshot).map((item) => item.id)).toEqual(["n1"])
     expect(pendingApprovals(snapshot).map((item) => item.id)).toEqual(["a1"])

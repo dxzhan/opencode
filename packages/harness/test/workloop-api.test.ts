@@ -197,4 +197,52 @@ describe("native workloop TUI projection", () => {
       pendingApprovals: [{ id: "a1", kind: "git_push" }],
     })
   })
+
+  test("projection schema keeps corrupt autonomy markers through RPC output encoding", async () => {
+    const snapshot = {
+      directory: "/project",
+      generatedAt: 3_000,
+      stats: { pending: 0, running: 0, done: 0, blocked: 0, cancelled: 0, skipped: 0 },
+      tasks: [],
+      autonomy: {
+        configured: true,
+        status: "suspended",
+        state: {
+          schemaVersion: 1 as const,
+          noCandidateTicks: 0,
+          stateCorrupt: true,
+          stateCorruptNotified: true,
+          suspendedReason: "持久化自主运行态无法通过 schema 校验，已按安全侧暂停",
+        },
+        heartbeat: {
+          schemaVersion: 1 as const,
+          at: 2_500,
+          tick: 1,
+          ready: 0,
+          pending: 0,
+          running: 0,
+          done: 0,
+          blocked: 0,
+          cancelled: 0,
+          verdict: "suspended",
+          suspendedReason: "持久化自主运行态无法通过 schema 校验，已按安全侧暂停",
+          stateCorrupt: true,
+        },
+      },
+    }
+    // 与真实 RPC 输出相同的 Standard Schema 路径：之前 schema 缺字段会被静默裁剪，TUI 看不到损坏标记。
+    const output = Definition.methods.snapshot.output
+    if (!("~standard" in output)) throw new Error("snapshot output must be a Standard Schema")
+    const validated = await output["~standard"].validate(snapshot)
+    expect(validated.issues).toBeUndefined()
+    const value = (validated as { value: WorkloopSnapshot }).value
+    expect(value.autonomy?.state).toMatchObject({
+      stateCorrupt: true,
+      stateCorruptNotified: true,
+    })
+    expect(value.autonomy?.heartbeat).toMatchObject({
+      stateCorrupt: true,
+      suspendedReason: "持久化自主运行态无法通过 schema 校验，已按安全侧暂停",
+    })
+  })
 })

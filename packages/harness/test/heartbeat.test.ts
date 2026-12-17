@@ -59,6 +59,8 @@ describe("native workloop heartbeat", () => {
           phase: "tick",
           lastCheckAt: 9_500,
           lastCheckExit: 0,
+          suspendedReason: "持久化自主运行态无法通过 schema 校验，已按安全侧暂停",
+          stateCorrupt: true,
         }
         await run(writeHeartbeat(db.storage, "/project", heartbeat))
         expect(await run(readHeartbeat(db.storage, "/project"))).toEqual(heartbeat)
@@ -147,6 +149,26 @@ describe("native workloop heartbeat", () => {
     const missing = collectObservation({ directory: "/project", tasks: [], approvals: [], now: 13_000 })
     expect(missing.heartbeat).toBeUndefined()
     expect(renderObservationMarkdown(missing)).toContain("心跳：不可得")
+
+    // 损坏自主运行态的安全暂停标记必须透传到观测与报告，不能伪装成普通 suspended。
+    const corrupt = collectObservation({
+      directory: "/project",
+      tasks: [],
+      approvals: [],
+      heartbeat: {
+        ...heartbeat,
+        verdict: "suspended",
+        suspendedReason: "持久化自主运行态无法通过 schema 校验，已按安全侧暂停",
+        stateCorrupt: true,
+      },
+      now: 13_000,
+    })
+    expect(corrupt.heartbeat).toMatchObject({
+      verdict: "suspended",
+      stateCorrupt: true,
+      suspendedReason: "持久化自主运行态无法通过 schema 校验，已按安全侧暂停",
+    })
+    expect(renderObservationMarkdown(corrupt)).toContain("stateCorrupt=true")
   })
 
   test("external heartbeat gate is read-only and exits 0 fresh, 1 stale/missing, 2 unavailable without guessing", async () => {

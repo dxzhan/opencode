@@ -39,6 +39,7 @@ export interface ObservationTask {
   readonly probeFailures?: number
   readonly recoveryAttempts?: number
   readonly stalledSince?: number
+  readonly recoveryInterruptAt?: number
 }
 
 export interface ObservationApproval {
@@ -78,6 +79,8 @@ export interface ObservationHeartbeat {
   readonly lastCheckAt?: number
   readonly lastCheckExit?: number
   readonly suspendedAt?: number
+  readonly suspendedReason?: string
+  readonly stateCorrupt?: boolean
 }
 
 export interface ObservationReport {
@@ -153,6 +156,7 @@ export function collectObservation(input: ObserveInput): ObservationReport {
       ...(task.probeFailures === undefined ? {} : { probeFailures: task.probeFailures }),
       ...(task.recoveryAttempts === undefined ? {} : { recoveryAttempts: task.recoveryAttempts }),
       ...(task.stalledSince === undefined ? {} : { stalledSince: task.stalledSince }),
+      ...(task.recoveryInterruptAt === undefined ? {} : { recoveryInterruptAt: task.recoveryInterruptAt }),
     }
   })
   const approvals: ObservationApproval[] = input.approvals
@@ -208,6 +212,10 @@ export function collectObservation(input: ObserveInput): ObservationReport {
           ...(input.heartbeat.lastCheckAt === undefined ? {} : { lastCheckAt: input.heartbeat.lastCheckAt }),
           ...(input.heartbeat.lastCheckExit === undefined ? {} : { lastCheckExit: input.heartbeat.lastCheckExit }),
           ...(input.heartbeat.suspendedAt === undefined ? {} : { suspendedAt: input.heartbeat.suspendedAt }),
+          ...(input.heartbeat.suspendedReason === undefined
+            ? {}
+            : { suspendedReason: input.heartbeat.suspendedReason }),
+          ...(input.heartbeat.stateCorrupt === true ? { stateCorrupt: true } : {}),
         }
   return {
     generatedAt: now,
@@ -239,7 +247,7 @@ export function renderObservationMarkdown(report: ObservationReport): string {
     ...(report.heartbeat === undefined
       ? ["心跳：不可得（尚无 tick 记录）", ""]
       : [
-          `心跳：at=${iso(report.heartbeat.at)} age=${report.heartbeat.ageMs}ms tick=${report.heartbeat.tick} verdict=${report.heartbeat.verdict} phase=${report.heartbeat.phase ?? "-"} owner=${report.heartbeat.owner ?? "-"} epoch=${report.heartbeat.epoch ?? "-"}`,
+          `心跳：at=${iso(report.heartbeat.at)} age=${report.heartbeat.ageMs}ms tick=${report.heartbeat.tick} verdict=${report.heartbeat.verdict} phase=${report.heartbeat.phase ?? "-"} owner=${report.heartbeat.owner ?? "-"} epoch=${report.heartbeat.epoch ?? "-"}${report.heartbeat.stateCorrupt === true ? " stateCorrupt=true" : ""}`,
           `心跳计数：ready=${report.heartbeat.ready} pending=${report.heartbeat.pending} running=${report.heartbeat.running} done=${report.heartbeat.done} blocked=${report.heartbeat.blocked} cancelled=${report.heartbeat.cancelled} skipped=${report.heartbeat.skipped}`,
           "",
         ]),

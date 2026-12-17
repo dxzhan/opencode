@@ -319,11 +319,11 @@ export async function promoteGlobalLessons(input: {
     list.push(lesson)
     groups.set(lesson.fingerprint, list)
   }
+  const existingGlobal = new Set(input.store.sourceFingerprints("global"))
   const promoted: string[] = []
   for (const [fingerprint, group] of groups) {
     if (group.length < threshold) continue
-    const existing = input.store.list({ source: "global", fingerprint, limit: 1 })
-    if (existing.length > 0) continue
+    if (existingGlobal.has(fingerprint)) continue
     const tags = [...new Set(group.flatMap((item) => item.tags))].sort()
     const guidance = group
       .map((item) => item.guidance ?? item.summary)
@@ -373,6 +373,7 @@ export async function promoteGlobalLessons(input: {
     ].join("\n")
     await mkdir(globalLessonsDirectory(input.globalHome), { recursive: true })
     await writeFile(target, rendered, "utf8")
+    existingGlobal.add(fingerprint)
     promoted.push(fingerprint)
   }
   return { promoted }
@@ -408,6 +409,7 @@ export function selectLessonsForTask(input: {
   const maxChars = Math.max(200, input.maxChars ?? LESSON_PROMPT_MAX_CHARS)
   if (max === 0) return { lessons: [], text: "", ids: [] }
   const keywords = taskKeywords(input.task)
+  const keywordList = [...keywords]
   const dependsOn = new Set(input.task.dependsOn)
   const candidates = [
     ...input.store.list({ source: "task", projectDirectory: input.projectDirectory, limit: 300 }),
@@ -423,14 +425,14 @@ export function selectLessonsForTask(input: {
     }
     const tagMatches = lesson.tags.filter((tag) => {
       const normalized = tag.toLowerCase()
-      return keywords.has(normalized) || [...keywords].some((word) => normalized.includes(word) || word.includes(normalized))
+      return keywords.has(normalized) || keywordList.some((word) => normalized.includes(word) || word.includes(normalized))
     })
     if (tagMatches.length > 0) {
       score += tagMatches.length * 2
       reasons.push(`tag:${tagMatches.slice(0, 2).join(",")}`)
     }
     const haystack = `${lesson.title} ${lesson.summary} ${lesson.guidance ?? ""}`.toLowerCase()
-    const keywordHits = [...keywords].filter((word) => haystack.includes(word)).slice(0, 3)
+    const keywordHits = keywordList.filter((word) => haystack.includes(word)).slice(0, 3)
     score += keywordHits.length
     if (keywordHits.length > 0) reasons.push(`text:${keywordHits.slice(0, 2).join(",")}`)
     if (lesson.source === "global") score += 1
@@ -516,4 +518,112 @@ export function lessonInsertInputFromMechanical(input: {
     evidenceRefs: mechanical.evidenceRefs,
     at,
   }
+}
+
+/**
+ * 终态复盘扫描的记忆表：task.id -> 已验证 lesson 记录非 pending 的任务签名。
+ * 只在 lesson 记录已终结（skipped/done/failed/running）时写入；pending 任务每拍仍需重查以推进模型摘要，
+ * 因此不会被错误缓存。键集合每拍按当前终态任务裁剪，避免已删除/重开任务在内存中无界增长。
+ */
+export type RetrospectiveCache = Map<string, string>
+
+/**
+ * 任务签名覆盖 extractMechanicalLesson / lessonInsertInputFromMechanical 读取的全部字段：
+ * 任一字段变化（重试、证据变化、阻塞原因变化）都会 cache miss 并重新核对/建记录；
+ * 任务未变化时整拍跳过机械提取（含脱敏与 sha256）和逐任务 SQL 查询。
+ */
+export function retrospectiveTaskSignature(task: Task): string {
+  const evidence = task.evidence ?? []
+  return JSON.stringify([
+    task.id,
+    task.code,
+    task.status,
+    task.attempts,
+    task.maxAttempts,
+    task.infraFailures ?? 0,
+    task.recoveryAttempts ?? 0,
+    task.blockedKind ?? null,
+    task.blockedReason ?? null,
+    task.startedAt ?? null,
+    task.finishedAt ?? null,
+    task.updatedAt,
+    task.revision ?? 0,
+    evidence.map((item) => [item.stage, item.attempt, item.verdict, item.exitCode]),
+  ])
+}
+
+export interface RetrospectivePendingModel {
+  readonly task: Task
+  readonly recordId: number
+  readonly mechanical: MechanicalLesson
+}
+
+export interface RetrospectivePassResult {
+  readonly projectionDirty: boolean
+  readonly pendingModels: ReadonlyArray<RetrospectivePendingModel>
+}
+
+/**
+ * 每拍终态复盘规划（同步 DB 操作，模型摘要 fork 由调用方执行）：
+ * - 未变化的已终结任务直接命中 cache，不再 extract + 逐任务 list（旧实现每拍 O(终态任务数) 次查询/脱敏/哈希）；
+ * - 新任务/签名变化仍按既有逻辑查重、插入 skipped 或 candidate；
+ * - 只把 modelStatus=pending 的记录交给调用方（保持每拍最多发起一条模型摘要的既有边界）。
+ */
+export function planRetrospectivePass(input: {
+  readonly projectDirectory: string
+  readonly tasks: ReadonlyArray<Task>
+  readonly store: Pick<HarnessLessonStore, "list" | "insert">
+  readonly cache: RetrospectiveCache
+  readonly now?: number
+}): RetrospectivePassResult {
+  const pendingModels: RetrospectivePendingModel[] = []
+  const terminalIds = new Set<string>()
+  let projectionDirty = false
+  for (const task of input.tasks) {
+    if (
+      task.status !== "done" &&
+      task.status !== "blocked" &&
+      task.status !== "cancelled" &&
+      task.status !== "skipped"
+    )
+      continue
+    terminalIds.add(task.id)
+    const signature = retrospectiveTaskSignature(task)
+    if (input.cache.get(task.id) === signature) continue
+    const mechanical = extractMechanicalLesson(task)
+    const existing = input.store.list({
+      projectDirectory: input.projectDirectory,
+      source: "task",
+      taskCode: task.code,
+      fingerprint: mechanical.fingerprint,
+      limit: 1,
+    })
+    let record = existing[0]
+    if (record !== undefined) {
+      // 已有记录：只补跑上次未发出的 pending 模型摘要；skipped/failed/done/generation 中不重复调用。
+      if (record.modelStatus !== "pending") {
+        input.cache.set(task.id, signature)
+        continue
+      }
+    } else {
+      record = input.store.insert(
+        lessonInsertInputFromMechanical({
+          projectDirectory: input.projectDirectory,
+          task,
+          mechanical,
+          at: input.now ?? Date.now(),
+        }),
+      )
+      if (!mechanical.hasSignal) {
+        input.cache.set(task.id, signature)
+        continue
+      }
+    }
+    projectionDirty = true
+    if (record.modelStatus === "pending") pendingModels.push({ task, recordId: record.id, mechanical })
+  }
+  for (const id of input.cache.keys()) {
+    if (!terminalIds.has(id)) input.cache.delete(id)
+  }
+  return { projectionDirty, pendingModels }
 }

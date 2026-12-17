@@ -322,6 +322,8 @@ export interface HarnessLessonStore {
     readonly taskCode?: string
     readonly limit?: number
   }) => LessonRecord[]
+  /** 已提升全局教训的指纹集合：一次查询替代按组逐条 list 查询，避免 N+1。 */
+  readonly sourceFingerprints: (source: "task" | "global") => ReadonlySet<string>
   readonly markInjected: (ids: ReadonlyArray<number>, at?: number) => number
   readonly prune: (options?: { readonly now?: number; readonly terminalRetentionMs?: number; readonly keepCount?: number }) => number
 }
@@ -1026,11 +1028,13 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
             limit + 1,
           ) as unknown as ScanRow[]
           const page = rows.slice(0, limit)
-          const entries = page.flatMap((row) => {
+          const entries = page.map((row) => {
             try {
-              return [{ key: row.key, value: JSON.parse(row.value) as Schema.Json }]
+              return { key: row.key, value: JSON.parse(row.value) as Schema.Json }
             } catch {
-              return []
+              // 底层行本身不是合法 JSON（损坏/外部写入）：保留 key 与原始文本而不是静默丢弃，
+              // 让调用方（如 workloop.reconcile）能显式暴露 invalidKeys 并告警，而不是变成不存在的键。
+              return { key: row.key, value: row.value }
             }
           })
           const next = rows.length > limit ? page.at(-1)?.key : undefined
@@ -1645,6 +1649,13 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
           )
           .all(...params, limit) as ReadonlyArray<Record<string, unknown>>
         return rows.map((row) => lessonFromRow(row))
+      }),
+    sourceFingerprints: (source) =>
+      withRecovery((current) => {
+        const rows = current.db
+          .prepare("SELECT DISTINCT fingerprint FROM harness_lesson WHERE source = ?")
+          .all(source) as ReadonlyArray<Record<string, unknown>>
+        return new Set(rows.map((row) => String(row.fingerprint)))
       }),
     markInjected: (ids, at = Date.now()) =>
       withRecovery((current) => {
