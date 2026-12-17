@@ -29,7 +29,7 @@ import { redactSecrets, redactUnknown } from "./redact.js"
  *   * reconcile/scan 使用 JSON 解析，坏 JSON 值会被跳过（不猜测修复），audit 时需关注解码统计。
  */
 // harness.db 自有 schema 版本：每次结构性变更必须递增，并在 migrate() 中提供从旧版本迁移的前置备份与校验。
-export const HARNESS_DB_SCHEMA_VERSION = 3
+export const HARNESS_DB_SCHEMA_VERSION = 4
 export const DEFAULT_BACKUP_INTERVAL_MS = 6 * 60 * 60 * 1000
 export const DEFAULT_BACKUP_KEEP_COUNT = 14
 export const DEFAULT_BACKUP_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
@@ -245,6 +245,87 @@ export interface ServicePruneResult {
   readonly total: number
 }
 
+/** 经验教训结构化记录（harness.db 为唯一真源，Markdown 只是可重建投影）。 */
+export type LessonStatus = "skipped" | "candidate" | "active" | "promoted" | "rejected"
+export type LessonModelStatus = "skipped" | "pending" | "running" | "done" | "failed"
+export interface LessonSummary {
+  readonly title: string
+  readonly summary: string
+  readonly guidance: string
+  readonly tags: ReadonlyArray<string>
+}
+export interface LessonRecord {
+  readonly id: number
+  readonly projectDirectory: string
+  readonly source: "task" | "global"
+  readonly taskCode?: string
+  readonly taskId?: string
+  readonly fingerprint: string
+  readonly status: LessonStatus
+  readonly modelStatus: LessonModelStatus
+  readonly signals: ReadonlyArray<string>
+  readonly mechanical: Record<string, unknown>
+  readonly structured?: LessonSummary
+  readonly title: string
+  readonly summary: string
+  readonly guidance?: string
+  readonly tags: ReadonlyArray<string>
+  readonly evidenceRefs: ReadonlyArray<string>
+  readonly projectionHash?: string
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly promotedAt?: number
+  readonly injectedCount: number
+  readonly lastInjectedAt?: number
+}
+export interface LessonInsertInput {
+  readonly projectDirectory: string
+  readonly source: "task" | "global"
+  readonly taskCode?: string
+  readonly taskId?: string
+  readonly fingerprint: string
+  readonly status: LessonStatus
+  readonly modelStatus: LessonModelStatus
+  readonly signals: ReadonlyArray<string>
+  readonly mechanical: Record<string, unknown>
+  readonly structured?: LessonSummary
+  readonly title: string
+  readonly summaryText: string
+  readonly guidance?: string
+  readonly tags: ReadonlyArray<string>
+  readonly evidenceRefs: ReadonlyArray<string>
+  readonly at?: number
+}
+export interface LessonPatch {
+  readonly status?: LessonStatus
+  readonly modelStatus?: LessonModelStatus
+  readonly structured?: LessonSummary
+  readonly title?: string
+  readonly summaryText?: string
+  readonly guidance?: string
+  readonly tags?: ReadonlyArray<string>
+  readonly projectionHash?: string
+  readonly promotedAt?: number
+  readonly injectedCount?: number
+  readonly lastInjectedAt?: number
+  readonly at?: number
+}
+export interface HarnessLessonStore {
+  readonly insert: (input: LessonInsertInput) => LessonRecord
+  readonly update: (id: number, patch: LessonPatch) => LessonRecord | undefined
+  readonly get: (id: number) => LessonRecord | undefined
+  readonly list: (options?: {
+    readonly projectDirectory?: string
+    readonly source?: "task" | "global"
+    readonly status?: LessonStatus
+    readonly fingerprint?: string
+    readonly taskCode?: string
+    readonly limit?: number
+  }) => LessonRecord[]
+  readonly markInjected: (ids: ReadonlyArray<number>, at?: number) => number
+  readonly prune: (options?: { readonly now?: number; readonly terminalRetentionMs?: number; readonly keepCount?: number }) => number
+}
+
 /**
  * workloop service 观测/审计/采样存储接口（独立 harness.db 自有表，不改官方数据库）。
  * 供独立 workloop-service 子进程通过同一 harness.db 连接读写；所有 JSON 列解码失败视为缺失，不猜测修复。
@@ -280,6 +361,7 @@ export interface HarnessDb {
   readonly storage: StorageDomain
   readonly leases: HarnessLeases
   readonly service: HarnessServiceStore
+  readonly lessons: HarnessLessonStore
   readonly version: number
   readonly close: () => void
   readonly backup: (now?: number) => HarnessBackupResult
@@ -451,6 +533,41 @@ function migrate(db: DatabaseSync): void {
         );
         CREATE INDEX IF NOT EXISTS idx_harness_service_metric_project_name_at
           ON harness_service_metric (project_directory, name, at DESC, id DESC);
+      `)
+    }
+    if (current < 4) {
+      // v4 新增任务终态经验教训表：harness.db 为唯一真源；Markdown/全局候选只是可重建投影。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS harness_lesson (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_directory TEXT NOT NULL,
+          source TEXT NOT NULL,
+          task_code TEXT NOT NULL DEFAULT '',
+          task_id TEXT,
+          fingerprint TEXT NOT NULL,
+          status TEXT NOT NULL,
+          model_status TEXT NOT NULL,
+          signals_json TEXT NOT NULL,
+          mechanical_json TEXT NOT NULL,
+          summary_json TEXT,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          guidance TEXT,
+          tags_json TEXT NOT NULL,
+          evidence_refs_json TEXT NOT NULL,
+          projection_hash TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          promoted_at INTEGER,
+          injected_count INTEGER NOT NULL DEFAULT 0,
+          last_injected_at INTEGER
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_harness_lesson_task_fingerprint
+          ON harness_lesson (project_directory, source, task_code, fingerprint);
+        CREATE INDEX IF NOT EXISTS idx_harness_lesson_project_updated
+          ON harness_lesson (project_directory, updated_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_harness_lesson_fingerprint
+          ON harness_lesson (source, fingerprint);
       `)
     }
     db.exec(`PRAGMA user_version = ${HARNESS_DB_SCHEMA_VERSION}`)
@@ -1302,6 +1419,264 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
       }),
   }
 
+  const lessonFromRow = (row: Record<string, unknown>): LessonRecord => {
+    const parseStringArray = (value: unknown): string[] => {
+      if (typeof value !== "string") return []
+      try {
+        const parsed = JSON.parse(value)
+        return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : []
+      } catch {
+        return []
+      }
+    }
+    const parseObject = (value: unknown): Record<string, unknown> => {
+      if (typeof value !== "string") return {}
+      try {
+        const parsed = JSON.parse(value)
+        return isRecord(parsed) ? parsed : {}
+      } catch {
+        return {}
+      }
+    }
+    const parseSummary = (value: unknown): LessonSummary | undefined => {
+      if (typeof value !== "string") return undefined
+      try {
+        const parsed = JSON.parse(value)
+        if (!isRecord(parsed)) return undefined
+        if (
+          typeof parsed.title !== "string" ||
+          typeof parsed.summary !== "string" ||
+          typeof parsed.guidance !== "string" ||
+          !Array.isArray(parsed.tags)
+        )
+          return undefined
+        return {
+          title: parsed.title,
+          summary: parsed.summary,
+          guidance: parsed.guidance,
+          tags: parsed.tags.filter((item): item is string => typeof item === "string"),
+        }
+      } catch {
+        return undefined
+      }
+    }
+    return {
+      id: Number(row.id),
+      projectDirectory: String(row.project_directory),
+      source: row.source === "global" ? "global" : "task",
+      ...(typeof row.task_code === "string" && row.task_code !== "" ? { taskCode: row.task_code } : {}),
+      ...(typeof row.task_id === "string" && row.task_id !== "" ? { taskId: row.task_id } : {}),
+      fingerprint: String(row.fingerprint),
+      status: String(row.status) as LessonStatus,
+      modelStatus: String(row.model_status) as LessonModelStatus,
+      signals: parseStringArray(row.signals_json),
+      mechanical: parseObject(row.mechanical_json),
+      ...(parseSummary(row.summary_json) === undefined ? {} : { structured: parseSummary(row.summary_json)! }),
+      title: String(row.title),
+      summary: String(row.summary),
+      ...(typeof row.guidance === "string" ? { guidance: row.guidance } : {}),
+      tags: parseStringArray(row.tags_json),
+      evidenceRefs: parseStringArray(row.evidence_refs_json),
+      ...(typeof row.projection_hash === "string" ? { projectionHash: row.projection_hash } : {}),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      ...(typeof row.promoted_at === "number" ? { promotedAt: row.promoted_at } : {}),
+      injectedCount: Number(row.injected_count ?? 0),
+      ...(typeof row.last_injected_at === "number" ? { lastInjectedAt: row.last_injected_at } : {}),
+    }
+  }
+
+  const lessons: HarnessLessonStore = {
+    insert: (input) =>
+      withRecovery((current) => {
+        const at = input.at ?? Date.now()
+        const title = redactSecrets(input.title)
+        const summaryText = redactSecrets(input.summaryText)
+        const guidance = input.guidance === undefined ? null : redactSecrets(input.guidance)
+        const signals = input.signals.map((item) => redactSecrets(item))
+        const tags = [...new Set(input.tags.map((item) => redactSecrets(item).trim()).filter(Boolean))]
+        const evidenceRefs = input.evidenceRefs.map((item) => redactSecrets(item))
+        const mechanical = redactUnknown(input.mechanical)
+        const summary = input.structured === undefined ? null : redactUnknown(input.structured)
+        const result = current.db
+          .prepare(
+            `INSERT INTO harness_lesson (
+              project_directory, source, task_code, task_id, fingerprint, status, model_status,
+              signals_json, mechanical_json, summary_json, title, summary, guidance, tags_json,
+              evidence_refs_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(project_directory, source, task_code, fingerprint) DO NOTHING`,
+          )
+          .run(
+            input.projectDirectory,
+            input.source,
+            input.taskCode ?? "",
+            input.taskId ?? null,
+            input.fingerprint,
+            input.status,
+            input.modelStatus,
+            JSON.stringify(signals),
+            JSON.stringify(mechanical),
+            summary === null ? null : JSON.stringify(summary),
+            title,
+            summaryText,
+            guidance,
+            JSON.stringify(tags),
+            JSON.stringify(evidenceRefs),
+            at,
+            at,
+          )
+        const existing = current.db
+          .prepare(
+            `SELECT * FROM harness_lesson
+             WHERE project_directory = ? AND source = ? AND task_code = ? AND fingerprint = ?`,
+          )
+          .get(input.projectDirectory, input.source, input.taskCode ?? "", input.fingerprint) as
+          | Record<string, unknown>
+          | undefined
+        if (existing !== undefined) return lessonFromRow(existing)
+        const created = current.db
+          .prepare("SELECT * FROM harness_lesson WHERE id = ?")
+          .get(Number(result.lastInsertRowid)) as Record<string, unknown>
+        return lessonFromRow(created)
+      }),
+    update: (id, patch) =>
+      withRecovery((current) => {
+        const existing = current.db.prepare("SELECT * FROM harness_lesson WHERE id = ?").get(id) as
+          | Record<string, unknown>
+          | undefined
+        if (existing === undefined) return undefined
+        const at = patch.at ?? Date.now()
+        const existingSummaryJson =
+          typeof existing.summary_json === "string" ? existing.summary_json : null
+        const existingGuidance = typeof existing.guidance === "string" ? existing.guidance : null
+        const existingProjectionHash =
+          typeof existing.projection_hash === "string" ? existing.projection_hash : null
+        const existingPromotedAt = typeof existing.promoted_at === "number" ? existing.promoted_at : null
+        const existingLastInjectedAt =
+          typeof existing.last_injected_at === "number" ? existing.last_injected_at : null
+        const next = {
+          status: String(patch.status ?? existing.status),
+          modelStatus: String(patch.modelStatus ?? existing.model_status),
+          summaryJson:
+            patch.structured === undefined
+              ? existingSummaryJson
+              : JSON.stringify(redactUnknown(patch.structured)),
+          title: patch.title === undefined ? String(existing.title) : redactSecrets(patch.title),
+          summary: patch.summaryText === undefined ? String(existing.summary) : redactSecrets(patch.summaryText),
+          guidance: patch.guidance === undefined ? existingGuidance : redactSecrets(patch.guidance),
+          tagsJson:
+            patch.tags === undefined
+              ? String(existing.tags_json)
+              : JSON.stringify([
+                  ...new Set(patch.tags.map((item) => redactSecrets(item).trim()).filter(Boolean)),
+                ]),
+          projectionHash: patch.projectionHash ?? existingProjectionHash,
+          promotedAt: patch.promotedAt ?? existingPromotedAt,
+          injectedCount: patch.injectedCount ?? Number(existing.injected_count ?? 0),
+          lastInjectedAt: patch.lastInjectedAt ?? existingLastInjectedAt,
+          updatedAt: at,
+        }
+        current.db
+          .prepare(
+            `UPDATE harness_lesson SET
+              status = ?, model_status = ?, summary_json = ?, title = ?, summary = ?, guidance = ?,
+              tags_json = ?, projection_hash = ?, promoted_at = ?, injected_count = ?, last_injected_at = ?,
+              updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            next.status,
+            next.modelStatus,
+            next.summaryJson,
+            next.title,
+            next.summary,
+            next.guidance,
+            next.tagsJson,
+            next.projectionHash,
+            next.promotedAt,
+            next.injectedCount,
+            next.lastInjectedAt,
+            next.updatedAt,
+            id,
+          )
+        const updated = current.db.prepare("SELECT * FROM harness_lesson WHERE id = ?").get(id) as Record<
+          string,
+          unknown
+        >
+        return lessonFromRow(updated)
+      }),
+    get: (id) =>
+      withRecovery((current) => {
+        const row = current.db.prepare("SELECT * FROM harness_lesson WHERE id = ?").get(id) as
+          | Record<string, unknown>
+          | undefined
+        return row === undefined ? undefined : lessonFromRow(row)
+      }),
+    list: (options = {}) =>
+      withRecovery((current) => {
+        const clauses: string[] = []
+        const params: Array<string | number> = []
+        if (options.projectDirectory !== undefined) {
+          clauses.push("project_directory = ?")
+          params.push(options.projectDirectory)
+        }
+        if (options.source !== undefined) {
+          clauses.push("source = ?")
+          params.push(options.source)
+        }
+        if (options.status !== undefined) {
+          clauses.push("status = ?")
+          params.push(options.status)
+        }
+        if (options.fingerprint !== undefined) {
+          clauses.push("fingerprint = ?")
+          params.push(options.fingerprint)
+        }
+        if (options.taskCode !== undefined) {
+          clauses.push("task_code = ?")
+          params.push(options.taskCode)
+        }
+        const limit = Math.max(1, Math.min(1_000, Math.floor(options.limit ?? 200)))
+        const rows = current.db
+          .prepare(
+            `SELECT * FROM harness_lesson${clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : ""}
+             ORDER BY updated_at DESC, id DESC LIMIT ?`,
+          )
+          .all(...params, limit) as ReadonlyArray<Record<string, unknown>>
+        return rows.map((row) => lessonFromRow(row))
+      }),
+    markInjected: (ids, at = Date.now()) =>
+      withRecovery((current) => {
+        let changed = 0
+        const statement = current.db.prepare(
+          "UPDATE harness_lesson SET injected_count = injected_count + 1, last_injected_at = ?, updated_at = ? WHERE id = ?",
+        )
+        for (const id of ids) changed += Number(statement.run(at, at, id).changes)
+        return changed
+      }),
+    prune: (options = {}) =>
+      withRecovery((current) => {
+        const now = options.now ?? Date.now()
+        const retention = options.terminalRetentionMs ?? 180 * 24 * 60 * 60 * 1000
+        const cutoff = now - retention
+        const keep = Math.max(0, Math.floor(options.keepCount ?? 5_000))
+        const result = current.db
+          .prepare("DELETE FROM harness_lesson WHERE status IN ('skipped','rejected') AND updated_at < ?")
+          .run(cutoff)
+        let removed = Number(result.changes)
+        if (keep > 0) {
+          const extra = current.db
+            .prepare(
+              "DELETE FROM harness_lesson WHERE id IN (SELECT id FROM harness_lesson ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?)",
+            )
+            .run(keep)
+          removed += Number(extra.changes)
+        }
+        return removed
+      }),
+  }
+
   const initialCleanup = cleanup()
   if (initialCleanup.total > 0) {
     record({
@@ -1318,6 +1693,7 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
     storage,
     leases,
     service,
+    lessons,
     version: HARNESS_DB_SCHEMA_VERSION,
     close: () => {
       if (closed) return

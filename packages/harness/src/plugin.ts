@@ -25,6 +25,16 @@ import {
 } from "./approval.js"
 import { maintainHarnessDb, openHarnessDbAt } from "./db.js"
 import { listHarnessDocs, readHarnessDoc } from "./docs.js"
+import {
+  buildLessonPrompt,
+  extractMechanicalLesson,
+  lessonInsertInputFromMechanical,
+  mergeTaskBriefWithLessons,
+  promoteGlobalLessons,
+  selectLessonsForTask,
+  validateLessonSummary,
+  writeLessonsProjection,
+} from "./lessons.js"
 import { readWorkloopConfig, writeWorkloopConfig, type WorkloopConfigFile } from "./service/config-store.js"
 import {
   listEvaluationReports,
@@ -70,7 +80,7 @@ import { DEFAULT_WORKER_LEASE_MS, leaseDeadline } from "./workloop/lease.js"
 import { createLoopLeaseController } from "./workloop/loop-lease.js"
 import { decideWorkerMonitor, type WorkerMonitorNotice, type WorkerProbe } from "./workloop/monitor.js"
 import { resolveTaskModel, WORKLOOP_SESSION_SOURCE } from "./workloop/model-select.js"
-import { loadPipeline, runTaskStages } from "./workloop/pipeline.js"
+import { loadPipeline, runTaskStagesAsync } from "./workloop/pipeline.js"
 import { Task, type StageEvidence } from "./workloop/model.js"
 import { projectSnapshot, projectTaskDetail, taskStats } from "./workloop/projection.js"
 import { Definition } from "./workloop/api.js"
@@ -100,7 +110,7 @@ import { createWorkloopStore, selectReadyTasks, type WorkloopStore } from "./wor
  *   * 每个 running worker 都经 monitor 状态机探测（10s 硬超时），超时先同会话续作，再重派新 session；
  *   * 心跳/phase/owner/epoch 写入 harness.db，供外部只读门禁与 observe/TUI 审计。
  * - 坑点/边界：
- *   * `runTaskStages` 仍是 spawnSync，阶段执行期间会阻塞事件循环（见 pipeline.ts 文件头待完善点）；
+ *   * pipeline 生产路径使用 runTaskStagesAsync（异步子进程/异步日志），阶段期间不阻塞事件循环；
  *   * `ctx.tool.hook` 仅覆盖工具调用层，不覆盖 pipeline 子进程自身命令；pipeline.toml 是高信任配置，
  *     由人工/审批/worker guard 共同保护；
  *   * 插件按 Location 实例化，多个目录共享同一个 harness.db（按目录 key 隔离），不要假设单项目全局单例；
@@ -1989,15 +1999,15 @@ export const Plugin = define({
     /**
      * 任务结算：只有 pipeline 阶段全部 pass 才写 done；失败交给 failTask 做有界重试/阻塞。
      * 结算前后都校验 loop lease fence，防止假死恢复的旧实例覆盖新实例的任务状态。
-     * 坑点：runTaskStages 同步执行，长阶段会阻塞本插件事件循环（见 pipeline.ts 待完善点）。
+     * 使用异步 pipeline：子进程等待与日志写入期间不阻塞事件循环。
      */
     const settle = (task: Task) =>
       Effect.gen(function* () {
-        const result = yield* Effect.sync(() => {
+        const result = yield* Effect.promise(async () => {
           try {
             return {
               ok: true as const,
-              value: runTaskStages(task, { projectRoot: directory, dataDirectory: global.data }),
+              value: await runTaskStagesAsync(task, { projectRoot: directory, dataDirectory: global.data }),
             }
           } catch (error) {
             return { ok: false as const, message: error instanceof Error ? error.message : String(error) }
@@ -2039,7 +2049,7 @@ export const Plugin = define({
     /**
      * 长耗时步骤（例如 autonomy check）期间同步续租并刷新心跳的脉冲函数。
      * 审计要点：它只在明确知道在等待异步子进程/检查时调用，不会在 tick 卡死时自行续命；
-     * 若事件循环被同步阻塞（如 spawnSync 管线），脉冲不会触发，租约到期后可被新实例接管。
+     * 若事件循环被同步阻塞（如长同步操作），脉冲不会触发，租约到期后可被新实例接管。
      */
     const pulseLoopProgress = (phase: string) => {
       const now = Date.now()
@@ -2088,6 +2098,154 @@ export const Plugin = define({
         taskCode: task.code,
         ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }),
       })
+
+    /**
+     * 经验教训投影刷新：把 harness.db 中的项目教训确定性重写为
+     * `.../harness/experience/lessons.md`，并在同 fingerprint 达阈值时提升全局候选。
+     * 失败只记日志，不影响任务状态机；Markdown 始终是 DB 的只读投影。
+     */
+    const refreshLessons = Effect.fnUntraced(function* () {
+      const records = harnessDb.lessons.list({ projectDirectory: directory, source: "task", limit: 500 })
+      yield* Effect.tryPromise({
+        try: () =>
+          writeLessonsProjection({
+            dataDirectory: global.data,
+            projectDirectory: directory,
+            lessons: records,
+            now: Date.now(),
+          }),
+        catch: (cause) => cause,
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("lesson projection write failed", { cause }).pipe(Effect.asVoid),
+        ),
+      )
+      yield* Effect.tryPromise({
+        try: () => promoteGlobalLessons({ store: harnessDb.lessons, globalHome: globalHarness, now: Date.now() }),
+        catch: (cause) => cause,
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("global lesson promotion failed", { cause }).pipe(Effect.asVoid),
+        ),
+      )
+    })
+
+    /**
+     * 每任务终态复盘扫描（由 tick 节拍触发，幂等）：
+     * - 仅处理 done/blocked/cancelled/skipped；先机械事实提取并落 harness.db（true source）；
+     * - 无信号直接记 skipped，不调用模型；
+     * - 有信号创建 candidate 并 fork 异步模型摘要（不阻塞 tick、不影响任务结论），
+     *   通过双校验后升级为 active 并刷新 Markdown 投影；失败保留机械摘要 modelStatus=failed。
+     * - 每拍最多新建/发起一条模型摘要，避免终态爆发时打满模型/额度。
+     */
+    const processRetrospectives = Effect.fnUntraced(function* () {
+      const tasks = yield* store.list().pipe(Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<Task>)))
+      let projectionDirty = false
+      let launchedModel = false
+      for (const task of tasks) {
+        if (
+          task.status !== "done" &&
+          task.status !== "blocked" &&
+          task.status !== "cancelled" &&
+          task.status !== "skipped"
+        )
+          continue
+        const mechanical = extractMechanicalLesson(task)
+        const existing = harnessDb.lessons.list({
+          projectDirectory: directory,
+          source: "task",
+          taskCode: task.code,
+          fingerprint: mechanical.fingerprint,
+          limit: 1,
+        })
+        let record = existing[0]
+        if (record !== undefined) {
+          // 已有记录：只补跑上次未发出的 pending 模型摘要；skipped/failed/done/generation 中不重复调用。
+          if (record.modelStatus !== "pending") continue
+        } else {
+          record = harnessDb.lessons.insert(
+            lessonInsertInputFromMechanical({
+              projectDirectory: directory,
+              task,
+              mechanical,
+              at: Date.now(),
+            }),
+          )
+          if (!mechanical.hasSignal) continue
+        }
+        projectionDirty = true
+        if (record.modelStatus === "pending") {
+          if (launchedModel) continue
+          if (task.sessionID === undefined) {
+            harnessDb.lessons.update(record.id, { modelStatus: "failed", status: "active", at: Date.now() })
+            continue
+          }
+          // 先标 running 防重复派发；fork 失败会在 catch 中写 failed。
+          harnessDb.lessons.update(record.id, { modelStatus: "running", at: Date.now() })
+          launchedModel = true
+          const recordId = record.id
+          const mechanicalForModel = mechanical
+          const sessionID = task.sessionID as never
+          yield* Effect.forkScoped(
+            Effect.gen(function* () {
+              const generated = yield* ctx.session
+                .generate({
+                  sessionID,
+                  prompt: buildLessonPrompt(task, mechanicalForModel),
+                })
+                .pipe(
+                  Effect.timeoutOption(Duration.seconds(60)),
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning("retrospective model summary failed", { code: task.code, cause }).pipe(
+                      Effect.as(undefined),
+                    ),
+                  ),
+                )
+              const text =
+                generated === undefined || Option.isNone(generated) ? undefined : generated.value.text
+              if (text === undefined) {
+                harnessDb.lessons.update(recordId, { modelStatus: "failed", status: "active", at: Date.now() })
+                yield* refreshLessons()
+                return
+              }
+              const validated = validateLessonSummary(text, mechanicalForModel)
+              if (!validated.ok) {
+                yield* Effect.logWarning("retrospective model summary rejected by validation", {
+                  code: task.code,
+                  reason: validated.error,
+                })
+                harnessDb.lessons.update(recordId, { modelStatus: "failed", status: "active", at: Date.now() })
+                yield* refreshLessons()
+                return
+              }
+              harnessDb.lessons.update(recordId, {
+                modelStatus: "done",
+                status: "active",
+                structured: validated.value,
+                title: validated.value.title,
+                summaryText: validated.value.summary,
+                guidance: validated.value.guidance,
+                tags: validated.value.tags,
+                at: Date.now(),
+              })
+              yield* refreshLessons()
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("retrospective worker failed", { code: task.code, cause }).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      harnessDb.lessons.update(recordId, { modelStatus: "failed", status: "active", at: Date.now() })
+                    }),
+                  ),
+                  Effect.asVoid,
+                ),
+              ),
+            ),
+          )
+        }
+      }
+      if (projectionDirty) yield* refreshLessons()
+    })
 
     const resumePrompt = (task: Task, reason: string) =>
       [
@@ -2300,16 +2458,32 @@ export const Plugin = define({
             explicitModel: task.model ?? null,
             sessionID: String(created.session.id),
           })
+          const lessonSelection = selectLessonsForTask({
+            store: harnessDb.lessons,
+            projectDirectory: directory,
+            task,
+          })
+          if (lessonSelection.ids.length > 0) {
+            harnessDb.lessons.markInjected(lessonSelection.ids, Date.now())
+          }
+          const dispatchPrompt = mergeTaskBriefWithLessons(task.brief, lessonSelection.text)
           const withSession = yield* store.update(task, {
             sessionID: String(created.session.id),
             workerPhase: "running",
             lastProbeAt: Date.now(),
           })
-          yield* ctx.session.prompt({ sessionID: created.session.id, text: task.brief }).pipe(
+          yield* ctx.session.prompt({ sessionID: created.session.id, text: dispatchPrompt }).pipe(
             Effect.catchCause((cause) => failTask(withSession, `prompt failed: ${Cause.pretty(cause)}`).pipe(Effect.asVoid)),
           )
         }),
       ).pipe(Effect.catchCause((cause) => Effect.logWarning("harness workloop tick failed", { cause })))
+      if (!loopLease.verify(Date.now())) return
+      // 每任务终态经验教训（异步模型摘要不阻塞 tick，不改变任务结论）。
+      yield* processRetrospectives().pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("harness workloop retrospective pass failed", { cause }).pipe(Effect.asVoid),
+        ),
+      )
       if (!loopLease.verify(Date.now())) return
       const autonomy = yield* replenishAutonomy({
         storage,

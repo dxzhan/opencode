@@ -61,12 +61,12 @@ async function waitFor<T>(fn: () => Promise<T | undefined>, timeoutMs = 3_000): 
 }
 
 describe("harness.db service tables", () => {
-  test("migrates to v3 and persists events, audits and metrics with retention pruning", async () => {
+  test("migrates to v4 and persists events, audits and metrics with retention pruning", async () => {
     const root = await mkdtemp(join(tmpdir(), "opencode-harness-service-db-"))
     dirs.push(root)
     const db = openHarnessDbAt(root)
     try {
-      expect(db.version).toBe(3)
+      expect(db.version).toBe(4)
       const event = db.service.appendEvent({
         projectDirectory: "/project",
         kind: "task.status",
@@ -115,7 +115,7 @@ describe("harness.db service tables", () => {
     }
     const reopened = openHarnessDbAt(root)
     try {
-      expect(reopened.version).toBe(3)
+      expect(reopened.version).toBe(4)
       reopened.service.appendMetric({ projectDirectory: "/project", name: "pending", value: 3, at: 9_000 })
       expect(reopened.service.listMetrics({ projectDirectory: "/project", name: "pending" })[0]?.value).toBe(3)
     } finally {

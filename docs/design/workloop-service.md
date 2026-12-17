@@ -35,12 +35,13 @@
 - 主 opencode server 离线时：管理台自动降级只读（读 harness.db 正常，写接口统一 503 并明确提示，UI 禁用写按钮）；不直接操作会话进程。
 - 日志读取：仅允许读取目标任务 evidence 中记录的 `logPath`（截断上限 256KB）；评估报告读取仅允许 reports 目录单层目录名；项目参数只接受已发现项目目录。
 
-## 4. 数据模型（harness.db v3）
+## 4. 数据模型（harness.db v4）
 
 - `harness_service_event(id, project_directory, at, kind, level, task_code, message, data_json)`：任务状态变化/配置更新/控制事件/主服务上下线事件。
 - `harness_service_audit(id, project_directory, at, actor, action, target, result, detail_json)`：写操作审计（web actor）。
 - `harness_service_metric(id, project_directory, at, name, value, detail_json)`：心跳/任务状态采样趋势（running/pending/blocked/done/heartbeat_tick，默认 15s 采样）。
-- 迁移：v3 在既有 v1→v2 迁移后创建表与索引；迁移前照旧做 premigrate 备份与 quick_check。
+- v4 `harness_lesson(id, project_directory, source, task_code, task_id, fingerprint, status, model_status, signals_json, mechanical_json, summary_json, title, summary, guidance, tags_json, evidence_refs_json, projection_hash, created_at, updated_at, promoted_at, injected_count, last_injected_at)`：每任务终态经验教训的唯一真源（项目 source=task；跨项目阈值提升 source=global/status=promoted）。确定性 Markdown 投影写 `<global.data>/files/memory/projects/<project>/harness/experience/lessons.md`（带 generated/id/hash，只读勿手改）；全局候选写 `~/.ai/memory/lessons/<fingerprint>.md`；派发 worker 按标签/依赖/指纹 Top-K 注入 advisory brief（默认 3 条/2000 字符上限），无信号记 skipped 不调用模型，模型摘要失败不回退任务结果。
+- 迁移：v3 在既有 v1→v2 迁移后创建 service 表与索引；v4 新增 harness_lesson 表与索引；迁移前照旧做 premigrate 备份与 quick_check。
 - 清理：启动后每小时 `pruneServiceData()`；默认事件 30 天/50k、审计 180 天/10k、指标 14 天/200k（超限按 id 淘汰最旧）。
 
 ## 5. HTTP API 与实时流

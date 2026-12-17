@@ -17,9 +17,10 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - 抽取过程在 `<global.data>/files/memory/projects/<project>/harness/.import.json` 写入可核验 manifest：含 `schemaVersion`、项目/源/目标路径、本次 `copied`/`skipped`/`unchanged`/`conflicts`，以及每个文件的 `entries[]`（相对 `path`、`sourceSha256`、`targetSha256`、`sha256`、`size`、`status`），可用 SHA-256 复核全局副本与源文件。
    - `memory` 工具支持 `read/write/list/search/delete/path`：读写均落在全局项目记忆目录，不写入项目目录；读取/列表/搜索保持 global 优先、旧项目 `.ai/` 只读回退（来源标记 `global`/`legacy`，`list`/`search` 跳过内部 manifest 与运行时 `state/`）。`write`/`delete` 拒绝路径逃逸，并禁止覆盖或删除抽取的 `.import.json`；`delete` 只删除全局副本，不触碰项目旧 `.ai/`。`path` 返回当前项目的全局记忆目录。
 
-3. **独立 `harness.db` 存储**
+3. **独立 `harness.db` 存储（schema v4）**
    - 原生 harness 自己的 SQLite 数据库固定在 `<global.data>/harness/harness.db`（WAL 模式，`PRAGMA user_version` 自行迁移），与 OpenCode 官方数据库完全解耦：不共享表、不共享迁移，也不使用 OpenCode KV 存 harness 运行态。
-   - `src/db.ts` 提供自己的状态表 `harness_state(key,value,updated_at)` 与 `StorageDomain` 适配层；workloop 任务/DAG/证据、审批、通知、自主状态均按项目目录前缀隔离存在此库，打开官方数据库与项目目录都不受影响。测试用临时 DB 验证持久化、分页扫描、LIKE 转义与拒绝打开更高版本。
+   - `src/db.ts` 提供自己的状态表 `harness_state(key,value,updated_at)` 与 `StorageDomain` 适配层；workloop 任务/DAG/证据、审批、通知、自主状态均按项目目录前缀隔离存在此库，打开官方数据库与项目目录都不受影响。v3 增加 service 观测/审计/采样表；v4 增加 `harness_lesson` 经验教训结构化表（唯一真源；Markdown 只是可重建投影）。测试用临时 DB 验证持久化、分页扫描、LIKE 转义与拒绝打开更高版本。
+   - **每任务终态经验教训闭环**（`src/lessons.ts` + tick 扫描）：任务终态（done/blocked/cancelled/skipped）先做机械事实提取（证据/重试/耗时/阻塞/恢复），无信号记 `skipped` 不调用模型；有信号落 `harness_lesson` candidate 并异步调用同会话 `session.generate` 生成结构化 JSON，经结构+事实一致性双校验后升级 active（失败保留机械摘要，绝不改变任务结论）。自动生成项目权威 Markdown 投影 `<global.data>/files/memory/projects/<project>/harness/experience/lessons.md`（带 generated/id/hash，只读勿手改；LLM 通过读文件/memory 工具读取，程序查 DB）；同 fingerprint 达阈值 3 后提升到 `~/.ai/memory/lessons/<fingerprint>.md` 并记录 promoted。派发新 worker 时按标签/依赖/指纹相关度选 Top-K（默认 3 条、2000 字符上限）作为 advisory 注入 brief，不覆盖原目标，并记录注入次数。
    - 健壮性与自清理：WAL + `busy_timeout` + `synchronous=FULL`；启动及每小时维护做 `VACUUM INTO` 校验备份（默认保留 14 份/30 天）、完整性检查与 WAL truncate；损坏时隔离坏库并从最新通过校验的备份恢复，无可用备份才新建空库并上报错误；所有阶段互相独立，备份失败不会跳过清理/裁剪；重入/残留清理会按年龄清除中断的临时备份/恢复文件、保留最近 5 份隔离坏库并修剪过期隔离文件；只裁剪过期的终态任务/已读或超期通知/已决审批，且保护仍被存活 DAG 依赖的 done 任务不被误删。
    - `workloop` 工具：`add/list/show/ready/retry/cancel/status/autonomy`；`add` 可选 `model` 与 `maxAttempts`；`autonomy`（可带 `reset`）返回当前项目自主锚点、配置路径与运行态/暂停原因。
 
@@ -91,7 +92,7 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - 用户入口：`opencode workloop status [--json]`、`opencode workloop open [--print]`；TUI 按 `o` 打开（读状态文件+探测 `/api/health`，不可用显式提示）。
    - 内嵌中文单页管理台（无前端构建）：DAG SVG 交互总览/搜索/过滤/缩放拖拽、任务详情与证据日志查看、新建/基础编辑/retry/cancel、自主循环 pause/resume/reset、事件/审计/趋势图、审批 approve/deny、通知 ack/ack all、评估报告目录读取与骨架触发（未启用明确 501）、`loop-project.toml`/`pipeline.toml` 原始编辑+校验+hash 冲突+自动备份+审计；**实时会话页签**展示 workloop worker 与最近活跃根会话选择、类 TUI 消息/推理/工具调用时间线（默认脱敏、工具折叠可展开、长文本折叠可展开、流式增量面板、自动滚动/暂停、加载更早、单条截断标记与“本机查看原文”二次确认）。
    - 安全：仅 loopback；本机免登录但写请求强制 CSRF token（`X-WL-CSRF`）+ Origin 校验；危险动作二次确认+`harness_service_audit` 审计；日志只读 evidence 声明路径；不写项目目录、不碰官方 DB；会话时间线经主 server API/events SSE 读取，脱敏/截断仅内存投影，不复制会话内容进 harness.db。
-   - harness.db v3 自有表：`harness_service_event`/`harness_service_audit`/`harness_service_metric`（迁移+保留清理；默认 30d/180d/14d）。
+   - harness.db 自有表：v3 `harness_service_event`/`harness_service_audit`/`harness_service_metric`（迁移+保留清理；默认 30d/180d/14d）；v4 `harness_lesson`（项目/全局经验教训结构化真源，详见第 3 节）。
    - 同源入口：`opencode serve` 把 `/workloop` 反代到 workloop service（保留 SSE/CSRF、重写 HTML `/api/` 前缀与 Host/Origin、剥离主服务 Authorization；非法 Origin 403、离线 503），独立端口仍可直接访问。
    - TUI 功能对等：侧边栏/prompt 状态栏保留摘要；`/workloop` 恢复多页签（Tasks/Live/Approvals/Events/Config）与完整详情/实时时间线/写操作/配置校验，TUI 为日常主入口。
 
