@@ -517,6 +517,18 @@ cmd_e2e() {
     esac
   done
   scenario=${scenario:-workloop}
+  local runner inner_scenario
+  case "$scenario" in
+    workloop|native|native-workloop)
+      runner="/opt/sandbox/e2e-workloop.sh"
+      inner_scenario=workloop
+      ;;
+    legacy-workloop)
+      runner="/opt/sandbox/e2e-legacy-workloop.sh"
+      inner_scenario=workloop
+      ;;
+    *) die "未知 scenario：$scenario（支持 workloop/native/native-workloop/legacy-workloop）" ;;
+  esac
   ensure_sandbox
   [ -x "$LOCAL_BIN" ] || die "缺构建产物：$LOCAL_BIN（先 sandbox.sh build）"
   if ! artifact_current; then
@@ -525,10 +537,14 @@ cmd_e2e() {
   fi
   [ -d "$STATE/work" ] || die "沙箱 work 目录缺失（重跑 up）"
   cp -a "$ASSETS/." "$STATE/assets/"
-  project=${project:-$(manifest_val PROJECT_MOUNT)}
-  [ -n "$project" ] || die "没有项目挂载（先 up）"
-  docker exec "$CONTAINER" test -d "$project" \
-    || die "容器里没有项目挂载：$project（先 sandbox.sh up）"
+  if [ "$scenario" = "legacy-workloop" ]; then
+    project=${project:-$(manifest_val PROJECT_MOUNT)}
+    [ -n "$project" ] || die "没有项目挂载（先 up）"
+    docker exec "$CONTAINER" test -d "$project" \
+      || die "容器里没有项目挂载：$project（先 sandbox.sh up）"
+  else
+    project=${project:-native-isolated}
+  fi
 
   # shellcheck disable=SC1090
   . "$ARTIFACT_ENV"
@@ -546,8 +562,8 @@ cmd_e2e() {
   docker exec "$CONTAINER" test -f "$inner_main" || die "容器里没有主包：$inner_main"
   docker exec "$CONTAINER" test -f "$inner_platform" || die "容器里没有平台包：$inner_platform"
 
-  docker exec -i -w /src "$CONTAINER" bash /opt/sandbox/e2e-workloop.sh \
-    "$scenario" "$project" "$inner_main" "$inner_platform" "$bsha" \
+  docker exec -i -w /src "$CONTAINER" bash "$runner" \
+    "$inner_scenario" "$project" "$inner_main" "$inner_platform" "$bsha" \
     || die "e2e 失败（scenario=$scenario project=$project）；日志：sandbox.sh logs"
   printf 'BINARY_SHA256=%s\nTARBALL_SHA256=%s\nPLATFORM_SHA256=%s\nTARBALL_NAME=%s\nPLATFORM_NAME=%s\nVERSION=%s\nVALIDATED_AT=%s\nSCENARIO=%s\nPROJECT=%s\n' \
     "$bsha" "$tsha" "$psha" "$TARBALL_NAME" "$PLATFORM_NAME" "$VERSION" "$(date -Is)" "$scenario" "$project" > "$VALIDATED_ENV"
@@ -1094,7 +1110,8 @@ opencode 开发沙箱（代码在宿主，执行在容器）
   build                         OPENCODE_LOCAL_BUILD=1（channel=latest）构建到 packages/cli/dist-local
   pack                          把构建产物打成 npm 成品包 dist 到 work/artifacts（@opencode/cli tarball）
   e2e --scenario <s> [--project <容器内挂载路径>]
-                                先 npm 装成品包再跑 workloop 全链路；通过后记可部署凭证
+                                先 npm 装成品包再跑原生 workloop 全链路（workloop/native 默认）；
+                                legacy-workloop 保留旧 SuperAgent 场景；通过后记可部署凭证
   logs                          最近一次 e2e 的服务日志尾部
   stage [--dir <dir>]            把已验证成品包写入本地更新暂存目录（默认 ~/.local/state/opencode/local-update）
   deploy [--check|--rollback --yes]  暂存安装 + 原子切换宿主 opencode（需 e2e 通过 + ~/.ai 已同步 + 未被占用）

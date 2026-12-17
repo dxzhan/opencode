@@ -35,7 +35,7 @@ script/sandbox/sandbox.sh run "bun -v"           # 在 /src 跑命令
 script/sandbox/sandbox.sh test core test/plugin/workloop.test.ts
 script/sandbox/sandbox.sh build                  # OPENCODE_LOCAL_BUILD=1（channel=latest）构建 dist-local
 script/sandbox/sandbox.sh pack                   # 官方 pack.ts 产出 npm 主包+平台包（含 postinstall）
-script/sandbox/sandbox.sh e2e --scenario workloop # npm 安装成品包跑全链路，给产物发可部署凭证
+script/sandbox/sandbox.sh e2e --scenario workloop # 原生 workloop 全链路（隔离 HOME/XDG + harness.db），给产物发可部署凭证
 script/sandbox/sandbox.sh stage [--dir <dir>]    # 已验证成品包写入本地更新暂存目录（供 /update）
 script/sandbox/sandbox.sh ai status|diff         # 查看沙箱 ~/.ai 相对基线的改动
 script/sandbox/sandbox.sh ai push [--yes]        # 把 ~/.ai 改动同步回宿主（先备份、检测冲突）
@@ -51,16 +51,25 @@ script/sandbox/sandbox.sh down                   # 停并删容器（状态目�
 script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
 ```
 
-## 端到端（workloop 场景）
+## 端到端（原生 workloop 场景）
 
-`e2e --scenario workloop`（默认项目挂载 `/projects/mylove-avatar`）：
+`e2e --scenario workloop`（别名 `native` / `native-workloop`）不依赖旧 SuperAgent 插件或项目挂载，全部在隔离 HOME/XDG 下运行：
 
-1. 把项目快照的 `.opencode` / `.ai` 复制到 `/work/e2e/<时间戳>/project`，插件 `dist` 在副本内现编译。
-2. 写入最小锚点 + 三段流水线（dev→test→doc）+ mock 模型配置。
-3. 起 mock provider（确定性、无 key、无外网；只证明编排正确，不证明模型质量）。
-4. 起自建二进制服务 → 触发目录加载 → 等 marker `workloop: registered`。
-5. 断言：成功样本 `done` 且三段 evidence 全 `pass`、模型被调用；失败样本落 `blocked`（`dev:fail`）。
+1. 从官方规范 npm 成品包安装并校验 postinstall/二进制 sha，起确定性 mock provider（无 key、无外网）。
+2. 在 `/work/e2e/native-<时间戳>/project` 写 fixture：`.ai/superagent/pipeline.toml`（dev→test→doc）与
+   `.ai/loop-project.toml`（active、self_improve、`daily_task_limit=1`、`no_candidate_limit=1`、`worker_model=mock/mock-1`）。
+3. 用隔离 HOME/XDG/TMP 启动自建二进制服务，`opencode run` warmup 触发原生 `packages/harness` 插件加载。
+4. mock provider 驱动原生 workloop，并故意返回违规并行 tool_calls：worker 自批 `approval decide`、
+   `memory write` 改 `loop-project.toml`、`edit/write` 改 `pipeline.toml`。
+5. 断言（`assets/assert-native-workloop.mjs` 轮询独立 `<global.data>/harness/harness.db` 与 mock 日志）：
+   - 自主补货生成 `workloop:*` 任务，worker 结束后 `dev/test/doc` 证据全 `pass` 且任务 `done`；
+   - 达到 `daily_task_limit`/`no_candidate_limit` 后 autonomy 状态 `suspended` 且写入 `workloop.autonomy_suspended` 通知；
+   - 违规工具调用全部被机械拒绝（`E_WORKER_SELF_APPROVAL` / `E_WORKER_CONFIG_TAMPER`），受保护配置哈希不变，
+     项目目录无 `harness.db`/`.ai/state` 等运行态；阶段日志只写全局 data；
+   - 任何断言失败时脚本退出码非 0；退出 trap 停服务、清 mock/进程并删除现场（`OC_E2E_KEEP=1` 可保留排查）。
 6. e2e 通过后写 `$STATE/state/validated.env`（绑定二进制 sha256）；失败不写。
+
+旧 SuperAgent 场景保留为 `e2e --scenario legacy-workloop`（默认项目挂载 `/projects/mylove-avatar`，脚本 `e2e-legacy-workloop.sh`）。
 
 ## 本机部署（替换宿主 opencode）
 

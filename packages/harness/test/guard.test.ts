@@ -70,8 +70,29 @@ describe("workloop worker mechanical guard", () => {
     expect(decision).toMatchObject({ allowed: false, code: "E_WORKER_CONFIG_TAMPER" })
     expect(
       guardWorkloopToolCall({
+        tool: "write",
+        input: { path: "/tmp/project/.ai/loop-project.toml", content: 'status = "paused"' },
+        task: running,
+      }),
+    ).toMatchObject({ allowed: false, code: "E_WORKER_CONFIG_TAMPER" })
+    expect(
+      guardWorkloopToolCall({
+        tool: "memory",
+        input: { action: "delete", path: "harness/superagent/pipeline.toml" },
+        task: running,
+      }),
+    ).toMatchObject({ allowed: false, code: "E_WORKER_CONFIG_TAMPER" })
+    expect(
+      guardWorkloopToolCall({
         tool: "edit",
         input: { path: "packages/harness/src/plugin.ts", oldString: "a", newString: "b" },
+        task: running,
+      }),
+    ).toEqual({ allowed: true })
+    expect(
+      guardWorkloopToolCall({
+        tool: "write",
+        input: { path: "/tmp/project/notes.md", content: "ok" },
         task: running,
       }),
     ).toEqual({ allowed: true })
