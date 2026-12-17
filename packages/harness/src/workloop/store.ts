@@ -58,7 +58,9 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
         for (const entry of page.entries) {
           if (typeof entry.value !== "string") continue
           const task = decodeTask(entry.value)
-          if (task._tag === "Some") out.push(task.value)
+          // 项目隔离防御：即使 key 前缀因损坏/误写落入本项目命名空间，payload.directory 与当前
+          // store 目录不一致的记录也绝不返回，避免其它工作目录的数据泄漏进当前项目的 tool/TUI/调度。
+          if (task._tag === "Some" && task.value.directory === directory) out.push(task.value)
         }
         if (page.next === undefined) return out
         after = page.next
@@ -238,12 +240,13 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
       if (!next) return undefined
       // 认领即进入 dispatched：清掉上一轮会话/停滞状态，但保留 recoveryAttempts 作为跨重派的审计累计。
       const claimed: Task = {
-        ...drop(next, "blockedReason", "finishedAt", "nextAutoAt", "sessionID", "stalledSince"),
+        ...drop(next, "blockedReason", "blockedKind", "blockedRetryAt", "finishedAt", "nextAutoAt", "sessionID", "stalledSince", "lastProgressKey"),
         status: "running",
         attempts: next.attempts + 1,
         startedAt: now,
         heartbeatAt: now,
         lastProbeAt: now,
+        lastProgressAt: now,
         probeFailures: 0,
         workerPhase: "dispatched",
         leaseExpiresAt: now + leaseMs,
@@ -295,6 +298,9 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
           ...drop(
             task,
             "blockedReason",
+            "blockedKind",
+            "blockedRetryAt",
+            "infraFailures",
             "sessionID",
             "startedAt",
             "finishedAt",
@@ -347,7 +353,7 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
     Effect.gen(function* () {
       const now = input.now ?? Date.now()
       const next: Task = {
-        ...drop(task, "blockedReason", "sessionID", "startedAt", "finishedAt", "leaseExpiresAt", "heartbeatAt"),
+        ...drop(task, "blockedReason", "blockedKind", "blockedRetryAt", "sessionID", "startedAt", "finishedAt", "leaseExpiresAt", "heartbeatAt"),
         status: "pending",
         nextAutoAt: input.nextAutoAt,
         updatedAt: now,

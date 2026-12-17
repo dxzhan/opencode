@@ -71,6 +71,15 @@ export const Task = Schema.Struct({
   attempts: Schema.Finite,
   maxAttempts: Schema.Finite,
   blockedReason: Schema.optionalKey(Schema.String),
+  /** blocked 归因：task=内容/验证失败；environment=模型/凭据/服务/资源配置等可恢复环境失败；worker/approval 对应执行体或审批。 */
+  blockedKind: Schema.optionalKey(Schema.Literals(["task", "environment", "worker", "approval", "unknown"])),
+  /** 环境类失败计数（独立于任务内容 attempts 预算，避免模型路由等外部错误耗尽内容重试次数）。 */
+  infraFailures: Schema.optionalKey(Schema.Finite),
+  /** environment blocked 的下一次自动探测/重入时间；由 blocked monitor 到期重排。 */
+  blockedRetryAt: Schema.optionalKey(Schema.Finite),
+  /** 运行中 worker 最近一次观测到的实质进度时间与进度指纹（探针区分“活着忙”与“僵死无进展”）。 */
+  lastProgressAt: Schema.optionalKey(Schema.Finite),
+  lastProgressKey: Schema.optionalKey(Schema.String),
   sessionID: Schema.optionalKey(Schema.String),
   /** 失败自动退避后的最早可认领时间；未到点的 pending 不会被 ready/claimNext 选中。 */
   nextAutoAt: Schema.optionalKey(Schema.Finite),

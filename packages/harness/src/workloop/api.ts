@@ -38,6 +38,11 @@ export const TaskSummary = Schema.Struct({
   lastRecoveryAt: Schema.optionalKey(Schema.Finite),
   sessionID: Schema.optionalKey(Schema.String),
   blockedReason: Schema.optionalKey(Schema.String),
+  blockedKind: Schema.optionalKey(Schema.String),
+  blockedRetryAt: Schema.optionalKey(Schema.Finite),
+  infraFailures: Schema.optionalKey(Schema.Finite),
+  lastProgressAt: Schema.optionalKey(Schema.Finite),
+  lastProgressKey: Schema.optionalKey(Schema.String),
   elapsedMs: Schema.optionalKey(Schema.Finite),
 }).annotate({ identifier: "Workloop.TaskSummary" })
 export type TaskSummary = typeof TaskSummary.Type
@@ -77,6 +82,11 @@ export const TaskDetail = Schema.Struct({
   maxAttempts: Schema.Finite,
   blockedReason: Schema.optionalKey(Schema.String),
   sessionID: Schema.optionalKey(Schema.String),
+  blockedKind: Schema.optionalKey(Schema.String),
+  blockedRetryAt: Schema.optionalKey(Schema.Finite),
+  infraFailures: Schema.optionalKey(Schema.Finite),
+  lastProgressAt: Schema.optionalKey(Schema.Finite),
+  lastProgressKey: Schema.optionalKey(Schema.String),
   nextAutoAt: Schema.optionalKey(Schema.Finite),
   leaseExpiresAt: Schema.optionalKey(Schema.Finite),
   heartbeatAt: Schema.optionalKey(Schema.Finite),

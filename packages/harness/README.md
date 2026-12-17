@@ -33,6 +33,8 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - worker 监控（`src/workloop/monitor.ts`）：每个 running worker 每拍探测 `session.context`（硬超时 10s），记录 `workerPhase/lastProbeAt/probeFailures/stalledSince/recoveryAttempts/lastRecoveryAction/lastRecoveryAt`；探测失败/租约过期先同会话中断续作，次数耗尽或会话不可用则重新派出新 session，全程发通知并投影到 `observe` / TUI，不无限等待 worker 返回。
    - 心跳与外部只读门禁：每拍写 `harness/workloop/<encoded>/autonomy/heartbeat`（含 owner/epoch/phase/计数），长 check 期间由进度回调续租刷新心跳；`observe` / `workloop autonomy` 只读展示，外部脚本 `assets/default/gates/check-native-workloop-heartbeat.sh` 只判新鲜度，不调模型。
    - DAG 失败传播：前置 `blocked/cancelled/skipped` 时后继机械标 `skipped`（`upstream_failed:<code>`）并可手动 retry，不堵其他分支；`skipped` 计入 TUI/观测/裁剪。
+   - 项目隔离硬约束：task/approval/notify/autonomy/heartbeat 全部按项目目录前缀 + payload.directory 双重校验隔离；误写跨目录记录也被过滤（`test/isolation.test.ts` 反向样本）。
+   - 失败归因与 blocked 自愈：`environment`（模型路由/凭据/配额/网络/服务错误）用独立 `infraFailures` 退避，不消耗任务内容 attempts；耗尽转 `blockedKind=environment` + `blockedRetryAt` 由 blocked monitor 到期自动探测重试；legacy 环境类 blocked 自动识别重排；`task` 内容失败才按 `maxAttempts` 进 blocked。`active` worker 用进度指纹 `lastProgressAt/lastProgressKey` 探测僵死（15m 无进展判 stalled 进入续作/重派），测试见 `test/blocked-monitor.test.ts`。
    - 候选准入四要素（`Candidate` schema）：`workloop:*` 自动候选必须带 `evidence/acceptance/impact/fingerprint`，`store.add` 缺项直接 `E_WORKLOOP_INPUT` 拒绝。
    - 流水线配置优先读全局抽取副本 `<global.data>/files/memory/projects/<project>/harness/superagent/pipeline.toml`，兼容旧项目 `.ai/`；运行日志统一写全局 `<global.data>/harness/workloop/runs/<project>/`，不再往项目目录写运行期状态。
    - 已通过的阶段在重试时跳过；多模型回退等仍待演进。

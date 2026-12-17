@@ -59,7 +59,14 @@ import { loadPipeline, runTaskStages } from "./workloop/pipeline.js"
 import { Task, type StageEvidence } from "./workloop/model.js"
 import { projectSnapshot, projectTaskDetail, taskStats } from "./workloop/projection.js"
 import { Definition } from "./workloop/api.js"
-import { decideFailureRetry } from "./workloop/retry.js"
+import {
+  blockedEnvironmentRetryDelayMs,
+  classifyFailure,
+  decideFailureRetry,
+  DEFAULT_INFRA_MAX_FAILURES,
+  infrastructureBackoffMs,
+  type FailureKind,
+} from "./workloop/retry.js"
 import { guardWorkloopToolCall } from "./workloop/guard.js"
 import { createWorkloopStore, type WorkloopStore } from "./workloop/store.js"
 
@@ -1458,7 +1465,13 @@ export const Plugin = define({
     const failTask = Effect.fn("HarnessPlugin.failTask")(function* (
       task: Task,
       reason: string,
-      input: { readonly evidence?: readonly StageEvidence[]; readonly now?: number } = {},
+      input: {
+        readonly evidence?: readonly StageEvidence[]
+        readonly now?: number
+        readonly errorType?: string
+        readonly retryAfterMs?: number
+        readonly kind?: FailureKind
+      } = {},
     ) {
       // fence：旧实例在假死恢复后即使还在执行内存里的回调，也不能把新实例接管中的任务改写为失败/重排。
       if (!loopLease.verify(Date.now())) {
@@ -1466,6 +1479,62 @@ export const Plugin = define({
         return task
       }
       const now = input.now ?? Date.now()
+      const hasFailedEvidence =
+        input.evidence?.some((item) => item.verdict !== "pass") === true ||
+        task.evidence?.some((item) => item.verdict !== "pass") === true
+      const kind =
+        input.kind ??
+        classifyFailure({
+          reason,
+          ...(input.errorType === undefined ? {} : { errorType: input.errorType }),
+          hasFailedEvidence,
+        })
+
+      // 环境/基础设施类失败（模型路由、凭据、配额、网络、服务不可用等）不是任务内容失败：
+      // 用独立 infraFailures 预算+退避，归还本次 claim 消耗的 attempts，避免把任务永久烧成 blocked；
+      // 达到环境重试上限后也进入可被 blocked monitor 自愈重放的 blockedKind=environment，而非永久死信。
+      if (kind === "environment") {
+        const infraFailures = (task.infraFailures ?? 0) + 1
+        const adjustedAttempts = hasFailedEvidence ? task.attempts : Math.max(0, task.attempts - 1)
+        const adjusted: Task = { ...task, attempts: adjustedAttempts, infraFailures }
+        if (infraFailures < DEFAULT_INFRA_MAX_FAILURES) {
+          const nextAutoAt = now + infrastructureBackoffMs(infraFailures, input.retryAfterMs)
+          const next = yield* store.requeueTask(adjusted, {
+            nextAutoAt,
+            now,
+            ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
+          })
+          yield* Effect.logWarning("harness workloop environment failure requeued", {
+            code: task.code,
+            infraFailures,
+            nextAutoAt,
+            reason,
+          })
+          return next
+        }
+        const blockedRetryAt = now + blockedEnvironmentRetryDelayMs(infraFailures)
+        const next = yield* store.blockTask(
+          { ...adjusted, blockedKind: "environment", blockedRetryAt },
+          reason,
+          { now, ...(input.evidence === undefined ? {} : { evidence: input.evidence }) },
+        )
+        yield* Effect.logWarning("harness workloop task blocked (environment; auto-probe scheduled)", {
+          code: task.code,
+          infraFailures,
+          blockedRetryAt,
+          reason,
+        })
+        yield* notifyBestEffort({
+          level: "warning",
+          kind: "workloop.blocked_environment",
+          title: `Workloop environment blocked (auto-retry): ${task.code}`,
+          body: `${task.code} 当前环境/模型条件不满足（${reason}）；已安排在 ${new Date(blockedRetryAt).toISOString()} 自动探测重入，不需要人工永久处理。`,
+          taskCode: task.code,
+          ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }),
+        })
+        return next
+      }
+
       const pipeline = yield* Effect.sync(() => {
         try {
           return loadPipeline(directory, global.data)
@@ -1495,7 +1564,7 @@ export const Plugin = define({
         })
         return next
       }
-      const next = yield* store.blockTask(task, reason, {
+      const next = yield* store.blockTask({ ...task, blockedKind: kind }, reason, {
         now,
         ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
       })
@@ -1505,13 +1574,14 @@ export const Plugin = define({
         maxAttempts: task.maxAttempts,
         stageAttempts: decision.stageAttempts,
         stageMaxAttempts: decision.stageMaxAttempts,
+        kind,
         reason,
       })
       yield* notifyBestEffort({
         level: "error",
         kind: "workloop.blocked",
         title: `Workloop task blocked: ${task.code}`,
-        body: `${task.code} (${task.title}) blocked after ${task.attempts}/${task.maxAttempts} attempts: ${reason}`,
+        body: `${task.code} (${task.title}) blocked after ${task.attempts}/${task.maxAttempts} attempts (${kind}): ${reason}`,
         taskCode: task.code,
         ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }),
       })
@@ -1543,7 +1613,14 @@ export const Plugin = define({
           return task
         }
         if (result.value.ok) {
-          const done = yield* store.update(task, { status: "done", evidence, finishedAt: Date.now() })
+          const done = yield* store.update(task, {
+            status: "done",
+            evidence,
+            finishedAt: Date.now(),
+            blockedKind: undefined,
+            blockedRetryAt: undefined,
+            infraFailures: undefined,
+          })
           yield* notifyBestEffort({
             level: "success",
             kind: "workloop.done",
@@ -1581,7 +1658,14 @@ export const Plugin = define({
 
     const probeWorker = (sessionID: never): Effect.Effect<WorkerProbe> =>
       ctx.session.context({ sessionID }).pipe(
-        Effect.map((messages): WorkerProbe => (messages.at(-1)?.type === "idle" ? { kind: "idle" } : { kind: "active" })),
+        Effect.map((messages): WorkerProbe => {
+          if (messages.at(-1)?.type === "idle") return { kind: "idle" }
+          const last = messages.at(-1)
+          // 进度指纹包含消息数量/最后消息类型与其序列化长度，能够区分“新步骤/新输出在推进”和
+          // “session 仍 active 但上下文完全没有变化”的僵死循环；不保存消息正文避免泄露。
+          const progressKey = `${messages.length}:${last?.type ?? "none"}:${JSON.stringify(last ?? "").length}`
+          return { kind: "active", progressKey }
+        }),
         Effect.catchCause((cause) => Effect.succeed<WorkerProbe>({ kind: "unavailable", reason: Cause.pretty(cause) })),
         Effect.timeoutOption(WORKER_PROBE_TIMEOUT),
         Effect.map((result) => (Option.isSome(result) ? result.value : ({ kind: "timeout" } as const))),
@@ -1652,7 +1736,13 @@ export const Plugin = define({
             }
             const sessionID = task.sessionID as never
             const probe = yield* probeWorker(sessionID)
-            const decision = decideWorkerMonitor({ task, probe, now: Date.now(), leaseMs: roundDeadlineMs })
+            const decision = decideWorkerMonitor({
+              task,
+              probe,
+              now: Date.now(),
+              leaseMs: roundDeadlineMs,
+              progressStallMs: Math.min(15 * 60_000, Math.max(60_000, Math.floor(roundDeadlineMs / 3))),
+            })
             if (decision.action === "settle") {
               yield* settle(task)
               continue
@@ -1699,6 +1789,47 @@ export const Plugin = define({
             yield* notifyMonitor(decision.notice, updated)
             yield* interruptWorker(sessionID)
             yield* failTask(updated, `worker ${decision.reason} (deadline=${leaseDeadline(task)})`)
+          }
+          // blocked monitor：长期 blocked 不是终点。legacy blocked 若归因环境类（如模型路由错误）
+          // 立即转成可自愈 environment 并重排；到期 environment blocked 按指数退避自动重入探测，
+          // 直到条件恢复任务完成或产生新的明确阻塞证据，避免“永久 blocked 无人处理”。
+          const nowBlocked = Date.now()
+          for (const blocked of tasks.filter((item) => item.status === "blocked")) {
+            if (!loopLease.verify(nowBlocked)) return
+            if (blocked.blockedKind === undefined) {
+              const kind = classifyFailure({ reason: blocked.blockedReason ?? "" })
+              if (kind === "environment") {
+                const normalized = yield* store.update(blocked, {
+                  blockedKind: "environment",
+                  infraFailures: blocked.infraFailures ?? 0,
+                  attempts: 0,
+                  blockedRetryAt: nowBlocked,
+                })
+                yield* store.requeueTask(normalized, { nextAutoAt: nowBlocked, now: nowBlocked })
+                yield* Effect.logWarning("legacy environment-blocked task requeued", {
+                  code: blocked.code,
+                  reason: blocked.blockedReason,
+                })
+                yield* notifyBestEffort({
+                  level: "info",
+                  kind: "workloop.blocked_retry",
+                  title: `Workloop legacy blocked task requeued: ${blocked.code}`,
+                  body: `${blocked.code} 的阻塞原因被识别为环境/模型类，已自动重新排队尝试。`,
+                  taskCode: blocked.code,
+                })
+                continue
+              }
+            }
+            if (
+              blocked.blockedKind === "environment" &&
+              (blocked.blockedRetryAt === undefined || blocked.blockedRetryAt <= nowBlocked)
+            ) {
+              yield* store.requeueTask(blocked, { nextAutoAt: nowBlocked, now: nowBlocked })
+              yield* Effect.logInfo("environment-blocked task auto-retrying", {
+                code: blocked.code,
+                infraFailures: blocked.infraFailures ?? 0,
+              })
+            }
           }
           if (active) return
           // 认领前再次校验 fence：防止本实例刚假死恢复、租约已被新实例接管时继续领新任务。
@@ -1860,7 +1991,10 @@ export const Plugin = define({
               if (!task) return
               if (event.type === "session.execution.succeeded") return yield* settle(task)
               if (event.type === "session.execution.failed")
-                return yield* failTask(task, `execution failed: ${event.data.error.message}`)
+                return yield* failTask(task, `execution failed: ${event.data.error.message}`, {
+                  errorType: event.data.error.type,
+                  ...(event.data.error.retryAfterMs === undefined ? {} : { retryAfterMs: event.data.error.retryAfterMs }),
+                })
               if (event.data.reason !== "user") return
               yield* store.blockTask(task, "interrupted by the user")
               yield* notifyBestEffort({

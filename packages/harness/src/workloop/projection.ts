@@ -58,6 +58,11 @@ export function projectTaskSummary(task: Task, now = Date.now()): TaskSummary {
     ...(task.lastRecoveryAt === undefined ? {} : { lastRecoveryAt: task.lastRecoveryAt }),
     ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }),
     ...(task.blockedReason === undefined ? {} : { blockedReason: task.blockedReason }),
+    ...(task.blockedKind === undefined ? {} : { blockedKind: task.blockedKind }),
+    ...(task.blockedRetryAt === undefined ? {} : { blockedRetryAt: task.blockedRetryAt }),
+    ...(task.infraFailures === undefined ? {} : { infraFailures: task.infraFailures }),
+    ...(task.lastProgressAt === undefined ? {} : { lastProgressAt: task.lastProgressAt }),
+    ...(task.lastProgressKey === undefined ? {} : { lastProgressKey: task.lastProgressKey }),
     ...(elapsedMs === undefined ? {} : { elapsedMs }),
   }
 }
@@ -80,6 +85,11 @@ export function projectTaskDetail(task: Task, now = Date.now()): TaskDetail {
     attempts: task.attempts,
     maxAttempts: task.maxAttempts,
     ...(task.blockedReason === undefined ? {} : { blockedReason: task.blockedReason }),
+    ...(task.blockedKind === undefined ? {} : { blockedKind: task.blockedKind }),
+    ...(task.blockedRetryAt === undefined ? {} : { blockedRetryAt: task.blockedRetryAt }),
+    ...(task.infraFailures === undefined ? {} : { infraFailures: task.infraFailures }),
+    ...(task.lastProgressAt === undefined ? {} : { lastProgressAt: task.lastProgressAt }),
+    ...(task.lastProgressKey === undefined ? {} : { lastProgressKey: task.lastProgressKey }),
     ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }),
     ...(task.nextAutoAt === undefined ? {} : { nextAutoAt: task.nextAutoAt }),
     ...(task.leaseExpiresAt === undefined ? {} : { leaseExpiresAt: task.leaseExpiresAt }),

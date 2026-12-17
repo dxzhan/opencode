@@ -25,8 +25,8 @@ import { isLeaseExpired } from "./lease.js"
  */
 export type WorkerProbe =
   | { readonly kind: "idle" }
-  | { readonly kind: "active" }
-  | { readonly kind: "timeout" }
+  | { readonly kind: "active"; readonly progressKey?: string }
+  | { readonly kind: "timeout"; readonly reason?: string }
   | { readonly kind: "unavailable"; readonly reason: string }
 
 export interface WorkerMonitorInput {
@@ -39,7 +39,11 @@ export interface WorkerMonitorInput {
   readonly maxResumes?: number
   /** 续作/重派时授予的新租约时长；默认沿用任务剩余 lease 或 45 分钟。 */
   readonly leaseMs?: number
+  /** 活跃但进度指纹长时间不变时判定僵死的阈值；默认 15 分钟（小于 45m 单轮上限）。 */
+  readonly progressStallMs?: number
 }
+
+export const DEFAULT_WORKER_PROGRESS_STALL_MS = 15 * 60_000
 
 export interface WorkerMonitorNotice {
   readonly level: "info" | "warning" | "error"
@@ -67,18 +71,34 @@ const DEFAULT_MAX_RESUMES = 1
 const DEFAULT_RECOVERY_LEASE_MS = 45 * 60_000
 
 export function decideWorkerMonitor(input: WorkerMonitorInput): WorkerMonitorDecision {
-  const { task, probe, now } = input
+  const { task, probe: rawProbe, now } = input
   if (task.status !== "running") return { action: "settle", reason: "task is not running" }
 
   // 先看最终状态：worker 已经 idle 说明本轮已结束，必须进入证据结算，不能误判为卡死。
-  if (probe.kind === "idle") return { action: "settle", reason: "worker session idle" }
+  if (rawProbe.kind === "idle") return { action: "settle", reason: "worker session idle" }
 
   const maxProbeFailures = Math.max(1, input.maxProbeFailures ?? DEFAULT_MAX_PROBE_FAILURES)
   const maxResumes = Math.max(0, input.maxResumes ?? DEFAULT_MAX_RESUMES)
   const leaseMs = Math.max(1, input.leaseMs ?? DEFAULT_RECOVERY_LEASE_MS)
+  const progressStallMs = Math.max(1, input.progressStallMs ?? DEFAULT_WORKER_PROGRESS_STALL_MS)
   const leaseExpired = isLeaseExpired(task, now, leaseMs)
   const previousFailures = task.probeFailures ?? 0
   const recoveryAttempts = task.recoveryAttempts ?? 0
+
+  // 僵死探针：session 仍“active”不代表在推进；用消息上下文进度指纹判断是否长时间无实质变化。
+  // 坑点：首次 active 没有基线则建立基线；只有重复相同指纹超过 progressStallMs 才判 timeout，
+  // 避免单次 RPC 抖动或新会话初始阶段误杀正常执行。
+  let probe: WorkerProbe = rawProbe
+  let progressPatch: Partial<Task> | undefined
+  if (rawProbe.kind === "active") {
+    const key = rawProbe.progressKey ?? "active"
+    const progressed = task.lastProgressKey !== key
+    const lastProgressAt = progressed ? now : (task.lastProgressAt ?? task.startedAt ?? now)
+    progressPatch = { lastProgressAt, lastProgressKey: key }
+    if (!progressed && now - lastProgressAt >= progressStallMs && !leaseExpired) {
+      probe = { kind: "timeout", reason: `no progress for ${Math.round((now - lastProgressAt) / 1000)}s` }
+    }
+  }
 
   const probeFailed = probe.kind === "timeout" || probe.kind === "unavailable"
   // unavailable 代表会话已丢失，继续观察/等待不会自愈，立即进入恢复（且 canResume=false ⇒ 重派）。
@@ -91,6 +111,7 @@ export function decideWorkerMonitor(input: WorkerMonitorInput): WorkerMonitorDec
       return {
         action: "probe_failed",
         patch: {
+          ...progressPatch,
           workerPhase: "stalled",
           lastProbeAt: now,
           probeFailures: failures,
@@ -113,6 +134,7 @@ export function decideWorkerMonitor(input: WorkerMonitorInput): WorkerMonitorDec
     return {
       action: "active",
       patch: {
+        ...progressPatch,
         workerPhase: "active",
         lastProbeAt: now,
         probeFailures: 0,
@@ -136,10 +158,11 @@ export function decideWorkerMonitor(input: WorkerMonitorInput): WorkerMonitorDec
     probe.kind === "unavailable"
       ? `会话不可用：${probe.reason}`
       : probe.kind === "timeout"
-        ? "探测超时"
+        ? `探测超时${probe.reason === undefined ? "" : `（${probe.reason}）`}`
         : "worker 租约过期"
   const canResume = probe.kind !== "unavailable" && recoveryAttempts < maxResumes
   const basePatch: Partial<Task> = {
+    ...progressPatch,
     lastProbeAt: now,
     probeFailures: previousFailures + (probeFailed ? 1 : 0),
     stalledSince: task.stalledSince ?? now,
