@@ -1,7 +1,12 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "provider": {},
-  "permission": {},
+  "permissions": [
+    {
+      "action": "github-pr-search",
+      "resource": "*",
+      "effect": "deny",
+    },
+  ],
   "references": {
     "effect": {
       "repository": "github.com/Effect-TS/effect-smol",
@@ -13,7 +18,4 @@
     },
   },
   "mcp": {},
-  "tools": {
-    "github-pr-search": false,
-  },
 }

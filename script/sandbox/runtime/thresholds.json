@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "regression": {
+    "max_percent": 0,
+    "min_abs_increase": 0,
+    "compare": "best"
+  },
+  "metrics": {
+    "install_ms": { "max": 120000 },
+    "version_ms": { "max": 5000 },
+    "service_ready_ms": { "max": 30000 },
+    "api_flag_ms": { "max": 5000 },
+    "warmup_ms": { "max": 30000 },
+    "restart_warmup_ms": { "max": 30000 },
+    "rss_mb": { "max": 450 },
+    "harness_db_kb": { "max": 20480 }
+  }
+}

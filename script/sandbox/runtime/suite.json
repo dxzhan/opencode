@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "supported": ["ai_sync", "harness_tool", "workloop_core"],
+  "scenarios": [
+    {
+      "id": "fresh-install",
+      "required": true,
+      "suites": ["fresh", "security", "performance"],
+      "requires": ["ai_sync", "harness_tool"]
+    },
+    {
+      "id": "restart-tombstone",
+      "required": true,
+      "suites": ["fresh", "migration"],
+      "requires": ["ai_sync"]
+    },
+    {
+      "id": "legacy-ai-adoption",
+      "required": true,
+      "suites": ["migration"],
+      "requires": ["ai_sync"]
+    },
+    {
+      "id": "security-integrity",
+      "required": true,
+      "suites": ["security", "fresh"],
+      "requires": ["ai_sync"]
+    },
+    {
+      "id": "upgrade-rollback",
+      "required": false,
+      "suites": ["migration", "upgrade"],
+      "requires": ["ai_sync"]
+    }
+  ]
+}
