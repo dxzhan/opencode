@@ -106,6 +106,7 @@
   - 可选推荐项（警告不阻断）：磁盘余量、内存余量、文件系统类型（FUSE/NFS 警告）、CPU steal/负载过高等。
 - 环境指纹 `env_fingerprint`：OS/内核/架构、CPU 型号/核数、内存、文件系统类型/挂载、容器/物理机标记、磁盘余量等级、评估器版本、内置 profile 版本、采样策略；**不包含**交付版本号（便于升级前后比较），版本/commit 单独记录。
 - 用户本地基线：按环境指纹自动建立/演化（首次 PASS 写本地基线；同环境升级后对比本地历史最佳 + 仓库绝对 profile + 发布基线归因；改善自动棘轮；不劣化门禁用于评估/`--require` 可阻断；不同环境指纹不互比；原始采样/报告本地保存可审计）。
+- **初始基线（本机）**：以当前开发宿主机作为首个 `host-environment` 初始环境基线，`script/sandbox/runtime/environment-baselines/initial-host-20261217.json` 记录环境指纹（`f8ee692f...`：linux/x64/16 CPU/14881MB/AMD Ryzen 7 4800H/ext2-3/node v26.15.0）、初始 `version_ms` 采样（median 88.37ms/min 83.14ms/p95 98.29ms）、版本/commit/policy（`maxRegressionPercent=0`、`autoRatchet=true`）；这是初始参考种子，后续评估命令首次运行补全 full/quick 环境指标并自动棘轮，禁止手写伪造指标；不同主机首次以各自指纹标定，不与本机初始基线直接互比。
 
 ### 6.5.2 入口与模式（安装后的 opencode 内置）
 
@@ -131,6 +132,28 @@
 - 归因顺序：hard minimum/config/security -> ENV_*；同指纹且环境未变（指纹/负载/内核/FS 相同）而指标相对历史基线退化 -> `DELIVERABLE_REGRESSION`；指纹变化/环境压力证据明确 -> `ENV_DEGRADED`；证据不足 -> `UNKNOWN`，不猜不误判。
 - 报告输出：分类、证据（指纹、绝对要求/基线比较、采样 min/median/p95、原始值）、建议修复/下一步、本地基线更新状态；不将报告自动注入 LLM 上下文；可选 `harness`/`scheduler status`/`doctor` 展示环境健康与本地基线/债务。
 
+## 6.6 评估报告产出与 TUI 用户感知
+
+### 6.6.1 报告产出与持久化
+
+- 每次评估（交付/环境 quick/full/soak）产出双格式：
+  - `evaluation-report.md`：人读 scorecard、维度 PASS/FAIL/SKIP/UNKNOWN、指标当前/基线/趋势/退步、环境指纹与归因、失败/建议/waiver/debt、命令与证据路径；
+  - `evaluation-report.json`：机器判定/原始统计（min/median/p95/samples）、基线比较、能力清单、凭证 hash、失败原因、退出码映射；schema 校验失败即 UNKNOWN/FAIL，不猜测。
+- 默认写入 `<global.data>/harness/evaluation/reports/<timestamp>-<scope>/`（如交付 runtime 报告同时写 runtime state 并在仓库基线提交引用报告摘要；用户环境本地评估写本地全局数据目录）；`--report <path>` 可显式导出；TUI/CLI 显示最新及历史路径；保留策略默认最近 N（10）/30 天自清理，基线/凭证记录保留更久；**不写项目目录**（报告只在 `.gitignore` 外由显式导出控制）。
+- 报告/凭证只读投影进 RPC/工具：`evaluation.latest/summary/history/detail`，TUI/`scheduler status`/`harness status/doctor` 可查；报告不自动注入 LLM 上下文。
+
+### 6.6.2 TUI 感知
+
+- 新增 `/evaluation` 面板（与现有 `/workloop` 同风格，只读 `harness.db`/评估报告文件/RPC）：
+  - 顶部：最新评估状态（PASS/FAIL/STALE/UNKNOWN）、scope（delivery/user-env）、版本/commit/环境指纹、生成时间/评估器版本、整体结论；
+  - 维度 scorecard：功能/兼容迁移/性能资源/可靠性/安全/可观测UX/运维/工程质量 各 PASS/FAIL/SKIP/UNKNOWN + 失败数；
+  - 指标与趋势：当前值 vs 历史最佳基线（差值/百分比/是否退步）、最近 N 版本趋势（无回归/改善标记、优化证据）、环境/基线来源；
+  - 待处理/债务：失败项建议动作、waiver 到期/复审、评估债务任务、报告路径；
+  - 历史报告列表：按时间/版本选择查看详情；`e` 显式触发 quick 评估（后台异步入队/运行、显示进度/可取消、不阻塞 TUI/不自动跑 full/soak；用户显式确认才运行），RPC `changed`/事件刷新。
+- 全局状态栏/提示区轻量指示：有报告时显示 `eval ✓ / ! / ?` + 维度失败数/退步提示；无评估记录/未使用时隐藏或仅 `eval —`，不运行任何后台评估、不扫描环境、不阻塞启动；TUI 刷新只读取已存在报告/状态（零评估负担，遵循最高纪律三/评估零负担）。
+- workloop 任务/Job 详情关联：评估相关 Task/Job 展示 evaluation report path/hash、维度结果、before/after 指标、是否通过 gate；未通过/劣化任务显示阻塞原因与建议重试命令。
+- 通知策略：仅失败/回归(`DELIVERABLE_REGRESSION`/`FAIL`)/安全风险/环境不足/waiver 到期等 attention 类发 notify（一次去重）；PASS/首次标定静默入报告/TUI，不推送不打扰；报告/趋势/债务可查。
+
 ## 7. 第一批注册指标（当前交付 + 后续切片扩展）
 
 - 时延（中位数/min/p95，重复采样）：`install_ms`、`version_ms`、`service_ready_ms`、`api_flag_ms`、`warmup_ms`、`restart_warmup_ms`；后续：`scheduler_tick_ms`、`claim_latency_ms`、`dispatch_latency_ms`、`recovery_ms`、`progress_visible_latency_ms`。
@@ -146,7 +169,8 @@
 4. **WL-EVAL-MIGRATION**：升级/回滚（previous artifact）、旧 `~/.ai`/冲突/tombstone/只读、旧 DB/配置/OpenSpec fixtures、迁移零丢失与回滚断言、报告。
 5. **WL-EVAL-SECURITY**：运行态安全对抗套件（guard/fence/权限/子会话/路径/shell/秘密/包完整性/只读无网/审批自批）+ 反向样本零容忍门禁。
 6. **WL-EVAL-UX**：可观测/UX 场景（进度感知、待你处理、通知噪音/SLO、摘要去重、不注入上下文、无伪造 ETA/黑盒）与 workloop 自迭代优化任务生成/限流/dedupe/before-after 门禁。
-7. **WL-EVAL-ENV**：环境要求 profile 版本化/构建嵌入、目标环境评估入口（opencode CLI/命令扩展，惰性加载）、quick/full/soak 模式、环境指纹、本地基线自动棘轮、归因封闭集与退出码、脱敏本地报告、显式 `--require` 门禁、零上传/不自动改系统；含 fresh/劣化/环境不足/配置/安全/UNKNOWN 场景反向样本，以及“未调用评估=零负担”自动化断言（无进程/无文件/无网络/无启动/无内存/体积基线门禁）。
-8. **WL-EVAL-SELF**：自进化治理（waiver 到期/债务任务、指标/场景 deprecation、阈值受保护变更/审批/审计、评估套件自检/变异/假通过检查、趋势报告与长期 soak）。
+8. **WL-EVAL-ENV**：环境要求 profile 版本化/构建嵌入、目标环境评估入口（opencode CLI/命令扩展，惰性加载）、quick/full/soak 模式、环境指纹、本地基线自动棘轮、归因封闭集与退出码、脱敏本地报告、显式 `--require` 门禁、零上传/不自动改系统；含 fresh/劣化/环境不足/配置/安全/UNKNOWN 场景反向样本，以及“未调用评估=零负担”自动化断言（无进程/无文件/无网络/无启动/无内存/体积基线门禁）。
+9. **WL-EVAL-TUI**：Markdown+JSON 双格式报告写到全局数据目录并保留/清理、RPC 只读投影、`/evaluation` TUI 面板（scorecard/指标趋势/历史/债务/报告路径）、全局状态栏轻量指示、显式 `e` 异步 quick 评估/取消、workloop 详情关联、主会话摘要查询、失败/waiver 通知去重；评估未使用时 TUI 零负担与报告不注入上下文测试。
+10. **WL-EVAL-SELF**：自进化治理（waiver 到期/债务任务、指标/场景 deprecation、阈值受保护变更/审批/审计、评估套件自检/变异/假通过检查、趋势报告与长期 soak）。
 
 每步必须交付：可运行入口、Dev Gate 测试+反向样本、运行态/评估证据、性能基线不劣化、文档/废弃计划、存量影响矩阵、回滚/flag；缺项不得进入下一阶段。
