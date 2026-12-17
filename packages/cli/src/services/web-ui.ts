@@ -3,11 +3,14 @@ import { Effect, FileSystem } from "effect"
 import { HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { createHash } from "node:crypto"
 import { load, type AssetMap, type BrotliMap } from "../app-assets"
+import { proxyWorkloop, type WorkloopProxyOptions } from "./workloop-proxy"
 
 export const handler = Effect.fn("cli.web-ui.handler")(function* (options?: {
   readonly assets?: AssetMap
   readonly brotli?: BrotliMap
   readonly immutable?: boolean
+  /** 同源反代 `/workloop` 到 workloop 管理台服务的解析选项。 */
+  readonly workloop?: WorkloopProxyOptions
 }) {
   const fileSystem = yield* FileSystem.FileSystem
   const assets = options?.assets
@@ -22,6 +25,10 @@ export const handler = Effect.fn("cli.web-ui.handler")(function* (options?: {
     Effect.gen(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest
       const url = URL.parse(request.url, "http://localhost")
+      // 同源反代 workloop 管理台（/workloop 与 /workloop/*）：保留 SSE/CSRF，未命中或服务离线显式 503。
+      if (url && (url.pathname === "/workloop" || url.pathname.startsWith("/workloop/"))) {
+        return yield* proxyWorkloop(request, url, options?.workloop)
+      }
       // Serve the web shell before API authentication so a signed-out browser gets the app's sign-in screen.
       if (
         !url ||
