@@ -3,7 +3,7 @@ import type { TaskDetail, TaskStats, TaskSummary } from "@opencode/harness/workl
 type WorkloopTaskStatus = TaskSummary["status"]
 type Evidence = TaskDetail["evidence"][number]
 
-export const STATS_ORDER: readonly WorkloopTaskStatus[] = ["running", "pending", "blocked", "done", "cancelled"]
+export const STATS_ORDER: readonly WorkloopTaskStatus[] = ["running", "pending", "blocked", "done", "skipped", "cancelled"]
 
 const STATUS_LABEL: Record<WorkloopTaskStatus, string> = {
   pending: "pending",
@@ -11,6 +11,7 @@ const STATUS_LABEL: Record<WorkloopTaskStatus, string> = {
   done: "done",
   blocked: "blocked",
   cancelled: "cancelled",
+  skipped: "skipped",
 }
 
 const STATUS_RANK: Record<WorkloopTaskStatus, number> = {
@@ -18,7 +19,8 @@ const STATUS_RANK: Record<WorkloopTaskStatus, number> = {
   pending: 1,
   blocked: 2,
   done: 3,
-  cancelled: 4,
+  skipped: 4,
+  cancelled: 5,
 }
 
 export function statusLabel(status: WorkloopTaskStatus): string {
@@ -30,11 +32,12 @@ export function statusMarker(status: WorkloopTaskStatus): string {
   if (status === "pending") return "○"
   if (status === "done") return "✓"
   if (status === "blocked") return "✗"
+  if (status === "skipped") return "↷"
   return "–"
 }
 
 export function emptyStats(): TaskStats {
-  return { pending: 0, running: 0, done: 0, blocked: 0, cancelled: 0 }
+  return { pending: 0, running: 0, done: 0, blocked: 0, cancelled: 0, skipped: 0 }
 }
 
 export function statsEntries(stats: TaskStats) {
@@ -69,6 +72,8 @@ export function defaultSelection(tasks: ReadonlyArray<TaskSummary>): string | un
 export function formatTaskMeta(task: TaskSummary): string {
   const parts = [`p${task.priority}`, `attempt ${task.attempts}/${task.maxAttempts}`]
   if (task.status === "running") {
+    if (task.workerPhase) parts.push(task.workerPhase)
+    if (task.recoveryAttempts) parts.push(`recover ${task.recoveryAttempts}`)
     if (task.sessionID) parts.push(task.sessionID)
     parts.push(formatElapsed(task.elapsedMs))
   }
@@ -109,6 +114,18 @@ export function detailSummaryItems(detail: TaskDetail) {
     { label: "session", value: detail.sessionID ?? "—" },
     { label: "elapsed", value: formatElapsed(detail.elapsedMs) },
     { label: "origin", value: detail.origin ?? "—" },
+    ...(detail.workerPhase === undefined ? [] : [{ label: "worker", value: detail.workerPhase }]),
+    ...(detail.recoveryAttempts === undefined
+      ? []
+      : [
+          {
+            label: "recovery",
+            value: `${detail.recoveryAttempts}${detail.lastRecoveryAction === undefined ? "" : ` (${detail.lastRecoveryAction})`}`,
+          },
+        ]),
+    ...(detail.probeFailures === undefined || detail.probeFailures === 0
+      ? []
+      : [{ label: "probe failures", value: String(detail.probeFailures) }]),
     ...(detail.agent === undefined ? [] : [{ label: "agent", value: detail.agent }]),
     ...(detail.model === undefined ? [] : [{ label: "model", value: detail.model }]),
   ]

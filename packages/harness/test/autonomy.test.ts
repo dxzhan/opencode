@@ -55,6 +55,7 @@ const baseConfig = (overrides: Partial<AutonomyConfig> = {}): AutonomyConfig => 
   checkTimeoutMs: 10_000,
   checkIntervalMs: 60_000,
   noCandidateLimit: 2,
+  roundDeadlineMs: 45 * 60_000,
   humanStop: ["destructive", "push", "contract", "money", "compliance"],
   ...overrides,
 })
@@ -72,6 +73,7 @@ function configSource(overrides: Record<string, string> = {}): string {
     check_timeout_ms: "10000",
     check_interval_ms: "60000",
     no_candidate_limit: "2",
+    round_deadline_ms: "2700000",
     human_stop: '["destructive", "push", "contract", "money", "compliance"]',
     ...overrides,
   }
@@ -119,6 +121,8 @@ describe("native autonomy anchor parsing", () => {
     expect(() => parseAutonomyConfig(configSource({ schema_version: "2" }))).toThrow(/schema_version=2/)
     expect(() => parseAutonomyConfig(configSource({ human_stop: '["push"]' }))).toThrow(/human_stop 不得删除默认项/)
     expect(() => parseAutonomyConfig(configSource({ focus_cycle: "[]" }))).toThrow(/focus_cycle 不能为空/)
+    expect(() => parseAutonomyConfig(configSource({ round_deadline_ms: "0" }))).toThrow(/round_deadline_ms/)
+    expect(parseAutonomyConfig(configSource()).roundDeadlineMs).toBe(2_700_000)
     expect(() => parseAutonomyConfig(configSource({ status: '"running"' }))).toThrow(/status 只能是/)
   })
 
@@ -161,6 +165,12 @@ describe("native autonomy candidate planning", () => {
       dependsOn: [],
     })
     expect(first[0]!.brief).toContain("human_stop: destructive/push/contract/money/compliance")
+    expect(first[0]!.candidate).toEqual({
+      evidence: "check:typecheck:exit=1",
+      acceptance: "修复 typecheck 后 check_command 返回 0，且流水线 dev/test/doc 证据全部 pass",
+      impact: "恢复门禁 typecheck 为绿，阻断缺陷继续流入后续任务",
+      fingerprint: "check:typecheck",
+    })
 
     const pending = [
       {
@@ -203,7 +213,11 @@ describe("native autonomy candidate planning", () => {
     const first = nextSelfDraft(config, [], { directory: "/project", now: 1_000 })
     expect(first.kind).toBe("task")
     if (first.kind !== "task") throw new Error("expected task")
-    expect(first.draft).toMatchObject({ code: "WL-SELF-CORRECTNESS", origin: "workloop:self:correctness" })
+    expect(first.draft).toMatchObject({
+      code: "WL-SELF-CORRECTNESS",
+      origin: "workloop:self:correctness",
+      candidate: { evidence: "self:correctness:iteration=1", fingerprint: "self:correctness:1" },
+    })
 
     const task = (code: string, focus: string, createdAt: number) => ({
       id: code,
@@ -248,6 +262,9 @@ describe("native autonomy candidate planning", () => {
     )
     expect(atLimit).toEqual({ kind: "rate_limited", count: 3 })
     expect(nextSelfDraft(baseConfig({ selfImprove: false }), [], { directory: "/p", now: 1 }).kind).toBe("disabled")
+    expect(
+      nextSelfDraft(baseConfig(), [], { directory: "/p", now: 1, safeMode: true }),
+    ).toEqual({ kind: "safe_mode" })
   })
 })
 
@@ -346,10 +363,13 @@ describe("native autonomy replenish loop", () => {
     const env = await setup(configSource({ self_improve: "false", no_candidate_limit: "2", check_command: '"none"' }))
     try {
       const first = await env.replenish({ now: 1_000 })
-      expect(first.status).toBe("no_candidates")
+      expect(first.status).toBe("safe_mode")
       expect(first.state.noCandidateTicks).toBe(1)
+      expect(first.state.safeMode).toBe(true)
+      expect(first.notices[0]).toMatchObject({ kind: "workloop.autonomy_safe_mode", level: "warning" })
       const second = await env.replenish({ now: 2_000 })
       expect(second.status).toBe("suspended")
+      expect(second.state.safeMode).toBe(true)
       expect(second.notices[0]).toMatchObject({ kind: "workloop.autonomy_suspended", level: "error" })
       const third = await env.replenish({ now: 3_000 })
       expect(third.status).toBe("suspended")
@@ -359,7 +379,14 @@ describe("native autonomy replenish loop", () => {
       const refreshed = await env.replenish({ now: 4_000 })
       expect(refreshed.status).toBe("no_candidates")
       expect(refreshed.state.noCandidateTicks).toBe(1)
+      expect(refreshed.state.safeMode).toBeUndefined()
       expect(refreshed.state.suspendedAt).toBeUndefined()
+      const safe = await env.replenish({ now: 5_000 })
+      expect(safe.status).toBe("safe_mode")
+      expect(safe.notices[0]).toMatchObject({ kind: "workloop.autonomy_safe_mode" })
+      const paused = await env.replenish({ now: 6_000 })
+      expect(paused.status).toBe("suspended")
+      expect(paused.notices[0]).toMatchObject({ kind: "workloop.autonomy_suspended" })
     } finally {
       await env.cleanup()
     }
@@ -397,6 +424,81 @@ describe("native autonomy replenish loop", () => {
       await expect(env.replenish({ now: 1_000 })).rejects.toThrow(/check_timeout_ms 必须是 >= 1/)
     } finally {
       await env.cleanup()
+    }
+  })
+
+  test("persists check timing during cooldown and skips self-drafting while a gate failure is blocked", async () => {
+    const cooldownEnv = await setup(
+      configSource({
+        check_command: '"true"',
+        check_interval_ms: "60000",
+        focus_cycle: '["correctness"]',
+        focus_cooldown_ms: "100000",
+      }),
+    )
+    try {
+      const existing = await run(
+        cooldownEnv.store.add({
+          code: "WL-SELF-CORRECTNESS",
+          title: "old",
+          brief: "old",
+          origin: "workloop:self:correctness",
+          candidate: { evidence: "self:test", acceptance: "test", impact: "test", fingerprint: "self:old" },
+        }),
+      )
+      await run(cooldownEnv.store.update(existing, { status: "done", finishedAt: Date.now() + 1_000 }))
+      let runs = 0
+      const passing: CheckRunner = async () => {
+        runs += 1
+        return { exitCode: 0, output: "ok", timedOut: false }
+      }
+      const now = Date.now() + 50_000
+      const first = await cooldownEnv.replenish({ now, runCheck: passing })
+      expect(first.status).toBe("cooldown")
+      expect(runs).toBe(1)
+      expect((await run(readAutonomyState(cooldownEnv.storage, cooldownEnv.work))).lastCheckAt).toBe(now)
+      const second = await cooldownEnv.replenish({ now: now + 1, runCheck: passing })
+      expect(second.status).toBe("cooldown")
+      expect(runs).toBe(1)
+    } finally {
+      await cooldownEnv.cleanup()
+    }
+
+    const gateEnv = await setup(
+      configSource({
+        check_command: '"false"',
+        self_improve: "true",
+        focus_cycle: '["correctness"]',
+        no_candidate_limit: "3",
+      }),
+    )
+    try {
+      const existing = await run(
+        gateEnv.store.add({
+          code: "WL-GATE-TYPECHECK",
+          title: "gate",
+          brief: "gate",
+          origin: "workloop:check:typecheck",
+          candidate: { evidence: "check:typecheck", acceptance: "green", impact: "gate", fingerprint: "check:typecheck" },
+        }),
+      )
+      await run(gateEnv.store.update(existing, { status: "blocked", blockedReason: "old failure" }))
+      const result = await gateEnv.replenish({
+        now: 1_000,
+        runCheck: async () => ({ exitCode: 1, output: "✗ typecheck: fail", timedOut: false }),
+      })
+      expect(result.status).toBe("no_candidates")
+      expect(result.created).toEqual([])
+      const tasks = await run(gateEnv.store.list())
+      expect(tasks.map((task) => task.code)).toEqual(["WL-GATE-TYPECHECK"])
+      expect(await run(readAutonomyState(gateEnv.storage, gateEnv.work))).toMatchObject({
+        lastCheckAt: 1_000,
+        lastCheckExit: 1,
+        lastCheckFailures: ["typecheck"],
+        noCandidateTicks: 1,
+      })
+    } finally {
+      await gateEnv.cleanup()
     }
   })
 

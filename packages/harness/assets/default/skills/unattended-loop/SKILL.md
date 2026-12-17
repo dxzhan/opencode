@@ -1,113 +1,106 @@
 ---
 name: unattended-loop
-description: 无人值守工作循环：每 5 分钟一拍，DAG 待办持续补货，按 BUG→优化→功能推进，单轮 45 分钟硬上限，空池即事故。Use when the user says 进入无人值守模式 / 继续工作循环 / 每5分钟推进 / 自动迭代，or asks what the loop should do next, how to replenish todos, or when to stop. Examples: "进入无人值守模式", "继续工作循环", "每5分钟推进", "待办空了怎么办", "什么时候停"
+description: 无人值守工作循环（原生 workloop）：插件内确定性 tick、DAG 补货、worker 监控/续作/重派、SAFE 模式与可观测心跳，不靠模型自律维持主循环。Use when the user says 进入无人值守模式 / 继续工作循环 / 每5分钟推进 / 自动迭代，or asks what the loop should do next, how to replenish todos, or when to stop. Examples: "进入无人值守模式", "继续工作循环", "每5分钟推进", "待办空了怎么办", "什么时候停"
 ---
 
-# 无人值守工作循环（Unattended Loop）
+# 无人值守工作循环（Native Unattended Loop）
 
-- **文档产出**：via doc-freshness
+> 本 skill 是无人值守语义的唯一合同；原生实现位于 `packages/harness`（`HarnessPlugin` + `workloop/`），
+> 旧 `python3 ~/.ai/scripts/loop-tick.py` 与旧 YAML 锚点只对未安装原生插件的旧项目保留，不再是本机主路径。
+> 最高纪律：**能力固化优先于模型自律**。凡是能机械判定的约束，必须落在代码、hook、门禁与测试里，
+> 不能只写在任务 brief / prompt 里。
 
-> 本 skill 是「无人值守」的唯一合同；项目参数在 `<项目>/.ai/loop-project.md`，进度锚仍是 `<项目>/.ai/memory/active-task.md`。
-> 本 skill **不复制** `~/.ai/skills/dev-loop/SKILL.md`、`~/.ai/harness/topics/verify-loop.md`、`~/.ai/harness/closure.md`、`~/.ai/harness/handoff.md` 的流程；只补它们没覆盖的四件事：常驻 tick、DAG 补货、单轮硬上限、空池事故。
+- **文档产出**：via doc-freshness（本 skill 涉及的文档登记与核实一律走它）
 
 ## 0. 一句话
 
-外环每拍补货并选一个 DAG-ready 节点；内环按 verify-loop 做完一个切片；**待办空了是事故，不是休息**。
+插件每 15s 做一拍确定性 tick（不调模型）：校验实例租约 → 监控/续作/重派 worker → 认领 DAG-ready 任务 →
+用流水线证据结算 → 池空时原生补货。**待办空了是事故，不是休息；worker 卡住必须被发现，不能无限等待。**
 
-## 1. 适用 / 不适用
-
-适用：用户说「进入无人值守模式 / 继续工作循环 / 每 5 分钟推进 / 自动迭代」，或要求常驻发现并推进 BUG、优化、功能。
-不适用：一次性问答、只读分析、需要人全程裁决的探索。此时用 `~/.ai/skills/dev-loop/SKILL.md` 或直接执行。
-
-## 2. 三层载体（单一源）
+## 1. 三层载体（单一源）
 
 | 层 | 载体 | 装什么 | 缺了怎么办 |
 |---|---|---|---|
-| 合同 | 本 skill | tick、DAG、停机、证据 | — |
-| 参数 | `<项目>/.ai/loop-project.md` | 命令、日志源、预算、闸门 | `E_ANCHOR_MISSING`，MUST NOT 取默认值 |
-| 状态 | `harness.db` | todo / todo_edge / sched_run / evidence / event_log / plugin_heartbeat | 先初始化，MUST NOT 退回双写 |
-| 进度 | `<项目>/.ai/memory/active-task.md` | D2/D3 锚 | 按 `~/.ai/harness/handoff.md` 处理 |
-| 人读视图 | 项目待改进台账 | 只读投影 | 由脚本生成，MUST NOT 手改后再当事实源 |
+| 合同 | 本 skill | tick、DAG、监控、停机、证据 | — |
+| 参数 | 全局记忆 `.../harness/loop-project.toml`（优先），只读回退 `<项目>/.ai/loop-project.toml` | 检查命令、预算、focus、round_deadline、闸门 | `E_AUTONOMY_CONFIG`，MUST NOT 取默认值 |
+| 状态 | `<global.data>/harness/harness.db`（`harness_state` + `harness_lease`） | 任务/DAG/证据、autonomy 状态、心跳、审批、通知、实例租约 | 自建库自动迁移；更高 schema 拒绝降级打开 |
+| 可观测 | `harness.db` 心跳/任务字段 + `observe` / TUI | 只读投影；MUST NOT 把报告自动注入 LLM 上下文 | 外部只读门禁判 stale |
 
-## 3. 两层循环
+**参数锚点必填（严格键校验，未知键/重复键/缺项直接报错）**：
+`schema_version`、`status`、`task_code_prefix`、`self_improve`、`focus_cycle`、
+`focus_cooldown_ms`、`daily_task_limit`、`check_command`、`check_timeout_ms`、`check_interval_ms`、
+`no_candidate_limit`、`round_deadline_ms`、`human_stop`；可选 `worker_agent`、`worker_model`。
+`status` 仅 `draft|paused|active`；`human_stop` 不得删除默认 `destructive/push/contract/money/compliance`。
+
+模板：`~/.ai/skills/unattended-loop/templates/loop-project.toml`（旧 `loop-project.md` 仅作 legacy 说明）。
+
+## 2. 两层循环
 
 ```
-外环（常驻，不因“没活”停）
-  R1 补货 → R2 选一个 ready 节点 → 内环
-内环（单切片，verify-loop 管停机）
-  R0 读锚 → R3 判级 → R4 实施 → R5 验证 → R6 收尾 → 回外环
+外环（插件常驻 tick，15s 一拍；不调模型）
+  R1 实例租约/fence → R2 监控每个 running worker → R3 认领一个 ready 节点 → 内环
+  R3 不成立时：池空才跑补货（autonomy check / focus 自我迭代）
+内环（worker 会话单切片，流水线证据管停机）
+  R0 读锚 → R3 实施 → R4 验证 → R5 收尾；完成由 dev/test/doc 证据机械判定
 ```
 
-## 4. 一拍 tick（确定性优先）
+## 3. tick（确定性优先）
 
-1. clock-in：读锚；`status` 不是 `active` ⇒ 拒跑；写 `plugin_heartbeat`。
-2. 扫来源：`event_log` 游标 + 锚点声明的日志 + 门禁/覆盖率/指标。**规则先筛**，只有新类型或价值判断才调模型。
-3. 有发现 ⇒ 在同一事务建 `todo` 节点 + `depends_on` 边 + 证据指纹；重复指纹不建。
-4. DAG 完整性：环 / 孤儿边 / 重复节点 ⇒ `E_DAG_INVALID`，本拍不入队；前置失败或取消 ⇒ 后继标 `skipped: upstream_failed:<code>`，不阻塞其它分支。
-5. `ready` = 前置全 `done` 且未命中人机闸门。
-6. 选一个：默认 BUG > 优化 > 功能；连续 5 轮都是 BUG 且功能/优化 ready ⇒ 强制选后者。
-7. 有 ready ⇒ 入队一条（单项目串行），由执行器认领；无 ready ⇒ 进入补货轮（允许调模型），补货仍为 0 ⇒ `E_NO_CANDIDATES`（见第 5、8 节）。
+1. **租约与重入 fencing**：`harness_lease` 用 SQLite `BEGIN IMMEDIATE` 原子获取/续期；owner=插件实例 UUID，
+   epoch 每次接管递增。旧实例假死超过 TTL 后新实例接管；旧实例恢复后 `verify/renew/release` 全部失败，
+   必须自停，不能覆盖新心跳或任务写入。清理退出时 release（软释放保留 epoch 轨迹）。
+2. **心跳**：每拍写 `harness/workloop/<encoded-project>/autonomy/heartbeat`：`at/tick/ready/状态计数/verdict/owner/epoch/phase`。
+   长 check 期间由 `onCheckProgress` 周期性续租并刷新心跳（`phase=autonomy_check`）；
+   外部只读门禁 `~/.ai/gates/check-native-workloop-heartbeat.sh` 只判新鲜度，不调模型。
+   心跳过期即判假死；可配合最小 automation/模型巡检触发恢复，但模型只做异常巡检，不做主循环。
+3. **worker 监控（每个派出的 worker 都必须被监控，不允许一直等返回）**：
+   - 每拍对 running 任务探测 `session.context`，单次探测硬超时 10s；中断/续作 prompt 硬超时 5s。
+   - 探测 idle ⇒ 立即跑流水线证据结算；active ⇒ 刷新 `lastProbeAt/heartbeatAt`。
+   - 探测失败 ⇒ 累加 `probeFailures`、标 `workerPhase=stalled`、记 `stalledSince` 并通知。
+   - 租约过期 / 探测失败达阈值 / 会话不可用 ⇒ 进入恢复：
+     * 会话仍可用且 `recoveryAttempts < maxResumes`（默认 1）⇒ **同会话续作**：中断旧执行 + 发续作 prompt，换新租约；
+     * 续作失败/次数耗尽/会话 unavailable ⇒ **重新派出**：中断旧会话，`failTask` 走有界重试/新 session；
+       attempts/maxAttempts 耗尽才 `blocked` 并通知；`recoveryAttempts` 跨重派保留作审计累计。
+   - 可观测字段：`workerPhase(lastProbeAt/stalledSince/probeFailures/recoveryAttempts/lastRecoveryAction/lastRecoveryAt)`
+     写入任务并投影到 `observe` / TUI；状态变化写 `workloop.worker_stalled|resumed|redispatched|recovered` 通知。
+4. **DAG**：`dependsOn` 必须存在且无环；前置 `blocked/cancelled/skipped` 时后继机械标 `skipped`
+   （`blockedReason=upstream_failed:<code>`，可手动 `retry`），不阻塞其他分支；新建依赖失败节点的任务入池即 skipped。
+5. **认领**：只有租约持有者、所有前置 `done`、未到 `nextAutoAt`、且非 running 阻塞时才可认领；
+   默认优先级数值越大越先，自动门禁修复 `WL-GATE-*` 优先级 95、自我迭代 `WL-SELF-*` 75。
+6. **结算**：只认 `pipeline.toml` 阶段 assert/exit 证据，不采信 worker 自述；任一阶段失败按
+   stage `max_attempts`/`backoff_s` 与任务 `maxAttempts` 有界退避重试，耗尽才 blocked。
 
-每拍 MUST 写一行状态（时间、ready 数、在跑轮次、最后事件、结论）。有在跑轮次或已入队时，额外空闲拍 **MUST NOT** 调模型；池空不是空闲，按补货轮处理。
+## 4. 补货（发现即补，不等水位）
 
-**机械实现**：`python3 ~/.ai/scripts/loop-tick.py`（P2 已交付，无模型调用）。退出码即判据：`0` 池非空 / `1` 空池事故 / `2` 判据不可得 / `3` 未激活。
-补货只扫**机械来源**（`event_log` 的 error 行、项目 `commands.check` 的失败项）；台账未切分条目只计数、不硬造节点。自带 `LOOP_*` 事件不回灌成候选（否则「空池事故」会被下一拍当待办，自我循环）。
+只在池中无 `pending/running` 且 `status=active` 时补货：
+- 先跑 `check_command`（超时杀进程组返回 124）：失败按 `✗/❌` 或 `name: FAIL` 解析为 `WL-GATE-*` 修复任务，
+  同 `origin/fingerprint` 未完成去重，完成后复发生成 `-R2` 回归任务。
+- check 通过且 `self_improve=true` 时按 `focus_cycle` 轮转生成 `WL-SELF-*`（least count/oldest，受 focus_cooldown 与 daily_task_limit 约束）。
+- **候选准入四要素**机械强制：`candidate = {evidence, acceptance, impact, fingerprint}`；`origin` 以 `workloop:` 开头时缺任一直接 `E_WORKLOOP_INPUT` 拒绝。
+- **SAFE 模式与停机**：连续无候选达到 `no_candidate_limit - 1`（至少 1）进入 SAFE 模式并 warning 通知（暂停自我迭代，只保留门禁修复）；
+  达到 `no_candidate_limit` 自动挂起并 error 通知。配置指纹变化或 `workloop action=autonomy reset=true` 清除 SAFE/挂起；
+  `draft/paused` 不检查不建任务。每日自动上限由项目锚点 `daily_task_limit` 配置（项目裁决），不是硬编码总预算。
 
-## 5. 补货（发现即补，不等水位）
+## 5. 单轮硬上限
 
-| 来源 | 典型产出 | 判定方式 |
-|---|---|---|
-| 运行观测 | BUG、死信、审批积压、失败重跑 | `event_log` 增量 + 日志 |
-| 代码图谱 / 测试 | 死代码、重复实现、覆盖缺口 | 图谱查询 + 覆盖率 |
-| 性能台账 | 优化项、热点 | 已有指标 + 探针 |
-| 规格 / 路线图 | 未实现需求、里程碑 | living 规格对账 |
-| 评审 / 产品专家 | 功能扩展项 | dev-loop 的 6 条质量判据 |
+`round_deadline_ms`（默认语义 45m）写入任务 `leaseExpiresAt`；worker 监控按该租约判断超时并先续作再重派。
+内环完整停机仍按 `~/.ai/harness/topics/verify-loop.md`；本 skill 不重写评审/收尾/交接合同。
 
-**候选准入四要素**（缺一不入池）：证据指针、可机械判定的完成判据、影响面/收益估计、去重指纹。
-**边**：生成者 MUST 在同一事务声明 `depends_on`；不确定就写空数组并说明理由，MUST NOT 猜边。
-**去重**：`(project_id, code)` + 证据指纹（日志行 / 文件:行 / event id）。
-**补货 0 产出**：记 `E_NO_CANDIDATES`，列已扫来源与证据，升级给人；MUST NOT 硬凑或静默。
+## 6. 人机闸门（封闭集）+ 机械 guard
 
-## 6. 一轮执行（R0–R6）
+- 默认集合：`destructive / push / contract / money / compliance`；项目 MAY 增加，MUST NOT 删除默认项。
+- 工具执行前 `execute.before` 物理拦截敏感操作并建 pending 审批（默认 deny，到期自动 denied）；
+- workloop worker 会话额外受机械 guard：禁止 `approval action=decide` 自批、禁止改写 `pipeline.toml/loop-project.toml`；
+- brief 里的规则只是辅助提示，不是安全边界；关键约束必须由 hook/guard/pipeline 证据/测试证明。
 
-| 步 | 动作 | 判据 |
-|---|---|---|
-| R0 | 读锚、现算进度、取候选 | 锚与 DAG 一致 |
-| R1 | 写 before/阈值/回退点（仅优化类） | 写入后才允许看结果 |
-| R2 | 判级：DIRECT / REVIEW；功能类必须有 proposal | `~/.ai/harness/review-policy.md` |
-| R3 | 实施 | 受影响集先绿 |
-| R4 | 全量测试 + 反向样本 | 0 failed；三值 `met/not_met/inconclusive` |
-| R5 | 文档保鲜、图谱刷新、台账投影、锚、commit | 门禁 0；原子提交 |
-| R6 | 观测本轮副作用，发现即补货 | 新节点带证据 |
+## 7. 观测与外部门禁
 
-**45 分钟硬上限**：到点先写锚与证据，再走三路：可续跑 / 需升级 / 判失败。MUST NOT 静默拖到下一拍。
-**证据束**（写 `harness.db`）：round_id、todo code、命令+退出码+输出哈希、before/after（优化类）、阈值、commit sha、门禁退出码、跳过原因。
-**无量化正向 ⇒ 回退**：优化类没有可复现的正向数据就回退，并记否证结论；MUST NOT 只报口头单点。
+- `observe snapshot/report`、`workloop action=autonomy/status`、TUI `/workloop` 都只读 `harness.db`。
+- 外部只读门禁：`bash ~/.ai/gates/check-native-workloop-heartbeat.sh <项目目录>`，
+  环境变量 `HARNESS_DB`（可选）与 `LOOP_HEARTBEAT_MAX_AGE_S`（默认 600）。退出码：0 新鲜 / 1 缺失或过期 / 2 判据不可得。
+- 每拍心跳与 worker 状态变化入通知 feed；报告不自动注入会话上下文。
 
-## 7. 人机闸门（封闭集）
-
-- 默认集合：`destructive` / `push` / `contract` / `money` / `compliance`。
-- 项目锚点 MAY 增加，MUST NOT 删除默认项。
-- 命中 **候选级** 闸门 ⇒ 只跳过该候选，继续找其它 ready；MUST NOT 停掉整个循环。
-- 命中 **循环级** 闸门（凭据失效、基础设施不可用、连续事故）⇒ 停循环并报告。
-
-## 8. 停机与失败（与 verify-loop 分工）
-
-- 外环 **不因“没活”停**；空池是 `E_NO_CANDIDATES` 事故，先走补货轮。
-- 外环只在这几种情况停：用户明确停止、循环级闸门、心跳连续 6 拍（30 分钟）缺失 ⇒ `BLOCKED`。
-- 连续 2 次空池事故 ⇒ 进入 SAFE 模式（只修 BUG/已批准提案）+ 升级；连续 3 次 ⇒ 暂停 tick 等人工，MUST NOT 静默空转。
-- 内环停机按 `~/.ai/harness/topics/verify-loop.md` §三：判据全绿 + 反向搜索无新增，或达到显式上限。
-- 不设日总预算（项目裁决）；护栏是单轮 45 分钟、同因连续 3 次换方法、人机闸门。
-
-## 9. 观测（只读投影，不进 LLM 上下文）
-
-- `obs` / TUI 只读 `harness.db`；MUST NOT 把报告注入会话上下文（含 `ctx.session.synthetic`）。
-- 每拍一行状态；轮次结束或事故才写完整报告。
-- 心跳表 `plugin_heartbeat` 是插件存活判据；循环自身存活判据是 `event_log` 的 `LOOP_TICK`，
-  由门禁 `~/.ai/gates/check-loop-heartbeat.sh` 判定（active 项目超过 `tick.heartbeat_misses` 拍无拍点 ⇒ FAIL）。
-- `/tmp` marker 只作诊断缓存。
-
-## 10. 与其他契约的分工
+## 8. 与其他契约分工
 
 | 问题 | 去哪 | 本 skill 不做什么 |
 |---|---|---|
@@ -120,25 +113,19 @@ description: 无人值守工作循环：每 5 分钟一拍，DAG 待办持续补
 | 提交边界 | `~/.ai/gates/check-commit-cadence.sh` | 不重写原子提交 |
 | 测量与阈值 | `~/.ai/harness/criteria-evolution.md` | 不重写 M 表 |
 
-## 11. 项目锚点必填
+## 9. 已知失效形态（审计清单）
 
-`schema_version` / `status` / `project_slug` / `root` / `executor` / `ledger` / `task_code_prefix` / `tick.interval` / `tick.round_deadline` / `tick.feature_quota_every` / `tick.max_same_cause_failures` / `tick.heartbeat_misses` / `commands.{check,test_fast,test_full,doc_gate}` / `log_sources` / `gates.human_stop`。
-未知命令写 `none` 并注明原因，MUST NOT 留空或猜。缺任一必填 ⇒ `E_ANCHOR_MISSING`。
+- **prompt 模式 automation**：每 5 分钟一次模型回合，靠模型自律维持循环——生产主循环 MUST NOT 用 prompt automation；它只可做外部异常巡检。
+- **进程/插件同生共死**：tick 在插件进程内，服务挂掉心跳必 stale；用外部只读心跳门禁 + 最小巡检兜底。
+- **重入假死**：旧实例卡在租约/锁/长操作时不能阻止新实例接管；依赖 harness_lease epoch fencing + 外部 stale 判据 + worker 监控续作/重派。
+- **无限等待 worker**：所有 worker 探测/控制调用必须有硬超时；只等待返回等于没有监控。
+- **threshold 事后改**：门禁与候选四要素/人机闸门必须代码级拒绝，不能只靠“本次遵守”。
 
-## 12. 已知失效形态
+## 10. 接入清单
 
-- **prompt 模式 automation**：每 5 分钟一次模型回合（2026-12-15 实测）。生产 MUST 用 shell 动作 + 确定性 tick。
-- **automation 与 opencode 同生共死**：进程挂了定时器也不响；需外部心跳门禁兜底。
-- **日志源缺失**：`E_LOG_SOURCE_MISSING`，MUST NOT 猜路径。
-- **扁平待办**：会错位实施；DAG 是硬要求。
-- **阈值事后改**：P2 门禁拒绝；MUST NOT 用“本次遵守了”辩解。
-
-## 13. 接入清单
-
-1. 复制 `~/.ai/skills/unattended-loop/templates/loop-project.md` 到 `<项目>/.ai/loop-project.md`。
-2. 填参数，`status: draft`；缺项先补齐。`commands.check` MUST 自带解释器路径（裸 `python3` 缺依赖时会把环境问题误判成门禁红）。
-3. 初始化 `harness.db`（单库）。
-4. 跑 `python3 ~/.ai/scripts/loop-tick.py --self-test`（6 条样本）与 `--dry-run`，确认退出码语义。
-5. 建 automation：`every 5 minutes` + **shell** 动作 `python3 ~/.ai/scripts/loop-tick.py`（无模型调用）。
-6. 无异常后改 `status: active` 并清空 `activation_blockers`（两者不一致时脚本判 `E_ANCHOR_INCONSISTENT`）。
-7. 按 doc-freshness 登记锚点与 skill。
+1. 在全局项目记忆目录写 `harness/loop-project.toml`（可复制 `templates/loop-project.toml`），先 `status = "draft"` 补齐必填项。
+2. 写全局项目记忆 `harness/superagent/pipeline.toml`（阶段 `.ai` 兼容只读回退）。
+3. 用 `workloop action=autonomy` 检查锚点路径/状态/心跳；用 `workloop action=status` 看池。
+4. 外部挂只读心跳门禁；如需最小 automation，只让它检查门禁并在 stale 时触发恢复，不承担增量开发主循环。
+5. 确认后改 `status = "active"`，由原生 tick 自动补货/认领；人工可用 `workloop add` 登记带验收判据的任务。
+6. 文档变更按 doc-freshness 登记；旧 `loop-tick.py` 不再作为本机主路径。

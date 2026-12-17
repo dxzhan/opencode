@@ -81,6 +81,33 @@ describe("native harness.db", () => {
     })
   })
 
+  test("upgrades a v1 harness.db in place after premigrate backup and preserves state", async () => {
+    await withRoot(async (root) => {
+      const path = harnessDbPath(root)
+      mkdirSync(join(root, "harness"), { recursive: true })
+      // 手工构造旧版 v1：只有 harness_state，没有 harness_lease。
+      const legacy = new DatabaseSync(path)
+      legacy.exec(
+        "CREATE TABLE harness_state (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+      )
+      legacy.prepare("INSERT INTO harness_state (key, value, updated_at) VALUES (?, ?, ?)").run("legacy/key", "\"keep\"", 1)
+      legacy.exec("PRAGMA user_version = 1")
+      legacy.close()
+
+      const db = openHarnessDbAt(root)
+      try {
+        expect(db.version).toBe(HARNESS_DB_SCHEMA_VERSION)
+        expect(await run(db.storage.get("legacy/key"))).toBe("keep")
+        // 迁移前按规则生成 v1 校验备份；v2 harness_lease 可正常原子获取。
+        expect(existsSync(db.backupDirectory)).toBe(true)
+        expect(readdirSync(db.backupDirectory).some((name) => name.startsWith("harness-premigrate-v1-"))).toBe(true)
+        expect(db.leases.acquire("k", "owner", 1_000, 1_000)).toMatchObject({ acquired: true })
+      } finally {
+        db.close()
+      }
+    })
+  })
+
   test("rejects opening a newer schema version instead of silently downgrading", async () => {
     await withRoot(async (root) => {
       const path = harnessDbPath(root)
@@ -240,6 +267,11 @@ describe("harness.db growth control", () => {
         const put = (key: string, value: Record<string, unknown>) => run(db.storage.set(key, JSON.stringify(value)))
         await put("harness/workloop/p/task/old-done", { status: "done", finishedAt: now - 31 * DAY })
         await put("harness/workloop/p/task/old-cancelled", { status: "cancelled", updatedAt: now - 31 * DAY })
+        await put("harness/workloop/p/task/old-skipped", {
+          status: "skipped",
+          code: "skipped-old",
+          finishedAt: now - 31 * DAY,
+        })
         await put("harness/workloop/p/task/old-done-dep", {
           status: "done",
           code: "dep",
@@ -261,7 +293,7 @@ describe("harness.db growth control", () => {
         await put("harness/approval/p/request/pending-old", { status: "pending", expiresAt: now - 90 * DAY })
 
         const pruned = await run(pruneHarnessState(db.storage, { now }))
-        expect(pruned).toEqual({ tasks: 2, notifications: 2, approvals: 1, total: 5 })
+        expect(pruned).toEqual({ tasks: 3, notifications: 2, approvals: 1, total: 6 })
         expect(await run(db.storage.get("harness/workloop/p/task/recent-done"))).toBeDefined()
         expect(await run(db.storage.get("harness/workloop/p/task/old-pending"))).toBeDefined()
         expect(await run(db.storage.get("harness/workloop/p/task/old-done-dep"))).toBeDefined()

@@ -15,7 +15,7 @@ export function formatModelRef(model: ModelRefLike): string {
   return `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`
 }
 
-/** Pick the model of the newest non-workloop session in a newest-first page. */
+/** 在按时间倒序的会话列表里取最近一条非 workloop worker 会话的模型引用。 */
 export function pickRecentSessionModel(sessions: ReadonlyArray<SessionModelCandidate>): string | undefined {
   for (const session of sessions) {
     if (session.metadata?.source === WORKLOOP_SESSION_SOURCE) continue
@@ -24,7 +24,7 @@ export function pickRecentSessionModel(sessions: ReadonlyArray<SessionModelCandi
   return undefined
 }
 
-/** Explicit task model always wins; otherwise inherit from the project's most recent session. */
+/** 显式 task.model 永远优先；未指定时继承项目最近普通会话模型；都没有则返回 undefined 让宿主回退。 */
 export function resolveTaskModel(
   taskModel: string | undefined,
   sessions: ReadonlyArray<SessionModelCandidate>,

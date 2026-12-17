@@ -63,18 +63,107 @@ function atPointer(obj: unknown, pointer: string): unknown {
   return cur
 }
 
+function callArguments(text: string): { body: string; end: number } | undefined {
+  const open = text.indexOf("(")
+  if (open < 0) return undefined
+  let quoted = false
+  let escaped = false
+  let depth = 0
+  for (let index = open; index < text.length; index += 1) {
+    const ch = text[index]
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (ch === "\\" && quoted) {
+      escaped = true
+      continue
+    }
+    if (ch === '"') {
+      quoted = !quoted
+      continue
+    }
+    if (quoted) continue
+    if (ch === "(") depth += 1
+    if (ch === ")") {
+      depth -= 1
+      if (depth === 0) return { body: text.slice(open + 1, index), end: index + 1 }
+    }
+  }
+  return undefined
+}
+
+function splitArgs(body: string): string[] {
+  const out: string[] = []
+  let current = ""
+  let quoted = false
+  let escaped = false
+  for (const ch of body) {
+    if (escaped) {
+      current += ch
+      escaped = false
+      continue
+    }
+    if (ch === "\\" && quoted) {
+      current += ch
+      escaped = true
+      continue
+    }
+    if (ch === '"') {
+      quoted = !quoted
+      current += ch
+      continue
+    }
+    if (ch === "," && !quoted) {
+      out.push(current.trim())
+      current = ""
+      continue
+    }
+    current += ch
+  }
+  out.push(current.trim())
+  return out
+}
+
+function parseJsonAssertion(text: string): { path: string; pointer: string; expected: unknown } {
+  const call = callArguments(text)
+  if (!call) throw new CodedError("E_ASSERT_INPUT", `json 断言未闭合: ${text}`, 2)
+  const args = splitArgs(call.body)
+  if (args.length < 2) throw new CodedError("E_ASSERT_INPUT", `json 需要路径与指针: ${text}`, 2)
+  const suffix = text.slice(call.end).trim()
+  const rest = args.slice(1).join(",").trim()
+  if (suffix.startsWith("==")) {
+    return {
+      path: pathArg(args[0] ?? ""),
+      pointer: pathArg(rest),
+      expected: parseExpected(suffix.slice(2).trim()),
+    }
+  }
+  const eq = rest.indexOf("==")
+  if (eq < 0) throw new CodedError("E_ASSERT_INPUT", `json 需要指针 == 期望值: ${text}`, 2)
+  return {
+    path: pathArg(args[0] ?? ""),
+    pointer: pathArg(rest.slice(0, eq)),
+    expected: parseExpected(rest.slice(eq + 2)),
+  }
+}
+
 /** 从断言里提取需要采集 sha256 的文件路径（产物清单的唯一来源）。 */
 export function collectArtifactPaths(assertions: string[]): string[] {
   const out: string[] = []
   for (const raw of assertions) {
-    const m = CALL.exec(raw.trim())
+    const text = raw.trim()
+    if (text.startsWith("json(")) {
+      const call = callArguments(text)
+      if (!call) continue
+      const first = splitArgs(call.body)[0]
+      if (first !== undefined && first !== "") out.push(pathArg(first))
+      continue
+    }
+    const m = CALL.exec(text)
     if (!m) continue
     const verb = m[1]
     if (verb === "file_exists" || verb === "file_nonempty") out.push(pathArg(m[2] ?? ""))
-    else if (verb === "json") {
-      const first = (m[2] ?? "").split(",")[0] ?? ""
-      out.push(pathArg(first))
-    }
   }
   return [...new Set(out)]
 }
@@ -100,6 +189,17 @@ export function evaluateAssertions(assertions: string[], ctx: AssertContext): As
         return { verb: text, ok, detail: `${name}=${actual} ${op} ${target}` }
       }
 
+      if (text.startsWith("json(")) {
+        const assertion = parseJsonAssertion(text)
+        const p = resolvePath(ctx.projectRoot, assertion.path)
+        const value = atPointer(readJson(p), assertion.pointer)
+        return {
+          verb: text,
+          ok: JSON.stringify(value) === JSON.stringify(assertion.expected),
+          detail: `${assertion.pointer}=${JSON.stringify(value)}`,
+        }
+      }
+
       const call = CALL.exec(text)
       if (!call) throw new CodedError("E_ASSERT_UNKNOWN_VERB", `无法解析断言: ${text}`, 2)
       const verb = call[1] ?? ""
@@ -112,21 +212,6 @@ export function evaluateAssertions(assertions: string[], ctx: AssertContext): As
           return { verb: text, ok: false, detail: `文件为空: ${p}` }
         }
         return { verb: text, ok: true, detail: p }
-      }
-
-      if (verb === "json") {
-        const parts = args.split(",")
-        if (parts.length < 2) throw new CodedError("E_ASSERT_INPUT", `json 需要路径与指针: ${text}`, 2)
-        const p = resolvePath(ctx.projectRoot, pathArg(parts[0] ?? ""))
-        const pointer = pathArg(parts.slice(1).join(","))
-        const value = atPointer(readJson(p), pointer)
-        const expectedRaw = text.slice(text.indexOf("==") + 2).trim()
-        const expected = parseExpected(expectedRaw)
-        return {
-          verb: text,
-          ok: JSON.stringify(value) === JSON.stringify(expected),
-          detail: `${pointer}=${JSON.stringify(value)}`,
-        }
       }
 
       if (verb === "cmd") {
@@ -152,9 +237,10 @@ export function evaluateAssertions(assertions: string[], ctx: AssertContext): As
 }
 
 function parseExpected(raw: string): unknown {
-  if (raw === "true") return true
-  if (raw === "false") return false
-  if (raw === "null") return null
-  if (/^-?\d+(?:\.\d+)?$/.test(raw)) return Number(raw)
-  return pathArg(raw)
+  const text = raw.trim()
+  if (text === "true") return true
+  if (text === "false") return false
+  if (text === "null") return null
+  if (/^-?\d+(?:\.\d+)?$/.test(text)) return Number(text)
+  return pathArg(text)
 }

@@ -26,6 +26,7 @@ function statusColor(theme: Theme, status: TaskStatus) {
   if (status === "running") return theme.text.feedback.warning.base
   if (status === "done") return theme.text.feedback.success.base
   if (status === "blocked") return theme.text.feedback.error.base
+  if (status === "skipped") return theme.text.muted
   if (status === "cancelled") return theme.text.faint
   return theme.text.muted
 }

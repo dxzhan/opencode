@@ -54,6 +54,56 @@ describe("native workloop task store", () => {
     expect((await run(store.claimNext()))?.code).toBe("B")
   })
 
+  test("上游 blocked/cancelled/skipped 时机械传播 skipped，不阻塞其他分支，并可手动 retry", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    const a = await run(store.add({ code: "A", brief: "a" }))
+    await run(store.add({ code: "B", brief: "b", dependsOn: ["A"] }))
+    await run(store.add({ code: "C", brief: "c", dependsOn: ["B"] }))
+    await run(store.add({ code: "D", brief: "d", dependsOn: ["A"] }))
+    await run(store.add({ code: "E", brief: "e", priority: 10 }))
+
+    // 上游 blocked：整条依赖链都标 skipped，独立分支 E 仍可 ready/认领。
+    await run(store.blockTask(a, "boom", { now: 1_000 }))
+    const afterBlock = await run(store.list())
+    expect(afterBlock.find((t) => t.code === "B")).toMatchObject({
+      status: "skipped",
+      blockedReason: "upstream_failed:A",
+      finishedAt: 1_000,
+    })
+    expect(afterBlock.find((t) => t.code === "C")).toMatchObject({
+      status: "skipped",
+      blockedReason: "upstream_failed:B",
+    })
+    expect(afterBlock.find((t) => t.code === "D")?.blockedReason).toBe("upstream_failed:A")
+    expect((await run(store.ready(1_001))).map((t) => t.code)).toEqual(["E"])
+
+    // 新建任务若依赖失败节点，入池即 skipped，不会永远 pending。
+    const late = await run(store.add({ code: "F", brief: "f", dependsOn: ["A"] }))
+    expect(late).toMatchObject({ status: "skipped", blockedReason: "upstream_failed:A" })
+
+    // 手动 retry 需要上游恢复后才可执行；retry A 后把 A 做完，再 retry B/C/D。
+    const retriedA = await run(store.retry("A"))
+    expect(retriedA).toMatchObject({ status: "pending", attempts: 0 })
+    const claimedA = await run(store.claimNext(2_000))
+    expect(claimedA?.code).toBe("A")
+    await run(store.update(claimedA!, { status: "done", finishedAt: 2_100 }))
+    const retriedB = await run(store.retry("B"))
+    expect(retriedB.status).toBe("pending")
+    expect((await run(store.ready(2_200))).map((t) => t.code).sort()).toEqual(["B", "E"])
+    expect((await run(store.retry("C"))).status).toBe("pending")
+  })
+
+  test("cancel 同样向上游下游传播 skipped", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    await run(store.add({ code: "A", brief: "a" }))
+    await run(store.add({ code: "B", brief: "b", dependsOn: ["A"] }))
+    await run(store.cancel("A"))
+    expect((await run(store.byCode("B"))).status).toBe("skipped")
+    expect((await run(store.byCode("B"))).blockedReason).toBe("upstream_failed:A")
+  })
+
   test("retry returns a blocked task to pending and cancel closes it", async () => {
     const { storage } = memoryStorage()
     const store = createWorkloopStore(storage, "/project")
@@ -64,6 +114,108 @@ describe("native workloop task store", () => {
     expect(retried.blockedReason).toBeUndefined()
     const cancelled = await run(store.cancel("X"))
     expect(cancelled.status).toBe("cancelled")
+  })
+
+  test("rejects invalid task inputs and DAG violations on add/update", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    // 自动候选四要素门禁：缺项直接拒绝；普通人工任务不强制 candidate。
+    await expect(
+      run(store.add({ code: "W1", brief: "w", origin: "workloop:self:correctness" })),
+    ).rejects.toThrow(/candidate 四要素/)
+    await expect(
+      run(
+        store.add({
+          code: "W2",
+          brief: "w",
+          origin: "workloop:self:correctness",
+          candidate: { evidence: "e", acceptance: "a", impact: "", fingerprint: "f" },
+        }),
+      ),
+    ).rejects.toThrow(/evidence\/acceptance\/impact\/fingerprint/)
+    const w3 = await run(
+      store.add({
+        code: "W3",
+        brief: "w",
+        origin: "workloop:self:correctness",
+        candidate: { evidence: "e", acceptance: "a", impact: "i", fingerprint: "f" },
+      }),
+    )
+    expect(w3.candidate?.fingerprint).toBe("f")
+    await expect(run(store.add({ code: "N", brief: "n", maxAttempts: 0 }))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    await expect(run(store.add({ code: "N", brief: "n", maxAttempts: 1.5 }))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    await expect(run(store.add({ code: "N", brief: "n", priority: Number.NaN }))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+
+    const a = await run(store.add({ code: "A", brief: "a" }))
+    await run(store.add({ code: "B", brief: "b", dependsOn: ["A"] }))
+    await expect(run(store.update(a, { dependsOn: ["A"] }))).rejects.toThrow(/E_WORKLOOP_DAG/)
+    await expect(run(store.update(a, { dependsOn: ["B"] }))).rejects.toThrow(/E_WORKLOOP_DAG/)
+    await expect(run(store.update(a, { dependsOn: ["missing"] }))).rejects.toThrow(/依赖不存在/)
+  })
+
+  test("manual retry resets failed evidence while keeping passed stages skipped", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    const task = await run(store.add({ code: "R", brief: "r", maxAttempts: 2 }))
+    const evidence: StageEvidence[] = [
+      {
+        stage: "dev",
+        attempt: 1,
+        verdict: "pass",
+        exitCode: 0,
+        logPath: "/tmp/dev-1.log",
+        logSha256: "a".repeat(64),
+        at: 1,
+      },
+      {
+        stage: "test",
+        attempt: 1,
+        verdict: "fail",
+        exitCode: 1,
+        logPath: "/tmp/test-1.log",
+        logSha256: "b".repeat(64),
+        at: 2,
+      },
+      {
+        stage: "test",
+        attempt: 2,
+        verdict: "fail",
+        exitCode: 1,
+        logPath: "/tmp/test-2.log",
+        logSha256: "c".repeat(64),
+        at: 3,
+      },
+    ]
+    await run(store.update(task, { status: "blocked", blockedReason: "test:fail", evidence }))
+    const retried = await run(store.retry("R"))
+    expect(retried.status).toBe("pending")
+    expect(retried.attempts).toBe(0)
+    expect(retried.evidence?.map((item) => `${item.stage}:${item.verdict}`)).toEqual(["dev:pass"])
+  })
+
+  test("claim clears stale session state and cancel clears scheduling/lease fields", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    const task = await run(store.add({ code: "S", brief: "s" }))
+    await run(
+      store.update(task, {
+        status: "pending",
+        sessionID: "ses_stale",
+        leaseExpiresAt: 9_000,
+        heartbeatAt: 8_000,
+        nextAutoAt: 1_000,
+      }),
+    )
+    const claimed = await run(store.claimNext(1_000, 500))
+    expect(claimed).toMatchObject({ code: "S", status: "running", attempts: 1, leaseExpiresAt: 1_500 })
+    expect(claimed?.sessionID).toBeUndefined()
+    expect(claimed?.nextAutoAt).toBeUndefined()
+
+    const cancelled = await run(store.cancel("S"))
+    expect(cancelled.status).toBe("cancelled")
+    expect(cancelled.leaseExpiresAt).toBeUndefined()
+    expect(cancelled.heartbeatAt).toBeUndefined()
+    expect(cancelled.nextAutoAt).toBeUndefined()
   })
 
   test("isolates task pools by project directory", async () => {
@@ -228,6 +380,63 @@ backoff_s = 30
       defaultBackoffMs: 5_000,
     })
     expect(executionFailure).toMatchObject({ retry: true, nextAutoAt: 6_000, backoffMs: 5_000 })
+  })
+})
+
+describe("native workloop pipeline config validation", () => {
+  const source = (stageBody: string, topBody = "") => `schema_version = 1
+project_coupled_patterns = []
+${topBody}
+[stage.dev]
+order_no = 1
+timeout_ms = 60000
+silence_timeout_ms = 30000
+cmd = ["sh", "-c", "true"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 2
+backoff_s = 30
+${stageBody}`
+
+  test("rejects wrong types, negative bounds and duplicate keys", () => {
+    expect(() => parsePipeline(source("").replace("timeout_ms = 60000", "timeout_ms = true"))).toThrow(/timeout_ms/)
+    expect(() => parsePipeline(source("timeout_ms = true"))).toThrow(/E_CONFIG_DUPLICATE_KEY/)
+    expect(() => parsePipeline(source("", "schema_version = 1"))).toThrow(/E_CONFIG_DUPLICATE_KEY/)
+    expect(() => parsePipeline(source('project_specific = "yes"'))).toThrow(/project_specific/)
+    expect(() => parsePipeline(source("max_attempts = 0"))).toThrow(/max_attempts/)
+    expect(() => parsePipeline(source("backoff_s = -1"))).toThrow(/backoff_s/)
+    expect(() => parsePipeline(source("order_no = 1.5"))).toThrow(/E_CONFIG_TYPE|E_CONFIG_SYNTAX/)
+    expect(() => parsePipeline(source("fallback_plan_json = [1]"))).toThrow(/E_CONFIG_TYPE/)
+    expect(() => parsePipeline(source('fallback_plan_json = "plain"'))).not.toThrow()
+    const withDuplicate = source("").replace("max_attempts = 2", "max_attempts = 2\nmax_attempts = 3")
+    expect(() => parsePipeline(withDuplicate)).toThrow(/E_CONFIG_DUPLICATE_KEY/)
+  })
+
+  test("accepts a valid fallback inline table and sorts stages by order", () => {
+    const config = parsePipeline(`schema_version = 1
+project_coupled_patterns = []
+[stage.later]
+order_no = 2
+timeout_ms = 1000
+silence_timeout_ms = 0
+cmd = ["true"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 1
+backoff_s = 0
+fallback_plan_json = { action = "retry", note = "safe" }
+[stage.earlier]
+order_no = 1
+timeout_ms = 1000
+silence_timeout_ms = 1000
+cmd = ["true"]
+assert = ["exit == 0"]
+n_min = 1
+max_attempts = 2
+backoff_s = 10
+`)
+    expect(config.stages.map((stage) => stage.code)).toEqual(["earlier", "later"])
+    expect(config.stages[1]?.fallback_plan_json).toBe('{"action":"retry","note":"safe"}')
   })
 })
 
@@ -458,6 +667,51 @@ project_specific = true
 `,
       )
       expect(runTaskStages(task, { projectRoot: root }).ok).toBe(true)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("keeps task run directories inside the configured runs root for dot-only codes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-workloop-dotcode-"))
+    try {
+      await mkdir(join(root, ".ai", "superagent"), { recursive: true })
+      await writeFile(
+        join(root, ".ai", "superagent", "pipeline.toml"),
+        `schema_version = 1
+project_coupled_patterns = []
+[stage.dev]
+order_no = 1
+timeout_ms = 60000
+silence_timeout_ms = 30000
+cmd = ["sh", "-c", "echo ok"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 1
+backoff_s = 30
+`,
+      )
+      const data = join(root, "global-data")
+      const task = {
+        id: "t1",
+        code: "..",
+        title: "dot",
+        brief: "dot",
+        directory: root,
+        status: "running" as const,
+        priority: 50,
+        dependsOn: [],
+        attempts: 1,
+        maxAttempts: 1,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }
+      const result = runTaskStages(task, { projectRoot: root, dataDirectory: data })
+      expect(result.ok).toBe(true)
+      const logPath = result.evidence[0]?.logPath ?? ""
+      expect(logPath.startsWith(join(data, "harness", "workloop", "runs"))).toBe(true)
+      expect(logPath.includes("/../")).toBe(false)
+      expect(logPath.endsWith(join("_", "dev-attempt-1.log"))).toBe(true)
     } finally {
       await rm(root, { recursive: true, force: true })
     }

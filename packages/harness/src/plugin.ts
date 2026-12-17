@@ -5,7 +5,7 @@ import { Model } from "@opencode/schema/model"
 import { Session } from "@opencode/schema/session"
 import { Skill } from "@opencode/schema/skill"
 import { Global } from "@opencode/util/global"
-import { Cause, Duration, Effect, Schema, Semaphore, Stream } from "effect"
+import { Cause, Duration, Effect, Option, Schema, Semaphore, Stream } from "effect"
 import { ensureHarnessHome, harnessHome, resolveHarnessRoots } from "./bootstrap.js"
 import {
   Approval,
@@ -33,23 +33,55 @@ import { collectRoleConclusion, readReviewRoles, splitReviewTask } from "./revie
 import {
   autonomyConfigPath,
   autonomyStateKey,
+  heartbeatKey,
   initialAutonomyState,
+  initialHeartbeat,
   loadAutonomyConfig,
   readAutonomyState,
+  readHeartbeat,
   replenishAutonomy,
   writeAutonomyState,
+  writeHeartbeat,
 } from "./workloop/autonomy.js"
-import { isLeaseExpired, leaseDeadline } from "./workloop/lease.js"
+import { DEFAULT_WORKER_LEASE_MS, leaseDeadline } from "./workloop/lease.js"
+import { createLoopLeaseController } from "./workloop/loop-lease.js"
+import { decideWorkerMonitor, type WorkerMonitorNotice, type WorkerProbe } from "./workloop/monitor.js"
 import { resolveTaskModel, WORKLOOP_SESSION_SOURCE } from "./workloop/model-select.js"
 import { loadPipeline, runTaskStages } from "./workloop/pipeline.js"
 import { Task, type StageEvidence } from "./workloop/model.js"
-import { projectSnapshot, projectTaskDetail } from "./workloop/projection.js"
+import { projectSnapshot, projectTaskDetail, taskStats } from "./workloop/projection.js"
 import { Definition } from "./workloop/api.js"
 import { decideFailureRetry } from "./workloop/retry.js"
 import { guardWorkloopToolCall } from "./workloop/guard.js"
 import { createWorkloopStore, type WorkloopStore } from "./workloop/store.js"
 
+/**
+ * 原生 harness 插件主入口（单点接入 OpenCode core，尽量不污染上游）。
+ *
+ * 审计导览（给读代码的大模型）：
+ * - 启动流程：bootstrap `~/.ai`（仅缺失时）→ 抽取旧项目 `.ai` 到全局记忆（只读源）→ 注册 skill/agent →
+ *   打开独立 `harness.db` 并创建实例租约（finalizer 释放租约+关库）→ 注册 TUI RPC、工具、hook、tick fiber。
+ * - 工具：`workloop`（任务 CRUD/status/autonomy）、`memory`、`review`、`harness_docs`、`approval`、`notify`、`observe`。
+ * - 机械边界（最高纪律“能力固化优先于模型自律”）：
+ *   * `execute.before` 先跑 workloop worker guard（禁自批审批/改 pipeline.toml/loop-project.toml），
+ *     再跑审批闸门（git_push/delete_data/restore_backup/change_secret/install_dependency，默认 deny）；
+ *   * 任务完成只认 pipeline 阶段证据；worker 自述不算；
+ *   * tick 由 `harness_lease` 跨进程互斥与 fencing 保护；旧实例假死恢复后写操作会被 verify 拒绝；
+ *   * 每个 running worker 都经 monitor 状态机探测（10s 硬超时），超时先同会话续作，再重派新 session；
+ *   * 心跳/phase/owner/epoch 写入 harness.db，供外部只读门禁与 observe/TUI 审计。
+ * - 坑点/边界：
+ *   * `runTaskStages` 仍是 spawnSync，阶段执行期间会阻塞事件循环（见 pipeline.ts 文件头待完善点）；
+ *   * `ctx.tool.hook` 仅覆盖工具调用层，不覆盖 pipeline 子进程自身命令；pipeline.toml 是高信任配置，
+ *     由人工/审批/worker guard 共同保护；
+ *   * 插件按 Location 实例化，多个目录共享同一个 harness.db（按目录 key 隔离），不要假设单项目全局单例；
+ *   * 待完善点：TUI 写操作/任务范围 allowed_paths 仍主要靠 brief+guard 部分覆盖，需要任务级策略扩展。
+ */
+
+// 原生 workloop 的基础节拍：15s 一次确定性 tick。不调用模型；只有认领到任务或补货需要时才触发 worker。
 const TICK = Duration.seconds(15)
+// 监控 worker 会话 RPC 的硬超时：探测/中断不允许无限等待，超时按探测失败进入恢复状态机。
+const WORKER_PROBE_TIMEOUT = Duration.seconds(10)
+const WORKER_CONTROL_TIMEOUT = Duration.seconds(5)
 
 const Action = Schema.Literals(["add", "list", "show", "ready", "retry", "cancel", "status", "autonomy"])
 const Input = Schema.Struct({
@@ -244,6 +276,7 @@ const ObserveToolOutput = Schema.Struct({
   pendingApprovals: Schema.Finite,
   evidenceGaps: Schema.Array(Schema.String),
   deadletter: Schema.Array(Schema.String),
+  heartbeat: Schema.optionalKey(Schema.Json),
   markdown: Schema.optionalKey(Schema.String),
 })
 
@@ -274,7 +307,7 @@ export const Plugin = define({
     const global = yield* Global.Service
     const directory = ctx.location.directory
 
-    // Native bootstrap: materialize ~/.ai from built-in defaults only when absent.
+    // 原生引导：仅当 ~/.ai 缺失时从内置默认模板物化；已存在绝不覆盖用户内容。
     const boot = yield* Effect.promise(() =>
       ensureHarnessHome(harnessHome({ ...process.env, HOME: global.home })).catch((error: unknown) => {
         return undefined
@@ -282,12 +315,12 @@ export const Plugin = define({
     )
     if (boot?.created) yield* Effect.logInfo("native harness initialized", { root: boot.root, files: boot.files })
 
-    // Extract legacy per-project AI memory into the global personal workspace (copy only, no project writes).
+    // 抽取旧项目 .ai 到全局个人工作区：只复制/生成 manifest，不删除、不写项目目录（旧 .ai 保持只读）。
     yield* Effect.promise(() =>
       extractProjectAiMemory({ dataDirectory: global.data, projectDirectory: directory }).catch(() => undefined),
     ).pipe(Effect.ignore)
 
-    // Native registry: expose built-in ~/.ai skills and reviewer agents (project .ai overrides global).
+    // 原生注册表：把 ~/.ai 内置 skills 与评审 agent 暴露给宿主，项目 .ai 同名项覆盖全局。
     const globalHarness = harnessHome({ ...process.env, HOME: global.home })
     const skills = readHarnessSkills(globalHarness, directory)
     if (skills.length > 0) {
@@ -334,7 +367,15 @@ export const Plugin = define({
     }
 
     const harnessDb = openHarnessDbAt(global.data)
-    yield* Effect.addFinalizer(() => Effect.sync(() => harnessDb.close()))
+    // 每个插件实例独立 owner 的跨进程租约：清理退出时释放；崩溃则由 expiresAt 到期后新实例接管（epoch 递增）。
+    const loopLease = createLoopLeaseController({ leases: harnessDb.leases, directory })
+    const loopState = { lastEpoch: undefined as number | undefined }
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        loopLease.release()
+        harnessDb.close()
+      }),
+    )
     const storage = harnessDb.storage
     const baseStore = createWorkloopStore(storage, directory)
     const approvalStore = createApprovalStore(storage, directory)
@@ -436,6 +477,13 @@ export const Plugin = define({
       }
     }
 
+    /**
+     * 工具执行前物理闸门（顺序很重要）：
+     * 1) 若调用方是 running workloop worker 会话，先过 guardWorkloopToolCall（含 harness 元工具）：
+     *    禁止自批审批、禁止改受保护门禁配置；bail 时返回 ToolFailure，不进入实际执行。
+     * 2) 非 harness 元工具再按文本匹配审批类别；命中且无 approved ⇒ 建/复用 pending 并阻断。
+     * 坑点：任务列表从 harness.db 每次读取以保证重入后状态最新；不要为性能在内存缓存而忽略外部状态变化。
+     */
     yield* ctx.tool.hook("execute.before", (event) =>
       Effect.gen(function* () {
         const tasks = yield* baseStore.list()
@@ -579,11 +627,23 @@ export const Plugin = define({
                 }
                 case "cancel": {
                   if (!input.code) return yield* Effect.fail(new ToolFailure({ message: "workloop cancel 需要 code" }))
-                  const task = yield* run(store.cancel(input.code))
+                  const code = input.code
+                  const result = yield* run(
+                    Effect.gen(function* () {
+                      const before = yield* store.byCode(code)
+                      if (before.status === "running" && before.sessionID !== undefined) {
+                        yield* ctx.session
+                          .interrupt({ sessionID: before.sessionID as never, resume: false })
+                          .pipe(Effect.catchCause(() => Effect.void))
+                      }
+                      const task = yield* store.cancel(code)
+                      return { task }
+                    }),
+                  )
                   return {
-                    output: { action: input.action, task },
-                    content: `workloop cancelled ${task.code}`,
-                    metadata: { code: task.code },
+                    output: { action: input.action, task: result.task },
+                    content: `workloop cancelled ${result.task.code}`,
+                    metadata: { code: result.task.code },
                   }
                 }
                 case "status": {
@@ -609,13 +669,16 @@ export const Plugin = define({
                     yield* run(writeAutonomyState(storage, directory, initialAutonomyState()))
                   }
                   const state = yield* run(readAutonomyState(storage, directory))
+                  const heartbeat = yield* run(readHeartbeat(storage, directory))
                   const snapshot = JSON.parse(
                     JSON.stringify({
                       configured: config !== undefined,
                       path: autonomyConfigPath(directory, global.data),
                       stateKey: autonomyStateKey(directory),
+                      heartbeatKey: heartbeatKey(directory),
                       config: config ?? null,
                       state,
+                      heartbeat: heartbeat ?? null,
                     }),
                   ) as Schema.Json
                   return {
@@ -1239,7 +1302,15 @@ export const Plugin = define({
               const tasks = yield* store.list().pipe(Effect.mapError(failure))
               const approvals = yield* approvalStore.list().pipe(Effect.mapError(failure))
               const notifications = yield* notificationStore.list().pipe(Effect.mapError(failure))
-              const report = collectObservation({ directory, tasks, approvals, notifications, now: Date.now() })
+              const heartbeat = yield* readHeartbeat(storage, directory)
+              const report = collectObservation({
+                directory,
+                tasks,
+                approvals,
+                notifications,
+                ...(heartbeat === undefined ? {} : { heartbeat }),
+                now: Date.now(),
+              })
               const markdown = input.action === "report" ? renderObservationMarkdown(report) : undefined
               return {
                 output: {
@@ -1253,6 +1324,7 @@ export const Plugin = define({
                   pendingApprovals: report.approvals.length,
                   evidenceGaps: [...report.evidenceGaps],
                   deadletter: [...report.deadletter],
+                  ...(report.heartbeat === undefined ? {} : { heartbeat: JSON.parse(JSON.stringify(report.heartbeat)) as Schema.Json }),
                   ...(markdown === undefined ? {} : { markdown }),
                 },
                 content: markdown ?? JSON.stringify(report, null, 2),
@@ -1273,6 +1345,11 @@ export const Plugin = define({
       reason: string,
       input: { readonly evidence?: readonly StageEvidence[]; readonly now?: number } = {},
     ) {
+      // fence：旧实例在假死恢复后即使还在执行内存里的回调，也不能把新实例接管中的任务改写为失败/重排。
+      if (!loopLease.verify(Date.now())) {
+        yield* Effect.logWarning("skip failTask because workloop lease was fenced", { code: task.code })
+        return task
+      }
       const now = input.now ?? Date.now()
       const pipeline = yield* Effect.sync(() => {
         try {
@@ -1326,6 +1403,11 @@ export const Plugin = define({
       return next
     })
 
+    /**
+     * 任务结算：只有 pipeline 阶段全部 pass 才写 done；失败交给 failTask 做有界重试/阻塞。
+     * 结算前后都校验 loop lease fence，防止假死恢复的旧实例覆盖新实例的任务状态。
+     * 坑点：runTaskStages 同步执行，长阶段会阻塞本插件事件循环（见 pipeline.ts 待完善点）。
+     */
     const settle = (task: Task) =>
       Effect.gen(function* () {
         const result = yield* Effect.sync(() => {
@@ -1340,6 +1422,11 @@ export const Plugin = define({
         })
         if (!result.ok) return yield* failTask(task, `pipeline:${result.message}`)
         const evidence = [...(task.evidence ?? []), ...result.value.evidence]
+        // 管线跑完后再次检查租约 fence：若期间已被新实例接管，丢弃旧实例的完成写入，让接管者恢复任务。
+        if (!loopLease.verify(Date.now())) {
+          yield* Effect.logWarning("skip settle because workloop lease was fenced", { code: task.code })
+          return task
+        }
         if (result.value.ok) {
           const done = yield* store.update(task, { status: "done", evidence, finishedAt: Date.now() })
           yield* notifyBestEffort({
@@ -1355,7 +1442,86 @@ export const Plugin = define({
         return yield* failTask(task, result.value.blockedReason ?? "stage rejected", { evidence })
       })
 
+    /**
+     * 长耗时步骤（例如 autonomy check）期间同步续租并刷新心跳的脉冲函数。
+     * 审计要点：它只在明确知道在等待异步子进程/检查时调用，不会在 tick 卡死时自行续命；
+     * 若事件循环被同步阻塞（如 spawnSync 管线），脉冲不会触发，租约到期后可被新实例接管。
+     */
+    const pulseLoopProgress = (phase: string) => {
+      const now = Date.now()
+      const renewed = loopLease.renew(now)
+      if (renewed === undefined) return
+      const previous = Effect.runSync(
+        readHeartbeat(storage, directory).pipe(Effect.catchCause(() => Effect.succeed(undefined))),
+      )
+      const beat = {
+        ...(previous ?? initialHeartbeat(now)),
+        at: now,
+        owner: loopLease.owner,
+        epoch: renewed.epoch,
+        phase,
+      }
+      Effect.runSync(writeHeartbeat(storage, directory, beat).pipe(Effect.catchCause(() => Effect.void)))
+    }
+
+    const probeWorker = (sessionID: never): Effect.Effect<WorkerProbe> =>
+      ctx.session.context({ sessionID }).pipe(
+        Effect.map((messages): WorkerProbe => (messages.at(-1)?.type === "idle" ? { kind: "idle" } : { kind: "active" })),
+        Effect.catchCause((cause) => Effect.succeed<WorkerProbe>({ kind: "unavailable", reason: Cause.pretty(cause) })),
+        Effect.timeoutOption(WORKER_PROBE_TIMEOUT),
+        Effect.map((result) => (Option.isSome(result) ? result.value : ({ kind: "timeout" } as const))),
+      )
+
+    const interruptWorker = (sessionID: never) =>
+      ctx.session.interrupt({ sessionID, resume: false }).pipe(
+        Effect.timeoutOption(WORKER_CONTROL_TIMEOUT),
+        Effect.catchCause((cause) => Effect.logWarning("worker interrupt failed", { cause }).pipe(Effect.as(undefined))),
+      )
+
+    const notifyMonitor = (notice: WorkerMonitorNotice, task: Task) =>
+      notifyBestEffort({
+        level: notice.level,
+        kind: notice.kind,
+        title: notice.title,
+        body: notice.body,
+        taskCode: task.code,
+        ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }),
+      })
+
+    const resumePrompt = (task: Task, reason: string) =>
+      [
+        `[监控续作] 任务 ${task.code} 被检测到长时间无响应（${reason}）。`,
+        "请基于当前会话已有进度继续完成，不要重复已完成/已通过的步骤。",
+        `原始任务目标：${task.brief}`,
+        "完成判据仍由流水线 dev/test/doc 证据机械判定；最终回复列出实际命令与结果，不得自称完成。",
+      ].join("\n")
+
     const tick = Effect.fn("HarnessPlugin.tick")(function* () {
+      // 跨进程租约入口：ensure 会续期自己持有的租约；若被其他活跃实例持有则本拍直接跳过，
+      // 防止多个服务进程/插件重入同时扫描和认领。旧实例假死被接管后 epoch 不匹配，ensure 会失败。
+      const leaseAt = Date.now()
+      const ensured = loopLease.ensure(leaseAt)
+      if (!ensured.acquired) return
+      if (ensured.lease !== undefined && loopState.lastEpoch !== ensured.lease.epoch) {
+        loopState.lastEpoch = ensured.lease.epoch
+        yield* Effect.logInfo("harness workloop lease acquired", {
+          owner: loopLease.owner,
+          epoch: ensured.lease.epoch,
+          directory,
+        })
+      }
+
+      // 单轮硬上限来自项目锚点 round_deadline_ms；锚点缺失/配置非法时退回统一默认 45m，
+      // 但不静默伪造锚点（配置解析错误仍会在 autonomy 补货里显式暴露）。
+      const autonomyConfig = yield* Effect.sync(() => {
+        try {
+          return loadAutonomyConfig(directory, global.data)
+        } catch {
+          return undefined
+        }
+      })
+      const roundDeadlineMs = autonomyConfig?.roundDeadlineMs ?? DEFAULT_WORKER_LEASE_MS
+
       yield* lock.withPermit(
         Effect.gen(function* () {
           yield* expireApprovals()
@@ -1363,37 +1529,66 @@ export const Plugin = define({
           const running = tasks.filter((task) => task.status === "running")
           let active = false
           for (const task of running) {
+            // 每个 running worker 都必须经过探测和状态机，不允许 tick 无限等 worker 返回。
+            if (!loopLease.verify(Date.now())) return
             if (!task.sessionID) {
               yield* failTask(task, "session lost before start")
               continue
             }
             const sessionID = task.sessionID as never
-            if (isLeaseExpired(task, Date.now())) {
-              yield* ctx.session.interrupt({ sessionID, resume: false }).pipe(
-                Effect.catchCause(() => Effect.void),
-              )
-              yield* failTask(task, `worker lease expired (deadline=${leaseDeadline(task)})`)
-              continue
-            }
-            const state = yield* ctx.session
-              .context({ sessionID })
-              .pipe(
-                Effect.map((messages) => ({ ok: true as const, last: messages.at(-1)?.type })),
-                Effect.catchCause(() => Effect.succeed({ ok: false as const, last: undefined })),
-              )
-            if (!state.ok) {
-              yield* failTask(task, "session unavailable")
-              continue
-            }
-            if (state.last === "idle") {
+            const probe = yield* probeWorker(sessionID)
+            const decision = decideWorkerMonitor({ task, probe, now: Date.now(), leaseMs: roundDeadlineMs })
+            if (decision.action === "settle") {
               yield* settle(task)
               continue
             }
+            if (decision.action === "active") {
+              active = true
+              yield* store.update(task, decision.patch)
+              if (decision.notice !== undefined) yield* notifyMonitor(decision.notice, task)
+              continue
+            }
+            if (decision.action === "probe_failed") {
+              active = true
+              yield* store.update(task, decision.patch)
+              if (decision.notice !== undefined) yield* notifyMonitor(decision.notice, task)
+              continue
+            }
+            if (decision.action === "resume") {
+              active = true
+              if (!loopLease.verify(Date.now())) return
+              const updated = yield* store.update(task, decision.patch)
+              yield* notifyMonitor(decision.notice, updated)
+              yield* interruptWorker(sessionID)
+              const promptResult = yield* ctx.session
+                .prompt({ sessionID, text: resumePrompt(updated, decision.reason) })
+                .pipe(
+                  Effect.as({ ok: true as const }),
+                  Effect.catchCause((cause) =>
+                    Effect.succeed({ ok: false as const, cause: Cause.pretty(cause) }),
+                  ),
+                  Effect.timeoutOption(WORKER_CONTROL_TIMEOUT),
+                  Effect.map((result) =>
+                    Option.isSome(result) ? result.value : ({ ok: false as const, cause: "resume prompt timeout" }),
+                  ),
+                )
+              if (!promptResult.ok) {
+                yield* failTask(updated, `worker resume failed: ${promptResult.cause}`)
+              }
+              continue
+            }
+            // redispatch：先中断旧会话，再交给 failTask 走有界重试/新会话重新派出；attempts 上限仍是硬边界。
             active = true
-            yield* store.update(task, { heartbeatAt: Date.now() })
+            if (!loopLease.verify(Date.now())) return
+            const updated = yield* store.update(task, decision.patch)
+            yield* notifyMonitor(decision.notice, updated)
+            yield* interruptWorker(sessionID)
+            yield* failTask(updated, `worker ${decision.reason} (deadline=${leaseDeadline(task)})`)
           }
           if (active) return
-          const task = yield* store.claimNext()
+          // 认领前再次校验 fence：防止本实例刚假死恢复、租约已被新实例接管时继续领新任务。
+          if (!loopLease.verify(Date.now())) return
+          const task = yield* store.claimNext(Date.now(), roundDeadlineMs)
           if (!task) return
           const recent = yield* ctx.session
             .list({ directory, parentID: null, order: "desc", limit: 20, archived: false })
@@ -1417,7 +1612,11 @@ export const Plugin = define({
             yield* failTask(task, `session create failed: ${Cause.pretty(created.cause)}`)
             return
           }
-          const withSession = yield* store.update(task, { sessionID: String(created.session.id) })
+          const withSession = yield* store.update(task, {
+            sessionID: String(created.session.id),
+            workerPhase: "running",
+            lastProbeAt: Date.now(),
+          })
           yield* ctx.session.prompt({ sessionID: created.session.id, text: task.brief }).pipe(
             Effect.catchCause((cause) => failTask(withSession, `prompt failed: ${Cause.pretty(cause)}`).pipe(Effect.asVoid)),
           )
@@ -1429,6 +1628,7 @@ export const Plugin = define({
         directory,
         dataDirectory: global.data,
         lock,
+        onCheckProgress: () => pulseLoopProgress("autonomy_check"),
       }).pipe(
         Effect.catchCause((cause) => {
           return Effect.logWarning("harness autonomy replenish failed", { cause }).pipe(Effect.as(undefined))
@@ -1488,6 +1688,44 @@ export const Plugin = define({
           body,
         })
       }
+      const now = Date.now()
+      // 心跳写入前必须校验租约 fence：旧实例假死恢复后不得覆盖新实例的心跳与可观测状态。
+      if (!loopLease.verify(now)) return
+      const lease = loopLease.current()
+      if (lease === undefined) return
+      const heartbeatTasks = yield* store.list().pipe(
+        Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<Task>)),
+      )
+      const previousHeartbeat = yield* readHeartbeat(storage, directory).pipe(
+        Effect.catchCause(() => Effect.succeed(undefined)),
+      )
+      const autonomyState = yield* readAutonomyState(storage, directory).pipe(
+        Effect.catchCause(() => Effect.succeed(initialAutonomyState())),
+      )
+      const stats = taskStats(heartbeatTasks)
+      const readyCount = yield* baseStore.ready(now).pipe(
+        Effect.map((ready) => ready.length),
+        Effect.catchCause(() => Effect.succeed(0)),
+      )
+      yield* writeHeartbeat(storage, directory, {
+        schemaVersion: 1,
+        at: now,
+        tick: (previousHeartbeat?.tick ?? 0) + 1,
+        ready: readyCount,
+        pending: stats.pending,
+        running: stats.running,
+        done: stats.done,
+        blocked: stats.blocked,
+        cancelled: stats.cancelled,
+        skipped: stats.skipped,
+        verdict: autonomy?.status ?? "tick",
+        owner: loopLease.owner,
+        epoch: lease.epoch,
+        phase: "tick",
+        ...(autonomyState.lastCheckAt === undefined ? {} : { lastCheckAt: autonomyState.lastCheckAt }),
+        ...(autonomyState.lastCheckExit === undefined ? {} : { lastCheckExit: autonomyState.lastCheckExit }),
+        ...(autonomyState.suspendedAt === undefined ? {} : { suspendedAt: autonomyState.suspendedAt }),
+      }).pipe(Effect.catchCause((cause) => Effect.logWarning("workloop heartbeat write failed", { cause })))
     })
 
     yield* ctx.event
@@ -1498,6 +1736,8 @@ export const Plugin = define({
         Stream.runForEach((event) =>
           lock.withPermit(
             Effect.gen(function* () {
+              // 事件回调同样受 fence 约束：只有当前租约持有者可以结算/阻塞任务。
+              if (!loopLease.verify(Date.now())) return
               const tasks = yield* store.list()
               const task = tasks.find(
                 (item) => item.status === "running" && item.sessionID === event.data.sessionID,

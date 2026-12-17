@@ -25,6 +25,7 @@ describe("native harness bootstrap", () => {
     expect(files["skills/dev-loop/SKILL.md"]).toBeDefined()
     expect(files["memory/feedback/root-cause-only.md"]).toBeDefined()
     expect(files["memory/feedback/_TEMPLATE.md"]).toBeDefined()
+    expect(files["gates/check-native-workloop-heartbeat.sh"]).toContain("check-native-workloop-heartbeat: OK")
   })
 
   test("creates ~/.ai from built-in defaults when absent and never overwrites an existing one", async () => {

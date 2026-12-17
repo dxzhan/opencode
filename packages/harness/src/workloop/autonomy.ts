@@ -1,3 +1,32 @@
+/**
+ * 原生自主补货 / 自我迭代引擎（完全 TypeScript，替代旧 ~/.ai/scripts/loop-tick.py）。
+ *
+ * 审计导览（读代码先看这里）：
+ * - 参数锚点：优先读全局项目记忆 `.../harness/loop-project.toml`，只读回退 `<项目>/.ai/loop-project.toml`；
+ *   `parseAutonomyConfig` 做严格键校验（缺必填/未知键/重复键/human_stop 删默认项/数值越界直接报
+ *   `E_AUTONOMY_CONFIG`），不静默取默认值。新增键必须同步 AUTONOMY_KEYS/AUTONOMY_REQUIRED/模板/测试。
+ * - 运行态：`AutonomyState` / `WorkloopHeartbeat` 都存入 harness.db 的 harness_state，按项目目录前缀隔离；
+ *   旧 KV/旧 Python 表不再读写。状态变更必须先过 lock.withPermit 的本地串行，再由 plugin 的 loop lease
+ *   做跨进程 fencing（旧实例假死恢复后不能覆盖新实例状态）。
+ * - 状态机关键分支：
+ *   1) status != active / 已 suspended ⇒ 只返回状态，不跑 check 不建任务；
+ *   2) 池中已有 pending/running ⇒ busy，不调模型/不调 check；
+ *   3) 池空且 check 到期 ⇒ runShellCheck（超时杀进程组返回 124）→ 失败解析成 WL-GATE-*（去重/回归 R2）；
+ *   4) check 通过且 self_improve ⇒ nextSelfDraft 按 focus_cycle 轮转 WL-SELF-*（冷却/每日上限）；
+ *   5) 无候选分级升级：noCandidateTicks 达到 limit-1 进 SAFE 模式（暂停 self，只留门禁修复）并 warning，
+ *      达到 limit 自动 suspended 并 error；配置指纹变化或 reset 清除 SAFE/挂起。SAFE/suspended 状态
+ *      是机械状态，不靠模型提示词自觉停。
+ * - 候选四要素：自动 draft 必须带 `candidate={evidence,acceptance,impact,fingerprint}`，交给 store.add
+ *   二次机械校验；fingerprint/origin 共同用于去重，避免同因任务刷屏。
+ * - 长耗时 check：runner 支持 onProgress 回调，plugin 用以续租与刷新心跳（phase=autonomy_check）；
+ *   未回调时 10s 周期由 runner 自身触发；若事件循环被同步操作阻塞则不会误续命（租约可过期被接管）。
+ * - 已知边界/坑点：
+ *   * runShellCheck 使用 detached 进程组 + SIGTERM/SIGKILL，Windows fallback 仅杀直接子进程；
+ *   * parseAutonomyConfig 只支持单层 TOML 子集（无分段/无行内表/字符串数组），故意保持严格；
+ *   * daily_task_limit 是项目锚点护栏（可项目裁决），不是协议硬编码总预算；
+ *   * SAFE 模式只禁用自我迭代（focus 改进），门禁修复（BUG）仍允许；
+ *   * 待完善点：候选准入四要素目前要求机械存在，但影响面/收益估算仍是文本，没有独立评分模型。
+ */
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
@@ -22,6 +51,7 @@ const AUTONOMY_KEYS = new Set([
   "check_timeout_ms",
   "check_interval_ms",
   "no_candidate_limit",
+  "round_deadline_ms",
   "worker_agent",
   "worker_model",
   "human_stop",
@@ -38,6 +68,7 @@ const AUTONOMY_REQUIRED = [
   "check_timeout_ms",
   "check_interval_ms",
   "no_candidate_limit",
+  "round_deadline_ms",
   "human_stop",
 ]
 const DEFAULT_HUMAN_STOP = ["destructive", "push", "contract", "money", "compliance"]
@@ -59,6 +90,8 @@ export interface AutonomyConfig {
   readonly checkTimeoutMs: number
   readonly checkIntervalMs: number
   readonly noCandidateLimit: number
+  /** 单轮 worker 硬上限（毫秒）：认领/续作时写入 leaseExpiresAt，默认语义对齐 unattended-loop 的 45m。 */
+  readonly roundDeadlineMs: number
   readonly workerAgent?: string
   readonly workerModel?: string
   readonly humanStop: readonly string[]
@@ -126,9 +159,15 @@ function parseScalar(text: string, line: number): number | string | string[] | b
 }
 
 /**
- * Parse the native autonomy anchor (`loop-project.toml`) with strict keys and no
- * silent defaults. The anchor is project parameter data only; runtime state stays
- * in OpenCode KV storage.
+ * 严格解析原生自主锚点 `loop-project.toml`。
+ *
+ * 设计边界（审计注意）：
+ * - 只支持原生严格 TOML 子集：`key = value` 单行、字符串必须双引号、字符串数组、整数、布尔；不支持分段。
+ * - 缺必填项/未知键/重复键/非法枚举/数值越界/删除默认 human_stop 一律抛 `E_AUTONOMY_CONFIG`；
+ *   不在这里给业务默认值（如 check_command、focus_cycle），避免“配置写错被静默默认值掩盖”。
+ * - 锚点只放项目参数，不放运行态；运行态在 harness.db。
+ * - 坑点：新增参数必须同时更新 AUTONOMY_KEYS、AUTONOMY_REQUIRED、AutonomyConfig、默认模板与测试，
+ *   否则旧锚点/新代码或新锚点/旧代码会显式报错（这是有意的 fail-closed 行为）。
  */
 export function parseAutonomyConfig(src: string): AutonomyConfig {
   const values = new Map<string, number | string | string[] | boolean>()
@@ -236,6 +275,7 @@ export function parseAutonomyConfig(src: string): AutonomyConfig {
     checkTimeoutMs: numberValue("check_timeout_ms", 1),
     checkIntervalMs: numberValue("check_interval_ms"),
     noCandidateLimit: numberValue("no_candidate_limit", 1),
+    roundDeadlineMs: numberValue("round_deadline_ms", 1),
     ...(workerAgent === undefined ? {} : { workerAgent: (workerAgent as string).trim() }),
     ...(workerModel === undefined ? {} : { workerModel: (workerModel as string).trim() }),
     humanStop,
@@ -243,8 +283,9 @@ export function parseAutonomyConfig(src: string): AutonomyConfig {
 }
 
 /**
- * Autonomy anchor resolution: global project memory first, then legacy project
- * `.ai` as a read-only overlay. New configuration is only ever written globally.
+ * 锚点解析顺序：优先全局项目记忆目录，找不到再只读回退 `<项目>/.ai/loop-project.toml`。
+ * 新配置只写全局记忆目录，不污染项目树；旧项目 `.ai` 仅作为只读兼容层。
+ * 坑点：global 文件存在但解析失败时不会静默回退 legacy（错误会显式暴露），避免掩盖坏配置。
  */
 export function autonomyConfigPath(projectRoot: string, dataDirectory?: string): string {
   if (dataDirectory) {
@@ -270,6 +311,7 @@ const AutonomyStateSchema = Schema.Struct({
   lastAutoAt: Schema.optionalKey(Schema.Finite),
   lastAutoCode: Schema.optionalKey(Schema.String),
   lastFocus: Schema.optionalKey(Schema.String),
+  safeMode: Schema.optionalKey(Schema.Boolean),
   suspendedAt: Schema.optionalKey(Schema.Finite),
   suspendedReason: Schema.optionalKey(Schema.String),
 })
@@ -304,16 +346,102 @@ export function writeAutonomyState(
   return storage.set(autonomyStateKey(directory), JSON.stringify(state))
 }
 
+/**
+ * 心跳 schema：给外部只读门禁判存活，也给重入审计提供 owner/epoch/phase。
+ * 边界：`tick` 只由 tick 主循环递增；长 check 脉冲只刷新 at/phase/owner/epoch，不伪造 tick 进度，
+ * 避免把“卡在 check 里”伪装成持续完成多拍。解码失败返回 undefined（报告显示不可得，不猜）。
+ */
+const HeartbeatSchema = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  at: Schema.Finite,
+  tick: Schema.Finite,
+  ready: Schema.Finite,
+  pending: Schema.Finite,
+  running: Schema.Finite,
+  done: Schema.Finite,
+  blocked: Schema.Finite,
+  cancelled: Schema.Finite,
+  skipped: Schema.optionalKey(Schema.Finite),
+  verdict: Schema.String,
+  // owner/epoch 用于重入 fencing：只有持有 harness_lease 的实例才能写心跳，旧实例恢复后写入会被拒绝。
+  owner: Schema.optionalKey(Schema.String),
+  epoch: Schema.optionalKey(Schema.Finite),
+  // phase 区分常规 tick、长耗时 check 心跳等阶段，便于外部只读门禁与审计判断循环卡在哪一步。
+  phase: Schema.optionalKey(Schema.String),
+  lastCheckAt: Schema.optionalKey(Schema.Finite),
+  lastCheckExit: Schema.optionalKey(Schema.Finite),
+  suspendedAt: Schema.optionalKey(Schema.Finite),
+})
+export interface WorkloopHeartbeat extends Schema.Schema.Type<typeof HeartbeatSchema> {}
+
+const decodeHeartbeat = Schema.decodeUnknownOption(Schema.fromJsonString(HeartbeatSchema))
+const decodeHeartbeatObject = Schema.decodeUnknownOption(HeartbeatSchema)
+
+export const initialHeartbeat = (now: number): WorkloopHeartbeat => ({
+  schemaVersion: 1,
+  at: now,
+  tick: 0,
+  ready: 0,
+  pending: 0,
+  running: 0,
+  done: 0,
+  blocked: 0,
+  cancelled: 0,
+  verdict: "tick",
+})
+
+export function heartbeatKey(directory: string): string {
+  return `harness/workloop/${encodeURIComponent(directory)}/autonomy/heartbeat`
+}
+
+export function readHeartbeat(
+  storage: StorageDomain,
+  directory: string,
+): Effect.Effect<WorkloopHeartbeat | undefined> {
+  return storage.get(heartbeatKey(directory)).pipe(
+    Effect.map((value) => {
+      if (value === undefined) return undefined
+      // 新记录直接以 JSON 对象存入 harness_state.value；兼容早期写入的 JSON 字符串。
+      const decoded = typeof value === "string" ? decodeHeartbeat(value) : decodeHeartbeatObject(value)
+      return decoded._tag === "Some" ? decoded.value : undefined
+    }),
+  )
+}
+
+export function writeHeartbeat(
+  storage: StorageDomain,
+  directory: string,
+  heartbeat: WorkloopHeartbeat,
+): Effect.Effect<void> {
+  return storage.set(heartbeatKey(directory), heartbeat as unknown as Schema.Json)
+}
+
 export interface CheckResult {
   readonly exitCode: number
   readonly output: string
   readonly timedOut: boolean
 }
 
-export type CheckRunner = (command: string, timeoutMs: number, cwd: string) => Promise<CheckResult>
+/**
+ * check 命令执行器契约。
+ * 第 4 个参数 onProgress 供长耗时检查周期性上报存活（续租 + 心跳），不是业务输出；
+ * 测试替身可忽略它；原生 runShellCheck 会在子进程存活期间定期触发。
+ */
+export type CheckRunner = (
+  command: string,
+  timeoutMs: number,
+  cwd: string,
+  onProgress?: () => void,
+) => Promise<CheckResult>
 
-/** Native check runner replacing the legacy Python loop-tick check probe. */
-export const runShellCheck: CheckRunner = (command, timeoutMs, cwd) =>
+/**
+ * 原生 check runner，替代旧 Python loop-tick 的检查探针。
+ * 边界/坑点：
+ * - 超时先 SIGTERM 进程组，1s 后 SIGKILL，2.5s 兜底 resolve，保证不会无限挂住 tick；
+ * - 输出上限 MAX_CHECK_OUTPUT，防止异常命令刷爆内存/DB/brief；
+ * - 进度回调失败绝不影响退出码；脚本/命令失败输出由 parseCheckFailures 归一化。
+ */
+export const runShellCheck: CheckRunner = (command, timeoutMs, cwd, onProgress) =>
   new Promise((resolveCheck) => {
     const child = spawn("sh", ["-c", command], {
       cwd,
@@ -325,6 +453,7 @@ export const runShellCheck: CheckRunner = (command, timeoutMs, cwd) =>
     let settled = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let forced: ReturnType<typeof setTimeout> | undefined
+    let progress: ReturnType<typeof setInterval> | undefined
     const killGroup = (signal: NodeJS.Signals) => {
       try {
         if (process.platform !== "win32" && child.pid !== undefined) {
@@ -332,7 +461,7 @@ export const runShellCheck: CheckRunner = (command, timeoutMs, cwd) =>
           return
         }
       } catch {
-        // Fall back to the direct child when the process group is already gone.
+        // 进程组已不存在时退回只杀直接子进程（Windows 无负 pid 语义也走这里）。
       }
       child.kill(signal)
     }
@@ -345,6 +474,7 @@ export const runShellCheck: CheckRunner = (command, timeoutMs, cwd) =>
       settled = true
       if (timer !== undefined) clearTimeout(timer)
       if (forced !== undefined) clearTimeout(forced)
+      if (progress !== undefined) clearInterval(progress)
       resolveCheck({ exitCode: timedOut ? 124 : exitCode, output, timedOut })
     }
     child.stdout?.on("data", append)
@@ -354,6 +484,22 @@ export const runShellCheck: CheckRunner = (command, timeoutMs, cwd) =>
       finish(127)
     })
     child.on("close", (code) => finish(code ?? 127))
+    if (onProgress !== undefined) {
+      try {
+        onProgress()
+      } catch {
+        // 进度回调只是存活上报；失败不能改变检查本身的结论。
+      }
+      // 10s 心跳间隔故意小于租约 TTL，长检查期间不会因事件循环正常等待被误判为假死。
+      progress = setInterval(() => {
+        try {
+          onProgress()
+        } catch {
+          // 同上：存活上报失败不影响命令退出码。
+        }
+      }, 10_000)
+      progress.unref?.()
+    }
     timer = setTimeout(() => {
       timedOut = true
       killGroup("SIGTERM")
@@ -371,6 +517,11 @@ export interface CheckFailure {
 
 const CHECK_LINE = /^\s*[✗❌]\s+([A-Za-z0-9_.:/-]+)|^([A-Za-z0-9_.-]+):\s*FAIL\b/
 
+/**
+ * 把 check 输出解析成最多 5 条失败项（供补货成 WL-GATE-*）。
+ * 边界：无结构化失败行时回退成单条 `check` + 末尾 3 行摘要，不伪造具体门禁名；
+ * 同一失败名去重；单条 detail 截断到 200 字符，避免任务 brief 膨胀。
+ */
 export function parseCheckFailures(output: string): CheckFailure[] {
   const failures: CheckFailure[] = []
   const seen = new Set<string>()
@@ -532,6 +683,12 @@ function nextCode(base: string, first: boolean, sequence: number, tasks: readonl
   return code
 }
 
+/**
+ * 根据 check 结果规划门禁修复任务（纯函数，便于测试）。
+ * 去重边界：按 `origin=workloop:check:<failure>` 找到同因任务；只要存在非终态（非 done/cancelled/skipped）
+ * 就不新建；若历史已完成则生成 `-R2/-R3...` 回归任务，避免覆盖旧证据。候选四要素一并生成并交给
+ * store.add 做二次机械校验。
+ */
 export function planCheckDrafts(
   config: AutonomyConfig,
   tasks: readonly Task[],
@@ -547,7 +704,7 @@ export function planCheckDrafts(
   for (const failure of failures) {
     const origin = `workloop:check:${failure.name}`
     const existing = known.filter((task) => task.origin === origin)
-    if (existing.some((task) => task.status !== "done" && task.status !== "cancelled")) continue
+    if (existing.some((task) => task.status !== "done" && task.status !== "cancelled" && task.status !== "skipped")) continue
     const base = `${config.taskCodePrefix}-GATE-${sanitizeTag(failure.name)}`
     const code = nextCode(base, existing.length === 0, existing.length + 1, known)
     const regression = existing.some((task) => task.status === "done")
@@ -564,6 +721,12 @@ export function planCheckDrafts(
         checkDetail: failure.detail,
       }),
       origin,
+      candidate: {
+        evidence: `check:${failure.name}:exit=${result.exitCode}${result.timedOut ? ":timeout" : ""}`,
+        acceptance: `修复 ${failure.name} 后 check_command 返回 0，且流水线 dev/test/doc 证据全部 pass`,
+        impact: `恢复门禁 ${failure.name} 为绿，阻断缺陷继续流入后续任务`,
+        fingerprint: `check:${failure.name}`,
+      },
       priority: 95,
       dependsOn: [],
       maxAttempts: 2,
@@ -576,6 +739,7 @@ export function planCheckDrafts(
       title: draft.title ?? code,
       brief: draft.brief,
       origin: draft.origin,
+      ...(draft.candidate === undefined ? {} : { candidate: draft.candidate }),
       directory: input.directory,
       status: "pending",
       priority: draft.priority ?? 50,
@@ -592,15 +756,24 @@ export function planCheckDrafts(
 export type SelfDraftDecision =
   | { readonly kind: "task"; readonly focus: string; readonly draft: AddTaskInput }
   | { readonly kind: "disabled" }
+  | { readonly kind: "safe_mode" }
   | { readonly kind: "cooldown"; readonly nextAt: number }
   | { readonly kind: "rate_limited"; readonly count: number }
 
+/**
+ * 选择下一项自我迭代 focus（纯函数）。
+ * 轮转：按该 focus 历史任务数最少 -> 最近未出现优先；受 focusCooldownMs 与 dailyTaskLimit 约束。
+ * SAFE 模式下直接返回 safe_mode（不生成自我迭代，只允许门禁修复由 check 路径产生）；
+ * 每日上限按最近 24h 的 workloop:* 自动任务计数。坑点：这里的 code 后缀迭代号按同源码数量推导，
+ * 依赖 store 唯一约束兜底，不并发创建（replenish 外层 lock 串行 + loop lease）。
+ */
 export function nextSelfDraft(
   config: AutonomyConfig,
   tasks: readonly Task[],
-  input: { readonly directory: string; readonly now: number },
+  input: { readonly directory: string; readonly now: number; readonly safeMode?: boolean },
 ): SelfDraftDecision {
   if (!config.selfImprove || config.focusCycle.length === 0) return { kind: "disabled" }
+  if (input.safeMode === true) return { kind: "safe_mode" }
   const recentAuto = tasks.filter(
     (task) =>
       task.origin?.startsWith(AUTO_ORIGIN_PREFIX) === true &&
@@ -650,6 +823,12 @@ export function nextSelfDraft(
       humanStop: config.humanStop,
     }),
     origin: `workloop:self:${chosen.focus}`,
+    candidate: {
+      evidence: `self:${chosen.focus}:iteration=${iteration}`,
+      acceptance: `围绕 ${chosen.focus} 落地至少一项真实改进，并让流水线 dev/test/doc 证据全部 pass`,
+      impact: `提升原生 workloop 的 ${chosen.focus} 维度（${guide.objective}）`,
+      fingerprint: `self:${chosen.focus}:${iteration}`,
+    },
     priority: 75,
     dependsOn: [],
     maxAttempts: 2,
@@ -672,6 +851,7 @@ export interface ReplenishResult {
     | AutonomyStatus
     | "busy"
     | "suspended"
+    | "safe_mode"
     | "created_check"
     | "created_self"
     | "cooldown"
@@ -690,6 +870,8 @@ export interface ReplenishOptions {
   readonly lock: Semaphore.Semaphore
   readonly clock?: () => number
   readonly runCheck?: CheckRunner
+  /** 长耗时 check 期间由 runner 周期调用，用于租约续期与心跳，避免正常长检查被误判假死。 */
+  readonly onCheckProgress?: () => void
 }
 
 const configFingerprint = (config: AutonomyConfig) =>
@@ -699,7 +881,57 @@ function clearSuspension(state: AutonomyState): AutonomyState {
   const copy: Record<string, unknown> = { ...state }
   delete copy.suspendedAt
   delete copy.suspendedReason
+  delete copy.safeMode
   return copy as unknown as AutonomyState
+}
+
+function escalateNoCandidate(
+  state: AutonomyState,
+  config: AutonomyConfig,
+  now: number,
+  reason: string,
+): { readonly state: AutonomyState; readonly notices: readonly AutonomyNotice[] } {
+  const ticks = state.noCandidateTicks + 1
+  const next: AutonomyState = { ...state, noCandidateTicks: ticks }
+  if (ticks >= config.noCandidateLimit) {
+    const suspended: AutonomyState = {
+      ...next,
+      safeMode: true,
+      suspendedAt: now,
+      suspendedReason: `连续 ${ticks} 拍无候选（${reason}）`,
+    }
+    return {
+      state: suspended,
+      notices: [
+        {
+          level: "error",
+          kind: "workloop.autonomy_suspended",
+          title: "Workloop autonomy suspended",
+          body: suspended.suspendedReason ?? "no candidates",
+        },
+      ],
+    }
+  }
+  const safeAt = Math.max(1, config.noCandidateLimit - 1)
+  if (ticks >= safeAt && state.safeMode !== true) {
+    const safe: AutonomyState = { ...next, safeMode: true }
+    return {
+      state: safe,
+      notices: [
+        {
+          level: "warning",
+          kind: "workloop.autonomy_safe_mode",
+          title: "Workloop autonomy entered SAFE mode",
+          body: `连续 ${ticks} 拍无候选（${reason}），进入 SAFE 模式：暂停自我迭代补货，只保留门禁修复；连续 ${config.noCandidateLimit} 拍无候选将暂停。`,
+        },
+      ],
+    }
+  }
+  return { state: next, notices: [] }
+}
+
+function resetEmptyState(state: AutonomyState): AutonomyState {
+  return { ...clearSuspension(state), noCandidateTicks: 0 }
 }
 
 function normalizeState(
@@ -738,6 +970,14 @@ const loadConfigSafe = (directory: string, dataDirectory: string) =>
         : new CodedError("E_AUTONOMY_CONFIG", error instanceof Error ? error.message : String(error), 2),
   })
 
+/**
+ * 一拍自主补货（池空时调用）。执行分两段锁：
+ * 1) 第一段短锁内读配置/状态、检查是否 busy/suspended、决定是否需要跑 check；
+ * 2) check 子进程在锁外执行（避免阻塞其他操作），onCheckProgress 负责租约/心跳脉冲；
+ * 3) 第二段锁内重读配置/状态并创建任务，写状态与通知。
+ * 坑点：第二段重读配置是因为长 check 期间用户可能修改/暂停锚点或重置状态；任何写回都以第二段
+ * 最新状态为准。返回的 created 只是本拍新建任务，不保证 worker 已完成；完成仍由 pipeline 证据决定。
+ */
 export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<ReplenishResult, CodedError> {
   const clock = options.clock ?? Date.now
   const runner = options.runCheck ?? runShellCheck
@@ -761,7 +1001,10 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
         }
         const tasks = yield* store.list()
         if (tasks.some((task) => task.status === "pending" || task.status === "running")) {
-          const reset = normalized.state.noCandidateTicks === 0 ? normalized.state : { ...normalized.state, noCandidateTicks: 0 }
+          const reset =
+            normalized.state.noCandidateTicks === 0 && normalized.state.safeMode !== true
+              ? normalized.state
+              : resetEmptyState(normalized.state)
           if (normalized.changed || reset !== normalized.state) {
             yield* writeAutonomyState(storage, directory, reset)
           }
@@ -779,7 +1022,7 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
     let check: CheckResult | undefined
     if (initial.due) {
       check = yield* Effect.promise(() =>
-        runner(initial.config.checkCommand, initial.config.checkTimeoutMs, directory).catch(
+        runner(initial.config.checkCommand, initial.config.checkTimeoutMs, directory, options.onCheckProgress).catch(
           (error: unknown): CheckResult => ({
             exitCode: 127,
             output: `check runner error: ${error instanceof Error ? error.message : String(error)}`,
@@ -807,11 +1050,13 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
         }
         const tasks = yield* store.list()
         if (tasks.some((task) => task.status === "pending" || task.status === "running")) {
-          const reset = state.noCandidateTicks === 0 ? state : { ...state, noCandidateTicks: 0 }
+          const reset =
+            state.noCandidateTicks === 0 && state.safeMode !== true ? state : resetEmptyState(state)
           if (normalized.changed || reset !== state) yield* writeAutonomyState(storage, directory, reset)
           return emptyResult("busy", reset)
         }
         const notices: AutonomyNotice[] = []
+        const checkFailed = check !== undefined && (check.timedOut || check.exitCode !== 0)
         if (check !== undefined) {
           const failures = check.timedOut
             ? ["check-timeout"]
@@ -832,7 +1077,7 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
             created.push(task)
           }
           if (created.length > 0) {
-            state = { ...state, noCandidateTicks: 0 }
+            state = resetEmptyState(state)
             yield* writeAutonomyState(storage, directory, state)
             for (const task of created) {
               notices.push({
@@ -846,69 +1091,65 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
             return { status: "created_check" as const, created, state, notices }
           }
         }
-        const decision = nextSelfDraft(config, tasks, { directory, now })
-        if (decision.kind === "task") {
-          const task = yield* store.add(decision.draft)
-          state = {
-            ...state,
-            lastAutoAt: now,
-            lastAutoCode: task.code,
-            lastFocus: decision.focus,
-            noCandidateTicks: 0,
-          }
-          yield* writeAutonomyState(storage, directory, state)
-          const notice: AutonomyNotice = {
-            level: "info",
-            kind: "workloop.auto_task",
-            title: `Workloop auto task: ${task.code}`,
-            body: `${task.code} (${task.title}) 由自主迭代聚焦 ${decision.focus} 自动补货。`,
-            taskCode: task.code,
-          }
-          return { status: "created_self" as const, created: [task], state, notices: [notice] }
-        }
-        if (decision.kind === "cooldown") {
-          if (normalized.changed) yield* writeAutonomyState(storage, directory, state)
-          return emptyResult("cooldown", state)
-        }
-        if (decision.kind === "rate_limited") {
-          state = { ...state, noCandidateTicks: state.noCandidateTicks + 1 }
-          if (state.noCandidateTicks >= config.noCandidateLimit) {
+        if (!checkFailed) {
+          const decision = nextSelfDraft(config, tasks, {
+            directory,
+            now,
+            safeMode: state.safeMode === true,
+          })
+          if (decision.kind === "task") {
+            const task = yield* store.add(decision.draft)
             state = {
-              ...state,
-              suspendedAt: now,
-              suspendedReason: `达到每日自动任务上限 ${config.dailyTaskLimit}，连续 ${state.noCandidateTicks} 拍无候选`,
+              ...resetEmptyState(state),
+              lastAutoAt: now,
+              lastAutoCode: task.code,
+              lastFocus: decision.focus,
             }
             yield* writeAutonomyState(storage, directory, state)
-            notices.push({
-              level: "error",
-              kind: "workloop.autonomy_suspended",
-              title: "Workloop autonomy suspended",
-              body: state.suspendedReason ?? "rate limited",
-            })
-            return { status: "suspended" as const, created: [], state, notices }
+            const notice: AutonomyNotice = {
+              level: "info",
+              kind: "workloop.auto_task",
+              title: `Workloop auto task: ${task.code}`,
+              body: `${task.code} (${task.title}) 由自主迭代聚焦 ${decision.focus} 自动补货。`,
+              taskCode: task.code,
+            }
+            return { status: "created_self" as const, created: [task], state, notices: [notice] }
           }
-          yield* writeAutonomyState(storage, directory, state)
-          return emptyResult("rate_limited", state)
-        }
-        const ticks = state.noCandidateTicks + 1
-        state = { ...state, noCandidateTicks: ticks }
-        if (ticks >= config.noCandidateLimit) {
-          state = {
-            ...state,
-            suspendedAt: now,
-            suspendedReason: `连续 ${ticks} 拍无候选（check 通过且 self_improve 未产出或未启用）`,
+          if (decision.kind === "cooldown") {
+            if (normalized.changed || check !== undefined) yield* writeAutonomyState(storage, directory, state)
+            return emptyResult("cooldown", state)
           }
-          yield* writeAutonomyState(storage, directory, state)
-          notices.push({
-            level: "error",
-            kind: "workloop.autonomy_suspended",
-            title: "Workloop autonomy suspended",
-            body: state.suspendedReason ?? "no candidates",
-          })
-          return { status: "suspended" as const, created: [], state, notices }
+          if (decision.kind === "rate_limited") {
+            const escalated = escalateNoCandidate(
+              state,
+              config,
+              now,
+              `达到每日自动任务上限 ${config.dailyTaskLimit}`,
+            )
+            yield* writeAutonomyState(storage, directory, escalated.state)
+            const status =
+              escalated.state.suspendedAt !== undefined
+                ? ("suspended" as const)
+                : escalated.state.safeMode === true
+                  ? ("safe_mode" as const)
+                  : ("rate_limited" as const)
+            return { status, created: [], state: escalated.state, notices: escalated.notices }
+          }
         }
-        yield* writeAutonomyState(storage, directory, state)
-        return emptyResult("no_candidates", state)
+        const reason = checkFailed
+          ? "check 失败但未产出新候选"
+          : state.safeMode === true
+            ? "SAFE 模式暂停自我迭代补货"
+            : "check 通过且 self_improve 未产出或未启用"
+        const escalated = escalateNoCandidate(state, config, now, reason)
+        yield* writeAutonomyState(storage, directory, escalated.state)
+        const status =
+          escalated.state.suspendedAt !== undefined
+            ? ("suspended" as const)
+            : escalated.state.safeMode === true
+              ? ("safe_mode" as const)
+              : ("no_candidates" as const)
+        return { status, created: [], state: escalated.state, notices: escalated.notices }
       }),
     )
   })

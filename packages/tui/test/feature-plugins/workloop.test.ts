@@ -88,14 +88,15 @@ describe("workloop TUI formatting", () => {
   })
 
   test("formats stats, status markers and row metadata", () => {
-    const stats = { pending: 2, running: 1, done: 3, blocked: 1, cancelled: 1 }
-    expect(formatStats(stats)).toBe("running 1 · pending 2 · blocked 1 · done 3 · cancelled 1")
-    expect(formatStats(emptyStats())).toBe("running 0 · pending 0 · blocked 0 · done 0 · cancelled 0")
+    const stats = { pending: 2, running: 1, done: 3, blocked: 1, cancelled: 1, skipped: 1 }
+    expect(formatStats(stats)).toBe("running 1 · pending 2 · blocked 1 · done 3 · skipped 1 · cancelled 1")
+    expect(formatStats(emptyStats())).toBe("running 0 · pending 0 · blocked 0 · done 0 · skipped 0 · cancelled 0")
     expect(statsEntries(stats).map((entry) => entry.status)).toEqual([
       "running",
       "pending",
       "blocked",
       "done",
+      "skipped",
       "cancelled",
     ])
     expect(statusMarker("running")).toBe("●")

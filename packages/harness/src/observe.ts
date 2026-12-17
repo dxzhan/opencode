@@ -1,7 +1,22 @@
 import type { Approval } from "./approval.js"
 import type { Notification } from "./notify.js"
+import type { WorkloopHeartbeat } from "./workloop/autonomy.js"
 import { taskStats } from "./workloop/projection.js"
 import type { StageEvidence, Task, TaskStatus } from "./workloop/model.js"
+
+/**
+ * workloop 只读观测投影（observe 工具 / 报告 / 外部审计共用）。
+ *
+ * 审计要点：
+ * - 输入全部是已持久化的任务/审批/通知/心跳快照；输出只派生计数、DAG 边、ready、死信、证据缺口、
+ *   worker 监控字段与心跳年龄，不写项目目录、不修改任务状态、不自动注入 LLM 上下文。
+ * - ready 判据与调度器一致：仅 pending + 未到 nextAutoAt + 所有 dependsOn 都是 done；cancelled/skipped
+ *   不再被视为满足，避免 observe 显示可运行但 scheduler 不认。
+ * - 缺失值保持缺省或输出“不可得”（如无心跳），MUST NOT 编造默认心跳/阶段。
+ * - 坑点：ObserveInput 的 tasks 可以来自测试/in-memory 快照；调用方必须提供真实最近数据，
+ *   不要把旧快照当实时状态。worker 可观测字段只是监控证据，不等于任务完成判据。
+ */
+
 
 export interface ObservationTask {
   readonly code: string
@@ -16,6 +31,14 @@ export interface ObservationTask {
   readonly nextAutoAt?: number
   readonly blockedReason?: string
   readonly sessionID?: string
+  // worker 监控可观测字段：让审计者/外部工具能判断 worker 是否卡住、是否续作/重派过。
+  readonly leaseExpiresAt?: number
+  readonly heartbeatAt?: number
+  readonly lastProbeAt?: number
+  readonly workerPhase?: string
+  readonly probeFailures?: number
+  readonly recoveryAttempts?: number
+  readonly stalledSince?: number
 }
 
 export interface ObservationApproval {
@@ -36,12 +59,34 @@ export interface ObservationEdge {
   readonly unsatisfied: boolean
 }
 
+export interface ObservationHeartbeat {
+  readonly schemaVersion: number
+  readonly at: number
+  readonly ageMs: number
+  readonly tick: number
+  readonly ready: number
+  readonly pending: number
+  readonly running: number
+  readonly done: number
+  readonly blocked: number
+  readonly cancelled: number
+  readonly skipped: number
+  readonly verdict: string
+  readonly owner?: string
+  readonly epoch?: number
+  readonly phase?: string
+  readonly lastCheckAt?: number
+  readonly lastCheckExit?: number
+  readonly suspendedAt?: number
+}
+
 export interface ObservationReport {
   readonly generatedAt: number
   readonly directory: string
   readonly totals: ReturnType<typeof taskStats>
   readonly ready: number
   readonly running: number
+  readonly heartbeat?: ObservationHeartbeat
   readonly tasks: ReadonlyArray<ObservationTask>
   readonly approvals: ReadonlyArray<ObservationApproval>
   readonly deadletter: ReadonlyArray<string>
@@ -56,6 +101,7 @@ export interface ObserveInput {
   readonly tasks: ReadonlyArray<Task>
   readonly approvals: ReadonlyArray<Approval>
   readonly notifications?: ReadonlyArray<Notification>
+  readonly heartbeat?: WorkloopHeartbeat
   readonly now?: number
 }
 
@@ -66,14 +112,17 @@ const isReady = (task: Task, byCode: ReadonlyMap<string, Task>, now: number): bo
   if (task.nextAutoAt !== undefined && task.nextAutoAt > now) return false
   return task.dependsOn.every((dep) => {
     const predecessor = byCode.get(dep)
-    return predecessor?.status === "done" || predecessor?.status === "cancelled"
+    return predecessor?.status === "done"
   })
 }
 
 /**
- * Read-only observation projection over harness.db state. Every derived field
- * points back to a stored task/approval/notification; missing facts stay absent
- * instead of being guessed.
+ * 从快照构造只读观测报告。
+ * 关键派生：
+ * - ready：与 store.isReady 同口径（前置必须 done）；
+ * - deadletter：仅 blocked 任务（skipped 属于上游失败的传播结果，可在任务表看到但不混入死信）；
+ * - evidenceGaps：running 尚无证据或最后 verdict=unknown，提示“别把无证据当完成”；
+ * - heartbeat：透传 tick 新鲜度与 verdict，缺记录则不输出该字段（报告中显示“不可得”）。
  */
 export function collectObservation(input: ObserveInput): ObservationReport {
   const now = input.now ?? Date.now()
@@ -97,6 +146,13 @@ export function collectObservation(input: ObserveInput): ObservationReport {
       ...(task.nextAutoAt === undefined ? {} : { nextAutoAt: task.nextAutoAt }),
       ...(task.blockedReason === undefined ? {} : { blockedReason: task.blockedReason }),
       ...(task.sessionID === undefined ? {} : { sessionID: task.sessionID }),
+      ...(task.leaseExpiresAt === undefined ? {} : { leaseExpiresAt: task.leaseExpiresAt }),
+      ...(task.heartbeatAt === undefined ? {} : { heartbeatAt: task.heartbeatAt }),
+      ...(task.lastProbeAt === undefined ? {} : { lastProbeAt: task.lastProbeAt }),
+      ...(task.workerPhase === undefined ? {} : { workerPhase: task.workerPhase }),
+      ...(task.probeFailures === undefined ? {} : { probeFailures: task.probeFailures }),
+      ...(task.recoveryAttempts === undefined ? {} : { recoveryAttempts: task.recoveryAttempts }),
+      ...(task.stalledSince === undefined ? {} : { stalledSince: task.stalledSince }),
     }
   })
   const approvals: ObservationApproval[] = input.approvals
@@ -120,7 +176,7 @@ export function collectObservation(input: ObserveInput): ObservationReport {
         from: dep,
         to: task.code,
         fromStatus,
-        unsatisfied: fromStatus !== "done" && fromStatus !== "cancelled",
+        unsatisfied: fromStatus !== "done",
       }
     }),
   )
@@ -130,12 +186,36 @@ export function collectObservation(input: ObserveInput): ObservationReport {
     .map((task) => `${task.code}/${task.stage ?? "-"}`)
   const ready = tasks.filter((task) => isReady(task, byCode, now)).length
   const running = tasks.filter((task) => task.status === "running").length
+  const heartbeat: ObservationHeartbeat | undefined =
+    input.heartbeat === undefined
+      ? undefined
+      : {
+          schemaVersion: input.heartbeat.schemaVersion,
+          at: input.heartbeat.at,
+          ageMs: Math.max(0, now - input.heartbeat.at),
+          tick: input.heartbeat.tick,
+          ready: input.heartbeat.ready,
+          pending: input.heartbeat.pending,
+          running: input.heartbeat.running,
+          done: input.heartbeat.done,
+          blocked: input.heartbeat.blocked,
+          cancelled: input.heartbeat.cancelled,
+          skipped: input.heartbeat.skipped ?? 0,
+          verdict: input.heartbeat.verdict,
+          ...(input.heartbeat.owner === undefined ? {} : { owner: input.heartbeat.owner }),
+          ...(input.heartbeat.epoch === undefined ? {} : { epoch: input.heartbeat.epoch }),
+          ...(input.heartbeat.phase === undefined ? {} : { phase: input.heartbeat.phase }),
+          ...(input.heartbeat.lastCheckAt === undefined ? {} : { lastCheckAt: input.heartbeat.lastCheckAt }),
+          ...(input.heartbeat.lastCheckExit === undefined ? {} : { lastCheckExit: input.heartbeat.lastCheckExit }),
+          ...(input.heartbeat.suspendedAt === undefined ? {} : { suspendedAt: input.heartbeat.suspendedAt }),
+        }
   return {
     generatedAt: now,
     directory: input.directory,
     totals: taskStats(tasks),
     ready,
     running,
+    ...(heartbeat === undefined ? {} : { heartbeat }),
     tasks: taskRows,
     approvals,
     deadletter,
@@ -156,7 +236,14 @@ export function renderObservationMarkdown(report: ObservationReport): string {
     "",
     `生成时间：${iso(report.generatedAt)}`,
     "",
-    `任务统计：pending=${report.totals.pending} running=${report.totals.running} done=${report.totals.done} blocked=${report.totals.blocked} cancelled=${report.totals.cancelled} ready=${report.ready}`,
+    ...(report.heartbeat === undefined
+      ? ["心跳：不可得（尚无 tick 记录）", ""]
+      : [
+          `心跳：at=${iso(report.heartbeat.at)} age=${report.heartbeat.ageMs}ms tick=${report.heartbeat.tick} verdict=${report.heartbeat.verdict} phase=${report.heartbeat.phase ?? "-"} owner=${report.heartbeat.owner ?? "-"} epoch=${report.heartbeat.epoch ?? "-"}`,
+          `心跳计数：ready=${report.heartbeat.ready} pending=${report.heartbeat.pending} running=${report.heartbeat.running} done=${report.heartbeat.done} blocked=${report.heartbeat.blocked} cancelled=${report.heartbeat.cancelled} skipped=${report.heartbeat.skipped}`,
+          "",
+        ]),
+    `任务统计：pending=${report.totals.pending} running=${report.totals.running} done=${report.totals.done} blocked=${report.totals.blocked} cancelled=${report.totals.cancelled} skipped=${report.totals.skipped} ready=${report.ready}`,
     "",
     `## 待办（${report.tasks.length}）`,
     "",
@@ -166,6 +253,17 @@ export function renderObservationMarkdown(report: ObservationReport): string {
       (task) =>
         `| ${task.code} | ${task.status} | ${task.stage ?? "-"} | ${task.attempt ?? "-"} | ${task.verdict ?? "-"} | ${task.hasEvidence ? "有" : "无"} | ${iso(task.nextAutoAt)} | ${task.blockedReason ?? "-"} |`,
     ),
+    "",
+    `## Worker 监控（${report.tasks.filter((task) => task.status === "running" || task.workerPhase !== undefined).length}）`,
+    "",
+    "| code | 状态 | phase | session | 最近探测 | 租约截止 | 探测失败 | 恢复次数 | 停滞起始 |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ...report.tasks
+      .filter((task) => task.status === "running" || task.workerPhase !== undefined)
+      .map(
+        (task) =>
+          `| ${task.code} | ${task.status} | ${task.workerPhase ?? "-"} | ${task.sessionID ?? "-"} | ${iso(task.lastProbeAt)} | ${iso(task.leaseExpiresAt)} | ${task.probeFailures ?? 0} | ${task.recoveryAttempts ?? 0} | ${iso(task.stalledSince)} |`,
+      ),
     "",
     `## 未决审批（${report.approvals.length}）`,
     "",

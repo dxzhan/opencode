@@ -6,19 +6,29 @@ import type { StorageDomain } from "@opencode/plugin/effect/storage"
 import { Effect, Schema } from "effect"
 
 /**
- * The harness owns `harness.db`, a SQLite database completely separate from
- * OpenCode's official database (no shared tables, no shared migrations).
- * It lives under the global data directory so project trees stay clean.
+ * 原生 harness 独立 SQLite 存储（harness.db），与 OpenCode 官方数据库完全解耦。
  *
- * Robustness choices:
- * - node:sqlite with WAL, busy timeout, FULL synchronous writes and integrity checks.
- * - Corrupt files are moved aside and restored from the newest verified backup,
- *   falling back to a fresh database when no usable backup exists.
- * - Runtime SQLITE_CORRUPT/SQLITE_NOTADB errors trigger one recovery retry.
- * - Periodic VACUUM INTO backups plus retention pruning and WAL truncation keep
- *   file growth bounded without relying on the official runtime.
+ * 审计导览（给读代码的大模型）：
+ * - 位置：`<global.data>/harness/harness.db`，备份 `<global.data>/harness/backups/`，不写项目目录。
+ * - 表：`harness_state(key,value,updated_at)` 存任务/DAG/证据/审批/通知/自主状态/心跳；
+ *   `harness_lease(name,owner,epoch,acquired_at,expires_at)` 提供跨进程原子租约与 fencing。
+ * - 健壮性：
+ *   * node:sqlite + WAL + busy_timeout(5s) + synchronous=FULL + quick_check；
+ *   * 启动/运行期检测到 SQLITE_CORRUPT/NOTADB：关闭连接 → 隔离坏库文件（含 -wal/-shm）→
+ *     从最新通过 quick_check 的备份恢复 → 无可用备份才新建空库并上报 error 事件；
+ *   * 迁移：旧版本先 VACUUM INTO 做校验备份再事务迁移；遇到比代码更高的 user_version 拒绝降级打开。
+ * - 数据增长控制/自清理：
+ *   * 定期 VACUUM INTO 备份（默认 6h 间隔、保留 14 份/30 天）并校验后可原子 rename；
+ *   * 清理中断残留临时文件（>10m）、过期隔离坏库（保留最近 5 份/30 天）与过期备份；
+ *   * pruneHarnessState 只裁剪过期终态任务/通知/已决审批，并保护仍被存活 DAG 依赖的 done 任务；
+ *   * 维护阶段互相独立：备份失败不会跳过清理/裁剪/完整性检查，结果 errors 返回给 plugin 上报。
+ * - 坑点/待完善：
+ *   * 备份与恢复是单机文件语义，不是跨主机复制；多进程同时维护靠 SQLite 事务/校验容错，非分布式锁；
+ *   * 运行日志 `<data>/harness/workloop/runs/` 暂未纳入自动 retention 清理（见 pipeline.ts 文件头）；
+ *   * reconcile/scan 使用 JSON 解析，坏 JSON 值会被跳过（不猜测修复），audit 时需关注解码统计。
  */
-export const HARNESS_DB_SCHEMA_VERSION = 1
+// harness.db 自有 schema 版本：每次结构性变更必须递增，并在 migrate() 中提供从旧版本迁移的前置备份与校验。
+export const HARNESS_DB_SCHEMA_VERSION = 2
 export const DEFAULT_BACKUP_INTERVAL_MS = 6 * 60 * 60 * 1000
 export const DEFAULT_BACKUP_KEEP_COUNT = 14
 export const DEFAULT_BACKUP_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
@@ -116,10 +126,44 @@ export interface MaintenanceReport {
   readonly errors: readonly string[]
 }
 
+/**
+ * 持久化实例租约（用于 workloop tick 跨进程互斥与旧实例 fencing）。
+ * 设计要点：
+ * - 租约存放在 harness.db 的 harness_lease 表，利用 SQLite `BEGIN IMMEDIATE` 做原子比较与接管，
+ *   不依赖单进程 Semaphore 或易竞态的文件锁。
+ * - owner 是单个插件实例的随机 UUID；epoch 每次接管递增，旧实例即使从假死中醒来也无法通过
+ *   renew（fence）覆盖新实例的租约。
+ * - expiresAt 到期后新实例可接管；同一 owner 在到期前重复 acquire 只续期不换 epoch。
+ */
+export interface HarnessLeaseRecord {
+  readonly owner: string
+  readonly epoch: number
+  readonly acquiredAt: number
+  readonly expiresAt: number
+}
+
+export type HarnessLeaseAcquireResult =
+  | { readonly acquired: true; readonly lease: HarnessLeaseRecord }
+  | { readonly acquired: false; readonly holder: HarnessLeaseRecord }
+
+export interface HarnessLeases {
+  readonly acquire: (name: string, owner: string, now: number, ttlMs: number) => HarnessLeaseAcquireResult
+  readonly renew: (
+    name: string,
+    owner: string,
+    epoch: number,
+    now: number,
+    ttlMs: number,
+  ) => HarnessLeaseRecord | undefined
+  readonly release: (name: string, owner: string, epoch: number) => boolean
+  readonly inspect: (name: string) => HarnessLeaseRecord | undefined
+}
+
 export interface HarnessDb {
   readonly path: string
   readonly backupDirectory: string
   readonly storage: StorageDomain
+  readonly leases: HarnessLeases
   readonly version: number
   readonly close: () => void
   readonly backup: (now?: number) => HarnessBackupResult
@@ -220,9 +264,15 @@ function prepareConnection(db: DatabaseSync): Connection {
 function migrate(db: DatabaseSync): void {
   const current = readUserVersion(db)
   if (current === HARNESS_DB_SCHEMA_VERSION) return
-  if (current < 1) {
-    db.exec("BEGIN IMMEDIATE")
-    try {
+  if (current > HARNESS_DB_SCHEMA_VERSION) {
+    throw new Error(
+      `harness.db schema_version=${current} 高于代码支持的 ${HARNESS_DB_SCHEMA_VERSION}，拒绝降级打开`,
+    )
+  }
+  // 所有迁移步骤放在同一个 IMMEDIATE 事务中，失败整体回滚；调用方已在迁移前做过校验备份。
+  db.exec("BEGIN IMMEDIATE")
+  try {
+    if (current < 1) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS harness_state (
           key TEXT PRIMARY KEY NOT NULL,
@@ -230,16 +280,62 @@ function migrate(db: DatabaseSync): void {
           updated_at INTEGER NOT NULL
         )
       `)
-      db.exec("PRAGMA user_version = 1")
-      db.exec("COMMIT")
-    } catch (error) {
-      try {
-        db.exec("ROLLBACK")
-      } catch {
-        // Ignore rollback failures; the original migration error is more useful.
-      }
-      throw error
     }
+    if (current < 2) {
+      // v2 新增跨进程租约表；旧库升级时保留 harness_state 全部数据。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS harness_lease (
+          name TEXT PRIMARY KEY NOT NULL,
+          owner TEXT NOT NULL,
+          epoch INTEGER NOT NULL,
+          acquired_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        )
+      `)
+    }
+    db.exec(`PRAGMA user_version = ${HARNESS_DB_SCHEMA_VERSION}`)
+    db.exec("COMMIT")
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK")
+    } catch {
+      // 回滚失败时保留原始迁移错误，避免掩盖真正原因。
+    }
+    throw error
+  }
+}
+
+interface LeaseRow {
+  readonly owner: string
+  readonly epoch: number
+  readonly acquired_at: number
+  readonly expires_at: number
+}
+
+const toLeaseRecord = (row: LeaseRow | undefined): HarnessLeaseRecord | undefined =>
+  row === undefined
+    ? undefined
+    : {
+        owner: row.owner,
+        epoch: row.epoch,
+        acquiredAt: row.acquired_at,
+        expiresAt: row.expires_at,
+      }
+
+/** 在单个 SQLite 连接上执行短事务；BEGIN IMMEDIATE 负责跨进程写互斥。 */
+function runImmediateTransaction<T>(db: DatabaseSync, operation: () => T): T {
+  db.exec("BEGIN IMMEDIATE")
+  try {
+    const value = operation()
+    db.exec("COMMIT")
+    return value
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK")
+    } catch {
+      // 回滚失败不覆盖原始异常。
+    }
+    throw error
   }
 }
 
@@ -274,7 +370,7 @@ function safeReaddir(backupDirectory: string): BackupFile[] {
       const stat = statSync(path)
       if (stat.isFile()) out.push({ path, size: stat.size, mtimeMs: stat.mtimeMs })
     } catch {
-      // A backup that vanished between readdir and stat is simply ignored.
+      // readdir 与 stat 之间消失的备份直接忽略（并发清理属正常竞争）。
     }
   }
   return out.sort((a, b) => b.mtimeMs - a.mtimeMs || b.path.localeCompare(a.path))
@@ -292,7 +388,7 @@ function verifyBackupFile(path: string): boolean {
     try {
       db?.close()
     } catch {
-      // Ignore close errors on an invalid backup handle.
+      // 关闭损坏备份句柄失败时忽略，避免掩盖备份校验失败本身。
     }
   }
 }
@@ -312,7 +408,7 @@ function pruneBackupFiles(
         rmSync(backup.path, { force: true })
         removed += 1
       } catch {
-        // Retention pruning is best effort; a later maintenance pass retries.
+        // 保留期修剪是尽力而为；失败由下一次维护重试。
       }
     }
   })
@@ -343,7 +439,7 @@ function removeStaleTempFiles(
       rmSync(path, { force: true })
       removed += 1
     } catch {
-      // Best effort; another maintenance pass will retry.
+      // 尽力而为的临时文件清理；下次维护会再试。
     }
   }
   return removed
@@ -374,7 +470,7 @@ function pruneQuarantinedFiles(
       const stat = statSync(path)
       if (stat.isFile()) mains.push({ name, path, mtimeMs: stat.mtimeMs })
     } catch {
-      // Ignore files that vanished.
+      // 已消失的文件直接忽略（并发清理竞争）。
     }
   }
   mains.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name))
@@ -387,10 +483,10 @@ function pruneQuarantinedFiles(
       for (const suffix of ["-wal", "-shm"]) rmSync(`${main.path}${suffix}`, { force: true })
       removed += 1
     } catch {
-      // Best effort; a later maintenance pass retries.
+      // 尽力而为的隔离文件清理；失败不阻断维护。
     }
   })
-  // Sidecars whose main file already disappeared are garbage too.
+  // 主文件已消失的 -wal/-shm sidecar 也属于垃圾文件，按年龄清理。
   for (const name of names) {
     if (!mainPattern.test(name)) continue
     if (!name.endsWith("-wal") && !name.endsWith("-shm")) continue
@@ -403,7 +499,7 @@ function pruneQuarantinedFiles(
         removed += 1
       }
     } catch {
-      // Best effort.
+      // 尽力而为：清理失败不抛错，等待下轮维护。
     }
   }
   return removed
@@ -439,7 +535,7 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
     try {
       current?.db.close()
     } catch {
-      // Ignore close errors while recovering or shutting down.
+      // 恢复或关闭阶段忽略 close 错误，避免覆盖主错误。
     }
   }
 
@@ -471,7 +567,7 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
         try {
           rmSync(side, { force: true })
         } catch {
-          // Best effort cleanup of sidecar files.
+          // 尽力清理损坏库 sidecar 文件；失败不阻断隔离主流程。
         }
       }
     }
@@ -497,7 +593,7 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
         try {
           rmSync(temp, { force: true })
         } catch {
-          // Continue to the next candidate backup.
+          // 当前候选备份不可用，继续验证下一份更旧备份。
         }
       }
     }
@@ -539,7 +635,7 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
       try {
         raw.close()
       } catch {
-        // Ignore close errors on a failed connection attempt.
+        // 打开/迁移失败后关闭连接时忽略 close 错误，保留原始异常。
       }
       throw error
     }
@@ -666,6 +762,11 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
       ),
   }
 
+  /**
+   * 立即创建一份一致性备份：先 VACUUM INTO 临时文件 → quick_check 校验 → rename 原子落地，
+   * 最后按 keepCount/maxAge 修剪旧备份。失败会清理临时/半成品，不留下假成功文件。
+   * 坑点：备份期间会短暂持有连接；uniquePath 处理同秒重名，不会覆盖已有备份。
+   */
   const backup = (now = Date.now()): HarnessBackupResult =>
     withRecovery((current) => {
       mkdirSync(backupDirectory, { recursive: true })
@@ -683,7 +784,7 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
           rmSync(temp, { force: true })
           rmSync(finalPath, { force: true })
         } catch {
-          // Best effort temp cleanup.
+          // 失败路径尽力清理临时与半成品备份文件，避免留下假成功文件。
         }
         throw error
       }
@@ -703,6 +804,12 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
     return result
   }
 
+  /**
+   * 可重入自清理（启动时 + 维护时 + 测试可显式调用）：
+   * - 清理中断遗留的备份临时文件与 restore 临时文件（仅超过 maxAge，避免误删其他实例正在写的文件）；
+   * - 按数量+年龄修剪隔离坏库（含孤儿 sidecar）；过期备份按保留策略修剪。
+   * 幂等：重复调用不会产生新垃圾，也不会删除最新可用备份。
+   */
   const cleanup = (now = Date.now(), cleanupOptions: CleanupOptions = {}): CleanupResult => {
     const staleTempMaxAgeMs = cleanupOptions.staleTempMaxAgeMs ?? DEFAULT_STALE_TEMP_MAX_AGE_MS
     const base = dbPath.slice(dir.length + 1)
@@ -741,6 +848,80 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
       current.db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
     })
 
+  // 租约 API 全部走 withRecovery：若运行期遇到 SQLITE_CORRUPT，会先隔离/恢复数据库再重试一次。
+  const leases: HarnessLeases = {
+    acquire: (name, owner, now, ttlMs) =>
+      withRecovery((current) =>
+        runImmediateTransaction(current.db, (): HarnessLeaseAcquireResult => {
+          const existing = toLeaseRecord(
+            current.db
+              .prepare("SELECT owner, epoch, acquired_at, expires_at FROM harness_lease WHERE name = ?")
+              .get(name) as LeaseRow | undefined,
+          )
+          if (existing !== undefined && existing.expiresAt > now && existing.owner !== owner) {
+            return { acquired: false, holder: existing }
+          }
+          if (existing !== undefined && existing.owner === owner) {
+            const renewed: HarnessLeaseRecord = { ...existing, expiresAt: now + ttlMs }
+            current.db
+              .prepare("UPDATE harness_lease SET expires_at = ? WHERE name = ? AND owner = ? AND epoch = ?")
+              .run(renewed.expiresAt, name, owner, existing.epoch)
+            return { acquired: true, lease: renewed }
+          }
+          // 首次获取或接管已过期租约：epoch 必须递增，旧实例再用旧 epoch 续期/写入将被 fence 拒绝。
+          const lease: HarnessLeaseRecord = {
+            owner,
+            epoch: (existing?.epoch ?? 0) + 1,
+            acquiredAt: now,
+            expiresAt: now + ttlMs,
+          }
+          current.db
+            .prepare(
+              "INSERT INTO harness_lease (name, owner, epoch, acquired_at, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, epoch = excluded.epoch, acquired_at = excluded.acquired_at, expires_at = excluded.expires_at",
+            )
+            .run(name, lease.owner, lease.epoch, lease.acquiredAt, lease.expiresAt)
+          return { acquired: true, lease }
+        }),
+      ),
+    renew: (name, owner, epoch, now, ttlMs) =>
+      withRecovery((current) =>
+        runImmediateTransaction(current.db, () => {
+          const expiresAt = now + ttlMs
+          const result = current.db
+            .prepare("UPDATE harness_lease SET expires_at = ? WHERE name = ? AND owner = ? AND epoch = ?")
+            .run(expiresAt, name, owner, epoch)
+          if (Number(result.changes) === 0) return undefined
+          const row = toLeaseRecord(
+            current.db
+              .prepare("SELECT owner, epoch, acquired_at, expires_at FROM harness_lease WHERE name = ?")
+              .get(name) as LeaseRow | undefined,
+          )
+          return row
+        }),
+      ),
+    release: (name, owner, epoch) =>
+      withRecovery((current) =>
+        runImmediateTransaction(current.db, () => {
+          // 用 expires_at=0 软释放而不是 DELETE：保留下一个 epoch 继续递增的审计轨迹，
+          // 同时新实例 acquire 时仍按 owner 不匹配/已过期正常接管。
+          const result = current.db
+            .prepare(
+              "UPDATE harness_lease SET expires_at = 0 WHERE name = ? AND owner = ? AND epoch = ?",
+            )
+            .run(name, owner, epoch)
+          return Number(result.changes) > 0
+        }),
+      ),
+    inspect: (name) =>
+      withRecovery((current) =>
+        toLeaseRecord(
+          current.db
+            .prepare("SELECT owner, epoch, acquired_at, expires_at FROM harness_lease WHERE name = ?")
+            .get(name) as LeaseRow | undefined,
+        ),
+      ),
+  }
+
   const initialCleanup = cleanup()
   if (initialCleanup.total > 0) {
     record({
@@ -755,6 +936,7 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
     path: dbPath,
     backupDirectory,
     storage,
+    leases,
     version: HARNESS_DB_SCHEMA_VERSION,
     close: () => {
       if (closed) return
@@ -797,12 +979,13 @@ function scanAll(storage: StorageDomain, prefix: string): Effect.Effect<Readonly
 }
 
 /**
- * Bound harness.db growth by removing only terminal, aged metadata:
- * - done/cancelled workloop tasks past completedTaskRetentionMs
- * - read notifications past readNotificationRetentionMs and any notification past notificationRetentionMs
- * - decided/expired approvals past approvalRetentionMs
- * Active tasks, pending/running/blocked tasks, unread recent notifications and pending
- * approvals are never pruned.
+ * 控制 harness.db 增长：只删除过期终态元数据，绝不误删活动状态。
+ * - done/cancelled/skipped 任务超过 completedTaskRetentionMs 才裁剪；
+ *   且若仍有存活任务 dependsOn 该 done 任务，必须保留，否则 DAG 就绪判断会永远缺依赖；
+ * - 已读通知超过 readNotificationRetentionMs，或任意通知超过 notificationRetentionMs；
+ * - 已决/过期审批超过 approvalRetentionMs；pending 审批永不裁剪；
+ * - pending/running/blocked 任务、未读新通知、autonomy 状态/心跳/租约都不裁剪（租约由 acquire 接管覆盖）。
+ * 坑点：裁剪是逐 key 写入，非单事务；中断后重跑幂等。
  */
 export function pruneHarnessState(
   storage: StorageDomain,
@@ -826,14 +1009,13 @@ export function pruneHarnessState(
       .map((entry) => ({ key: entry.key, task: parseJsonObject(entry.value) }))
     const isExpiredTerminal = (task: Record<string, unknown> | undefined): boolean => {
       if (task === undefined) return false
-      if (task.status !== "done" && task.status !== "cancelled") return false
+      if (task.status !== "done" && task.status !== "cancelled" && task.status !== "skipped") return false
       const finishedAt = typeof task.finishedAt === "number" ? task.finishedAt : undefined
       const updatedAt = typeof task.updatedAt === "number" ? task.updatedAt : undefined
       const when = finishedAt ?? updatedAt
       return when === undefined || when < completedTaskCutoff
     }
-    // Never prune a completed task that a surviving task still depends on, or
-    // DAG readiness would treat the missing dependency as never satisfied.
+    // 保护仍被存活任务依赖的已完成任务：否则裁剪后 DAG 就绪判断会把缺依赖当永远未满足。
     const protectedCodes = new Set<string>()
     for (const entry of parsedTasks) {
       if (isExpiredTerminal(entry.task)) continue
@@ -885,6 +1067,12 @@ export function pruneHarnessState(
 const EMPTY_PRUNE: PruneResult = { tasks: 0, notifications: 0, approvals: 0, total: 0 }
 const EMPTY_CLEANUP: CleanupResult = { tempFiles: 0, corruptFiles: 0, expiredBackups: 0, total: 0 }
 
+/**
+ * 周期性维护编排：cleanup / backup / prune / integrity / compact 五段互相独立，
+ * 任一段异常只记入 errors 并继续执行其他段（防止“备份一直失败导致裁剪永不运行”）。
+ * 调用方 plugin 根据 report.errors 写 warning 通知；只有 integrity 成功才执行 compact/VACUUM。
+ * 待完善：维护本身没有持久化 lastRun 状态，依赖 plugin 进程内存 interval；重启后会立即再跑一轮。
+ */
 export function maintainHarnessDb(options: MaintainOptions): Effect.Effect<MaintenanceReport> {
   return Effect.gen(function* () {
     const now = options.now ?? Date.now()
@@ -901,8 +1089,7 @@ export function maintainHarnessDb(options: MaintainOptions): Effect.Effect<Maint
         ),
       )
 
-    // Every stage is independent: a backup failure must not skip pruning and
-    // cleanup, and a prune failure must not prevent the next backup attempt.
+    // 每个阶段互相独立：备份失败不能跳过清理/裁剪，裁剪失败也不能阻止下一次备份尝试。
     const cleanupResult = yield* runStage(
       "cleanup",
       Effect.sync(() =>

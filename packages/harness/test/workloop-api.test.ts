@@ -52,12 +52,12 @@ describe("native workloop TUI projection", () => {
       task({ id: "e", code: "E", status: "cancelled" }),
       task({ id: "f", code: "F", status: "pending" }),
     ]
-    expect(taskStats(tasks)).toEqual({ pending: 2, running: 1, done: 1, blocked: 1, cancelled: 1 })
+    expect(taskStats(tasks)).toEqual({ pending: 2, running: 1, done: 1, blocked: 1, cancelled: 1, skipped: 0 })
     const snapshot = projectSnapshot(tasks, "/project", 3_000)
     expect(snapshot).toMatchObject({
       directory: "/project",
       generatedAt: 3_000,
-      stats: { pending: 2, running: 1, done: 1, blocked: 1, cancelled: 1 },
+      stats: { pending: 2, running: 1, done: 1, blocked: 1, cancelled: 1, skipped: 0 },
     })
     expect(snapshot.tasks.map((item) => item.code)).toEqual(["A", "B", "C", "D", "E", "F"])
     expect(Schema.decodeUnknownSync(WorkloopSnapshot)(snapshot)).toEqual(snapshot)

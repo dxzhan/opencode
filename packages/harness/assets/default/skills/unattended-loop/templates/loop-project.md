@@ -1,4 +1,8 @@
-# loop-project.md — 无人值守项目参数（模板）
+# loop-project.md — 旧版无人值守项目参数（legacy）
+
+> **原生 workloop 已改用 `templates/loop-project.toml`；本文件仅保留给旧 Python `loop-tick.py` / 旧 SuperAgent 项目兼容。**
+> 原生插件不会读取本 YAML 锚点，只在 `<global.data>/files/memory/projects/<project>/harness/loop-project.toml`
+> 或只读 `<项目>/.ai/loop-project.toml` 查找 TOML 锚点。
 
 > 复制到 `<项目>/.ai/loop-project.md`。**本文件只放参数，不放进度**；进度在
 > `<项目>/.ai/memory/active-task.md`。缺任一必填项 ⇒ `E_ANCHOR_MISSING`，MUST NOT 取默认值。

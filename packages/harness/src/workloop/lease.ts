@@ -1,7 +1,11 @@
 import type { Task } from "./model.js"
 
-/** Default running-worker deadline. A stuck worker is interrupted and retried or blocked after this. */
-export const DEFAULT_WORKER_LEASE_MS = 30 * 60_000
+/**
+ * 默认单轮 worker 硬上限（45 分钟），对齐 ~/.ai unattended-loop 的 round_deadline。
+ * 注意：租约到期不是“直接判失败”，worker monitor 会先尝试同会话续作，次数耗尽再重新派出；
+ * 真正硬边界由任务的 attempts/maxAttempts 与 pipeline 证据共同兜底。
+ */
+export const DEFAULT_WORKER_LEASE_MS = 45 * 60_000
 
 export function leaseDeadline(task: Task, fallbackMs = DEFAULT_WORKER_LEASE_MS): number | undefined {
   if (task.status !== "running") return undefined

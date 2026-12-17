@@ -28,6 +28,11 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - 失败自动重试与退避：同时尊重流水线阶段的 `max_attempts`/`backoff_s` 与任务的 `maxAttempts`，未耗尽时自动回到 pending 并设置 `nextAutoAt = now + backoff_s`，任一上限耗尽才标 `blocked`，不会无限重试；手动 `retry` 重置尝试次数与调度字段。
    - 完成判据由项目流水线证据决定（兼容 `.ai/superagent/pipeline.toml` 阶段与 assert），不采信 worker 自述。**最高纪律：能力固化优先于模型自律**——状态机、约束与验收必须落到代码、hook、门禁与测试，不把关键边界只写在任务 brief / prompt 里。
    - 机械 guard（`src/workloop/guard.ts` + `execute.before`）：对运行中的 workloop worker 会话，代码级拒绝其用 `approval action=decide` 自批闸门、用 `memory` 改写 `loop-project.toml` / `pipeline.toml`、用文件编辑工具改受保护配置；补单独测试，不依赖 worker 自觉。
+   - 跨进程实例租约与重入 fencing（`src/workloop/loop-lease.ts` + `harness_lease` 表）：同一项目只允许一个活跃 tick；旧实例假死超过 TTL 后新实例以更高 epoch 接管，旧实例恢复后 renew/verify/release 全部失败并自停，不能覆盖新心跳/任务/结算写入。
+   - worker 监控（`src/workloop/monitor.ts`）：每个 running worker 每拍探测 `session.context`（硬超时 10s），记录 `workerPhase/lastProbeAt/probeFailures/stalledSince/recoveryAttempts/lastRecoveryAction/lastRecoveryAt`；探测失败/租约过期先同会话中断续作，次数耗尽或会话不可用则重新派出新 session，全程发通知并投影到 `observe` / TUI，不无限等待 worker 返回。
+   - 心跳与外部只读门禁：每拍写 `harness/workloop/<encoded>/autonomy/heartbeat`（含 owner/epoch/phase/计数），长 check 期间由进度回调续租刷新心跳；`observe` / `workloop autonomy` 只读展示，外部脚本 `assets/default/gates/check-native-workloop-heartbeat.sh` 只判新鲜度，不调模型。
+   - DAG 失败传播：前置 `blocked/cancelled/skipped` 时后继机械标 `skipped`（`upstream_failed:<code>`）并可手动 retry，不堵其他分支；`skipped` 计入 TUI/观测/裁剪。
+   - 候选准入四要素（`Candidate` schema）：`workloop:*` 自动候选必须带 `evidence/acceptance/impact/fingerprint`，`store.add` 缺项直接 `E_WORKLOOP_INPUT` 拒绝。
    - 流水线配置优先读全局抽取副本 `<global.data>/files/memory/projects/<project>/harness/superagent/pipeline.toml`，兼容旧项目 `.ai/`；运行日志统一写全局 `<global.data>/harness/workloop/runs/<project>/`，不再往项目目录写运行期状态。
    - 已通过的阶段在重试时跳过；多模型回退等仍待演进。
    - TUI 原生进度面板：`/workloop` 命令（或命令面板 `Workloop tasks`）打开列表/状态统计/详情视图；进行中任务排在最前并高亮，展示 sessionID、耗时与当前流水线证据，支持 `r` 手动刷新、定期轮询并在任务变化事件到达时刷新。
@@ -37,7 +42,9 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - 完全用 TypeScript 原生实现，替代旧 `~/.ai/scripts/loop-tick.py` 的无人值守语义，不调用 Python 或旧 SuperAgent 数据库。
    - 项目自主锚点 `loop-project.toml` 优先读全局记忆目录 `<global.data>/files/memory/projects/<project>/harness/loop-project.toml`，兼容只读回退旧项目 `.ai/loop-project.toml`；严格解析、缺必填/未知键/重复键/删除默认 `human_stop` 直接报 `E_AUTONOMY_CONFIG`，不静默取默认值。
    - 只在 `status=active` 且任务池无 pending/running 时补货：先执行原生 `check_command`（超时杀进程组并返回 124），失败按 `✗/❌` 或 `name: FAIL` 解析成 `WL-GATE-*` 修复任务（同因未完成去重，已完成后复发生成 `-R2` 回归任务）；检查通过且 `self_improve=true` 时按 `focus_cycle` 轮转补 `WL-SELF-*` 自我迭代任务（正确性/性能/安全/可靠性/集成等，含验收步骤与人机闸门）。
-   - 停机保护：连续 `no_candidate_limit` 拍无候选或达到 `daily_task_limit` 自动挂起并写 `workloop.autonomy_suspended` 通知；配置指纹变化（或 `workloop autonomy reset`）清除挂起；`draft`/`paused` 不执行检查也不建任务。
+   - 停机保护：连续无候选达到 `no_candidate_limit - 1` 先进入 SAFE 模式并写 `workloop.autonomy_safe_mode` 通知（暂停自我迭代、只保留门禁修复），达到 `no_candidate_limit` 自动挂起并写 `workloop.autonomy_suspended` 通知；配置指纹变化（或 `workloop autonomy reset`）清除 SAFE/挂起；`draft`/`paused` 不执行检查也不建任务。
+   - 单轮硬上限：锚点必填 `round_deadline_ms`（当前项目写 45m），认领/续作按此写 `leaseExpiresAt`；默认租约也统一为 45m。
+   - 注释纪律：workloop 关键代码必须有详尽中文注释，显式标注职责、不变量、边界、坑点、恢复路径与待完善点，供大模型读码审计。
    - 自主任务同样走 workloop DAG、优先级、租约与流水线证据结算，worker 自述不采信。
 
 6. **原生技能与评审角色注册**

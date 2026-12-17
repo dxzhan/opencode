@@ -90,7 +90,7 @@ describe("native observation projection", () => {
       notifications: [notification(), notification({ id: "n2", readAt: 2_000, createdAt: 2_000 }), notification({ id: "n3", title: "Done" })],
       now: 4_500,
     })
-    expect(report.totals).toEqual({ pending: 3, running: 2, done: 1, blocked: 1, cancelled: 0 })
+    expect(report.totals).toEqual({ pending: 3, running: 2, done: 1, blocked: 1, cancelled: 0, skipped: 0 })
     expect(report.ready).toBe(1)
     expect(report.running).toBe(2)
     expect(report.deadletter).toEqual(["F"])
@@ -116,6 +116,22 @@ describe("native observation projection", () => {
     })
   })
 
+  test("does not treat cancelled dependencies as satisfied, matching the scheduler", () => {
+    const report = collectObservation({
+      directory: "/project",
+      tasks: [
+        task({ code: "A", status: "cancelled", dependsOn: [] }),
+        task({ code: "B", status: "pending", dependsOn: ["A"] }),
+      ],
+      approvals: [],
+      now: 1_000,
+    })
+    expect(report.ready).toBe(0)
+    expect(report.edges).toEqual([
+      { from: "A", to: "B", fromStatus: "cancelled", unsatisfied: true },
+    ])
+  })
+
   test("renders stable markdown without writing project state", () => {
     const report = collectObservation({
       directory: "/project",
@@ -126,7 +142,7 @@ describe("native observation projection", () => {
     })
     const markdown = renderObservationMarkdown(report)
     expect(markdown).toContain("# Harness 观测报告")
-    expect(markdown).toContain("pending=1 running=0 done=0 blocked=1 cancelled=0 ready=0")
+    expect(markdown).toContain("pending=1 running=0 done=0 blocked=1 cancelled=0 skipped=0 ready=0")
     expect(markdown).toContain("| A | blocked | - | - | - | 无 |")
     expect(markdown).toContain("approval-1 | git_push | project | 500 | deny")
     expect(markdown).toContain("## 死信 / 需人（1）")

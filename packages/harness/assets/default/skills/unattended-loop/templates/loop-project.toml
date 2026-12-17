@@ -1,0 +1,27 @@
+# loop-project.toml — 原生 workloop 无人值守参数模板（唯一参数源）
+# 复制到：<global.data>/files/memory/projects/<project>/harness/loop-project.toml
+# （本机默认 global.data=~/.local/share/opencode；旧项目 .ai/loop-project.toml 只读兼容回退）
+# 注意：本文件只放项目参数，不放进度；进度/任务/DAG/证据/心跳全部在 harness.db。
+# 约束：严格键校验，缺任一必填/未知键/重复键 ⇒ E_AUTONOMY_CONFIG，不静默取默认值。
+# 合同真源：~/.ai/skills/unattended-loop/SKILL.md
+
+schema_version = 1
+status = "draft"                     # draft=拒跑；paused=暂停；active=允许 tick
+task_code_prefix = "WL"
+self_improve = true                  # check 通过且池空时是否按 focus_cycle 生成 WL-SELF-* 自我迭代任务
+focus_cycle = ["correctness", "performance", "security", "reliability", "integration"]
+focus_cooldown_ms = 0                # 同一 focus 两次自动任务的最小间隔；<=0 不冷却
+daily_task_limit = 20                # 项目裁决的每日自动任务上限（不是协议硬编码总预算）
+
+check_command = "true"               # 空池补货前先跑的原生 check；写 "none" 表示不跑检查
+check_timeout_ms = 600000            # check 硬超时；超时会杀进程组并返回 124
+check_interval_ms = 300000           # 距上次 check 超过该间隔才会重跑
+no_candidate_limit = 3              # 连续空池达到 limit-1 进入 SAFE 模式，达到 limit 自动挂起并通知
+round_deadline_ms = 2700000          # 单轮 worker 硬上限（45m）；认领/续作租约按此值写入 leaseExpiresAt
+
+# 可选：指定 worker agent / model；缺省继承项目最近普通会话模型
+# worker_agent = "build"
+# worker_model = "provider/model"
+
+# 人机闸门封闭集：项目只能增加，不能删除默认五项
+human_stop = ["destructive", "push", "contract", "money", "compliance"]

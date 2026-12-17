@@ -117,15 +117,29 @@ function parseScalar(text: string, line: number): number | string | string[] | b
   return unquote(t, line)
 }
 
-/** 严格 TOML 子集：顶层键 + `[stage.<code>]` 段 + 标量/字符串数组。未知即报错。 */
+const STAGE_INTEGER_RULES: ReadonlyArray<{
+  key: "order_no" | "timeout_ms" | "silence_timeout_ms" | "n_min" | "max_attempts" | "backoff_s"
+  min: number
+}> = [
+  { key: "order_no", min: 0 },
+  { key: "timeout_ms", min: 1 },
+  { key: "silence_timeout_ms", min: 0 },
+  { key: "n_min", min: 0 },
+  { key: "max_attempts", min: 1 },
+  { key: "backoff_s", min: 0 },
+]
+
+/** 严格 TOML 子集：顶层键 + `[stage.<code>]` 段 + 标量/字符串数组。未知、重复或类型错误即报错。 */
 export function parsePipeline(src: string): PipelineConfig {
   let schemaVersion: number | undefined
   let coupled: string[] = []
   const stages: StageConfig[] = []
   const codes = new Set<string>()
   const orders = new Set<number>()
+  const topKeys = new Set<string>()
   let current: Partial<StageConfig> | null = null
   let currentCode = ""
+  let currentKeys = new Set<string>()
 
   const closeStage = (): void => {
     if (!current) return
@@ -136,14 +150,31 @@ export function parsePipeline(src: string): PipelineConfig {
       }
     }
     if (current.project_specific === undefined) current.project_specific = false
-    if (!Array.isArray(current.cmd) || current.cmd.length === 0) {
-      throw new CodedError("E_CONFIG_TYPE", `stage.${currentCode}.cmd 必须是非空数组`, 2)
+    if (typeof current.project_specific !== "boolean") {
+      throw new CodedError("E_CONFIG_TYPE", `stage.${currentCode}.project_specific 必须是 true/false`, 2)
     }
-    if (!Array.isArray(current.assert)) {
-      throw new CodedError("E_CONFIG_TYPE", `stage.${currentCode}.assert 必须是数组`, 2)
+    for (const rule of STAGE_INTEGER_RULES) {
+      const value = current[rule.key]
+      if (typeof value !== "number" || !Number.isInteger(value) || value < rule.min) {
+        throw new CodedError(
+          "E_CONFIG_TYPE",
+          `stage.${currentCode}.${rule.key} 必须是 >= ${rule.min} 的整数`,
+          2,
+        )
+      }
+    }
+    if (current.fallback_plan_json !== undefined && typeof current.fallback_plan_json !== "string") {
+      throw new CodedError("E_CONFIG_TYPE", `stage.${currentCode}.fallback_plan_json 必须是字符串或内联表`, 2)
+    }
+    if (!Array.isArray(current.cmd) || current.cmd.length === 0 || current.cmd.some((item) => item.trim() === "")) {
+      throw new CodedError("E_CONFIG_TYPE", `stage.${currentCode}.cmd 必须是非空字符串数组`, 2)
+    }
+    if (!Array.isArray(current.assert) || current.assert.some((item) => item.trim() === "")) {
+      throw new CodedError("E_CONFIG_TYPE", `stage.${currentCode}.assert 必须是非空字符串数组`, 2)
     }
     stages.push(current as StageConfig)
     current = null
+    currentKeys = new Set()
   }
 
   src.split(/\r?\n/).forEach((raw, idx) => {
@@ -163,6 +194,7 @@ export function parsePipeline(src: string): PipelineConfig {
       }
       codes.add(currentCode)
       current = { code: currentCode }
+      currentKeys = new Set()
       return
     }
     const eq = line.indexOf("=")
@@ -174,6 +206,10 @@ export function parsePipeline(src: string): PipelineConfig {
       if (!STAGE_KEYS.has(key)) {
         throw new CodedError("E_CONFIG_UNKNOWN_KEY", `L${lineNo}: stage.${currentCode} 未知键 ${key}`, 2)
       }
+      if (currentKeys.has(key)) {
+        throw new CodedError("E_CONFIG_DUPLICATE_KEY", `L${lineNo}: stage.${currentCode} 重复键 ${key}`, 2)
+      }
+      currentKeys.add(key)
       const valueForStage = key === "fallback_plan_json" && typeof value === "object" && !Array.isArray(value)
         ? JSON.stringify(value)
         : value
@@ -184,8 +220,14 @@ export function parsePipeline(src: string): PipelineConfig {
     if (!TOP_KEYS.has(key)) {
       throw new CodedError("E_CONFIG_UNKNOWN_KEY", `L${lineNo}: 未知键 ${key}`, 2)
     }
+    if (topKeys.has(key)) {
+      throw new CodedError("E_CONFIG_DUPLICATE_KEY", `L${lineNo}: 重复键 ${key}`, 2)
+    }
+    topKeys.add(key)
     if (key === "schema_version") {
-      if (typeof value !== "number") throw new CodedError("E_CONFIG_TYPE", `L${lineNo}: schema_version 必须是整数`, 2)
+      if (typeof value !== "number" || !Number.isInteger(value)) {
+        throw new CodedError("E_CONFIG_TYPE", `L${lineNo}: schema_version 必须是整数`, 2)
+      }
       schemaVersion = value
     } else if (key === "project_coupled_patterns") {
       if (!Array.isArray(value)) throw new CodedError("E_CONFIG_TYPE", `L${lineNo}: 需要字符串数组`, 2)

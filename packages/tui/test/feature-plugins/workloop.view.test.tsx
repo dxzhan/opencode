@@ -45,7 +45,7 @@ function context(snapshot: WorkloopSnapshot, detail: TaskDetail | null = null) {
 const emptySnapshot: WorkloopSnapshot = {
   directory: "/project",
   generatedAt: 1_000,
-  stats: { pending: 0, running: 0, done: 0, blocked: 0, cancelled: 0 },
+  stats: { pending: 0, running: 0, done: 0, blocked: 0, cancelled: 0, skipped: 0 },
   tasks: [],
 }
 
@@ -72,7 +72,7 @@ test("workloop view highlights the running task with session, elapsed and curren
   const snapshot: WorkloopSnapshot = {
     directory: "/project",
     generatedAt: 5_000,
-    stats: { pending: 1, running: 1, done: 0, blocked: 0, cancelled: 0 },
+    stats: { pending: 1, running: 1, done: 0, blocked: 0, cancelled: 0, skipped: 0 },
     tasks: [
       {
         id: "p",
