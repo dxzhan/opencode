@@ -2,6 +2,9 @@ import { describe, expect, test } from "bun:test"
 import type { TaskDetail, TaskSummary } from "@opencode/harness/workloop/api"
 import {
   autonomySummary,
+  buildWorkloopDag,
+  dagDependencyLabel,
+  dagNodeStatus,
   defaultSelection,
   detailSummaryItems,
   EMPTY_STATE_HINT,
@@ -41,6 +44,7 @@ function summary(overrides: Partial<TaskSummary> = {}): TaskSummary {
     title: "Task one",
     status: "pending",
     priority: 50,
+    dependsOn: [],
     attempts: 0,
     maxAttempts: 2,
     createdAt: 1_000,
@@ -134,6 +138,42 @@ describe("workloop TUI formatting", () => {
     expect(latestEvidence(undefined)).toBeUndefined()
     expect(emptyStateMessage()).toContain("No workloop tasks")
     expect(EMPTY_STATE_HINT).toContain("workloop tool")
+  })
+
+  test("builds topological DAG layers, waiting/ready/executing/blocked statuses, transitions and cycles", () => {
+    const tasks = [
+      summary({ code: "BASE", title: "Base", status: "done", priority: 1 }),
+      summary({ code: "READY", title: "Ready", status: "pending", priority: 90 }),
+      summary({ code: "RUN", title: "Run", status: "running", priority: 70, dependsOn: ["BASE"] }),
+      summary({ code: "BLOCK", title: "Block", status: "blocked", priority: 60, dependsOn: ["BASE"], blockedKind: "task", blockedReason: "dev:fail exit 1" }),
+      summary({ code: "WAIT", title: "Wait", status: "pending", priority: 50, dependsOn: ["RUN", "BLOCK"] }),
+      summary({ code: "END", title: "End", status: "pending", priority: 40, dependsOn: ["WAIT"] }),
+    ]
+    const dag = buildWorkloopDag(tasks)
+    expect(dag.cycles).toEqual([])
+    expect(dag.maxLevel).toBe(3)
+    expect(dag.layers.map((layer) => layer.level)).toEqual([0, 1, 2, 3])
+    expect(dag.layers[0]!.nodes.map((node) => node.task.code)).toEqual(["READY", "BASE"])
+    expect(dag.layers[1]!.nodes.map((node) => node.task.code)).toEqual(["RUN", "BLOCK"])
+    expect(dag.layers[2]!.nodes.map((node) => node.task.code)).toEqual(["WAIT"])
+    expect(dag.layers[3]!.nodes.map((node) => node.task.code)).toEqual(["END"])
+    const wait = dag.byCode.get("WAIT")!
+    expect(wait.waitingOn).toEqual(["RUN", "BLOCK"])
+    expect(dagNodeStatus(wait, 1_000)).toBe("not started · waiting on RUN, BLOCK")
+    expect(dagNodeStatus(dag.byCode.get("READY")!, 1_000)).toBe("not started · ready")
+    expect(dagNodeStatus(dag.byCode.get("RUN")!, 1_000)).toContain("executing")
+    expect(dagNodeStatus(dag.byCode.get("BLOCK")!, 1_000)).toBe("blocked (task) · dev:fail exit 1")
+    expect(dag.byCode.get("BLOCK")!.children).toEqual(["WAIT"])
+    expect(dagDependencyLabel(dag.byCode.get("WAIT")!, dag.byCode)).toBe("RUN [running], BLOCK [blocked]")
+
+    // 异常数据成环：不死循环，输出有限层并标记 cycle/cycles。
+    const cyclic = buildWorkloopDag([
+      summary({ code: "A", status: "pending", dependsOn: ["B"] }),
+      summary({ code: "B", status: "pending", dependsOn: ["A"] }),
+    ])
+    expect(cyclic.layers.length).toBeGreaterThan(0)
+    expect(cyclic.cycles.length).toBeGreaterThan(0)
+    expect(cyclic.nodes.some((node) => node.cycle)).toBe(true)
   })
 
   test("formats autonomy, heartbeat, relative retry/progress and attention metadata", () => {

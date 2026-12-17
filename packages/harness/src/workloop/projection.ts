@@ -40,6 +40,7 @@ export function projectTaskSummary(task: Task, now = Date.now()): TaskSummary {
     title: task.title,
     status: task.status,
     priority: task.priority,
+    dependsOn: [...task.dependsOn],
     attempts: task.attempts,
     maxAttempts: task.maxAttempts,
     createdAt: task.createdAt,

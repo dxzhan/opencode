@@ -26,6 +26,8 @@ export const TaskSummary = Schema.Struct({
   title: Schema.String,
   status: TaskStatus,
   priority: Schema.Finite,
+  /** DAG 前置任务 code 列表：TUI 按拓扑层展示任务依赖与阻塞/未开始原因所需。 */
+  dependsOn: Schema.Array(Schema.String),
   attempts: Schema.Finite,
   maxAttempts: Schema.Finite,
   createdAt: Schema.Finite,

@@ -133,6 +133,7 @@ test("workloop view highlights the running task with session, elapsed and curren
         title: "Pending task",
         status: "pending",
         priority: 99,
+        dependsOn: [],
         attempts: 0,
         maxAttempts: 2,
         createdAt: 1_000,
@@ -144,6 +145,7 @@ test("workloop view highlights the running task with session, elapsed and curren
         title: "Running task",
         status: "running",
         priority: 10,
+        dependsOn: [],
         attempts: 1,
         maxAttempts: 2,
         createdAt: 2_000,
@@ -215,6 +217,7 @@ test("workloop view surfaces blocked env/autonomy/notifications/approvals and su
         title: "Blocked env task",
         status: "blocked",
         priority: 80,
+        dependsOn: [],
         attempts: 2,
         maxAttempts: 2,
         createdAt: wall - 50_000,
@@ -350,6 +353,7 @@ test("workloop sidebar and footer status show live visibility and stay hidden wh
         title: "Running task",
         status: "running",
         priority: 90,
+        dependsOn: [],
         attempts: 1,
         maxAttempts: 2,
         createdAt: 1_000,
@@ -364,6 +368,7 @@ test("workloop sidebar and footer status show live visibility and stay hidden wh
         title: "Blocked task",
         status: "blocked",
         priority: 80,
+        dependsOn: [],
         attempts: 2,
         maxAttempts: 2,
         createdAt: 1_000,
@@ -432,5 +437,140 @@ test("workloop sidebar and footer status show live visibility and stay hidden wh
     expect(frame).not.toContain("wl ")
   } finally {
     emptyApp.renderer.destroy()
+  }
+})
+
+test("workloop DAG view groups tasks by dependency layer and shows executing/blocked/not-started states", async () => {
+  const snapshot: WorkloopSnapshot = {
+    directory: "/project",
+    generatedAt: 50_000,
+    stats: { pending: 2, running: 1, done: 2, blocked: 1, cancelled: 0, skipped: 0 },
+    tasks: [
+      {
+        id: "base",
+        code: "BASE",
+        title: "Base task",
+        status: "done",
+        priority: 10,
+        dependsOn: [],
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: 1_000,
+        updatedAt: 2_000,
+        startedAt: 1_500,
+        finishedAt: 2_000,
+        elapsedMs: 500,
+      },
+      {
+        id: "ready",
+        code: "READY",
+        title: "Ready task",
+        status: "pending",
+        priority: 90,
+        dependsOn: [],
+        attempts: 0,
+        maxAttempts: 2,
+        createdAt: 3_000,
+        updatedAt: 3_000,
+      },
+      {
+        id: "run",
+        code: "RUN",
+        title: "Running child",
+        status: "running",
+        priority: 70,
+        dependsOn: ["BASE"],
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: 2_100,
+        updatedAt: 5_000,
+        startedAt: 4_000,
+        elapsedMs: 1_000,
+        workerPhase: "active",
+      },
+      {
+        id: "block",
+        code: "BLOCK",
+        title: "Blocked child",
+        status: "blocked",
+        priority: 60,
+        dependsOn: ["BASE"],
+        attempts: 2,
+        maxAttempts: 2,
+        createdAt: 2_200,
+        updatedAt: 4_500,
+        blockedKind: "task",
+        blockedReason: "dev:fail exit 1",
+      },
+      {
+        id: "wait",
+        code: "WAIT",
+        title: "Waiting join",
+        status: "pending",
+        priority: 50,
+        dependsOn: ["RUN", "BLOCK"],
+        attempts: 0,
+        maxAttempts: 2,
+        createdAt: 2_300,
+        updatedAt: 2_300,
+      },
+    ],
+    notifications: [],
+    unreadNotifications: 0,
+    pendingApprovals: [],
+  }
+  const detail: TaskDetail = {
+    id: "run",
+    code: "RUN",
+    title: "Running child",
+    brief: "Run child work",
+    directory: "/project",
+    status: "running",
+    priority: 70,
+    dependsOn: ["BASE"],
+    attempts: 1,
+    maxAttempts: 2,
+    createdAt: 2_100,
+    updatedAt: 5_000,
+    startedAt: 4_000,
+    elapsedMs: 1_000,
+    workerPhase: "active",
+    evidence: [],
+  }
+  const harness = context(snapshot, detail)
+  const app = await testRender(
+    () => <WorkloopPage context={harness.context} onClose={() => {}} pollMs={0} />,
+    { width: 130, height: 42 },
+  )
+  try {
+    await flush(app)
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Tasks (5) · DAG")
+    expect(frame).toContain("DAG by dependency layer")
+    expect(frame).toContain("L0 · roots (2)")
+    expect(frame).toContain("L1 · depends on earlier (2)")
+    expect(frame).toContain("L2 · depends on earlier (1)")
+    expect(frame).toContain("BASE Base task")
+    expect(frame).toContain("READY Ready task")
+    expect(frame).toContain("not started · ready")
+    expect(frame).toContain("RUN Running child")
+    expect(frame).toContain("executing · active")
+    expect(frame).toContain("needs BASE")
+    expect(frame).toContain("BLOCK Blocked child")
+    expect(frame).toContain("blocked (task) · dev:fail exit 1")
+    expect(frame).toContain("WAIT Waiting join")
+    expect(frame).toContain("not started · waiting on RUN, BLOCK")
+    expect(frame).toContain("DAG · layer 1/2")
+    expect(frame).toContain("Depends on: BASE [done]")
+    expect(frame).toContain("Unlocks: WAIT [pending]")
+
+    // v 在 DAG 与平铺列表间切换。
+    harness.commands.find((command) => command.bind === "v")?.run()
+    await flush(app)
+    const listFrame = app.captureCharFrame()
+    expect(listFrame).toContain("Tasks (5) · list")
+    expect(listFrame).not.toContain("DAG by dependency layer")
+  } finally {
+    app.renderer.destroy()
   }
 })

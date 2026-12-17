@@ -6,6 +6,9 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Sh
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
 import {
   autonomySummary,
+  buildWorkloopDag,
+  dagDependencyLabel,
+  dagNodeStatus,
   defaultSelection,
   detailSummaryItems,
   EMPTY_STATE_HINT,
@@ -83,9 +86,15 @@ export function WorkloopPage(props: {
   const loading = feed.loading
   const directory = feed.directory
   const [selected, setSelected] = createSignal<string>()
+  const [view, setView] = createSignal<"dag" | "list">("dag")
   const [now, setNow] = createSignal(Date.now())
   const tasks = createMemo(() => sortTasks(snapshot()?.tasks ?? []))
+  const dag = createMemo(() => buildWorkloopDag(snapshot()?.tasks ?? []))
   const selectedTask = createMemo(() => tasks().find((task) => task.code === selected()))
+  const selectedNode = createMemo(() => {
+    const task = selectedTask()
+    return task === undefined ? undefined : dag().byCode.get(task.code)
+  })
   const selectedIndex = createMemo(() => Math.max(0, tasks().findIndex((task) => task.code === selected())))
   const narrow = () => dimensions().width < 84
   const listWidth = () => (narrow() ? "100%" : "42%")
@@ -225,6 +234,7 @@ export function WorkloopPage(props: {
     commands: [
       { bind: "escape", title: "Back", group: "Workloop", run: props.onClose },
       { bind: "r", title: "Refresh workloop", group: "Workloop", run: refresh },
+      { bind: "v", title: "Toggle DAG/list view", group: "Workloop", run: () => setView((current) => (current === "dag" ? "list" : "dag")) },
       { bind: "up,k", title: "Previous task", group: "Workloop", run: () => move(-1) },
       { bind: "down,j", title: "Next task", group: "Workloop", run: () => move(1) },
       {
@@ -412,9 +422,10 @@ export function WorkloopPage(props: {
           <box flexDirection="row" justifyContent="space-between" flexShrink={0}>
             <text fg={theme().text.base} attributes={TextAttributes.BOLD}>
               Tasks <span style={{ fg: theme().text.muted }}>({tasks().length})</span>
+              <span style={{ fg: theme().text.muted }}>{` · ${view() === "dag" ? "DAG" : "list"}`}</span>
             </text>
             <text fg={theme().text.muted} wrapMode="none">
-              r refresh
+              v view · r refresh
             </text>
           </box>
           <Show when={snapshot() === undefined && error() === undefined}>
@@ -429,45 +440,105 @@ export function WorkloopPage(props: {
             </box>
           </Show>
           <Show when={tasks().length > 0}>
-            <scrollbox flexGrow={1} contentOptions={{ minHeight: 0 }}>
-              <For each={tasks()}>
-                {(task) => {
-                  const active = () => task.code === selected()
-                  return (
-                    <box
-                      flexDirection="row"
-                      gap={1}
-                      backgroundColor={active() ? theme().background.raised.high : undefined}
-                      onMouseUp={() => select(task.code)}
-                    >
-                      <text fg={statusColor(theme(), task.status)} flexShrink={0}>
-                        {statusMarker(task.status)}
-                      </text>
-                      <box flexGrow={1} flexDirection="column" minWidth={0}>
-                        <text
-                          fg={
-                            active()
-                              ? theme().text.base
-                              : task.status === "running"
-                                ? theme().text.feedback.warning.base
-                                : theme().text.base
-                          }
-                          attributes={task.status === "running" ? TextAttributes.BOLD : undefined}
-                          wrapMode="none"
+            <Show
+              when={view() === "dag"}
+              fallback={
+                <scrollbox flexGrow={1} contentOptions={{ minHeight: 0 }}>
+                  <For each={tasks()}>
+                    {(task) => {
+                      const active = () => task.code === selected()
+                      return (
+                        <box
+                          flexDirection="row"
+                          gap={1}
+                          backgroundColor={active() ? theme().background.raised.high : undefined}
+                          onMouseUp={() => select(task.code)}
                         >
-                          {`${task.code} ${task.title}`}
-                        </text>
-                        <Show when={task.status === "running" || task.status === "blocked" || task.status === "pending"}>
-                          <text fg={theme().text.muted} wrapMode="none">
-                            {formatTaskMeta(task, now())}
+                          <text fg={statusColor(theme(), task.status)} flexShrink={0}>
+                            {statusMarker(task.status)}
                           </text>
-                        </Show>
+                          <box flexGrow={1} flexDirection="column" minWidth={0}>
+                            <text
+                              fg={
+                                active()
+                                  ? theme().text.base
+                                  : task.status === "running"
+                                    ? theme().text.feedback.warning.base
+                                    : theme().text.base
+                              }
+                              attributes={task.status === "running" ? TextAttributes.BOLD : undefined}
+                              wrapMode="none"
+                            >
+                              {`${task.code} ${task.title}`}
+                            </text>
+                            <Show when={task.status === "running" || task.status === "blocked" || task.status === "pending"}>
+                              <text fg={theme().text.muted} wrapMode="none">
+                                {formatTaskMeta(task, now())}
+                              </text>
+                            </Show>
+                          </box>
+                        </box>
+                      )
+                    }}
+                  </For>
+                </scrollbox>
+              }
+            >
+              <scrollbox flexGrow={1} contentOptions={{ minHeight: 0 }}>
+                <box flexDirection="column">
+                  <text fg={theme().text.muted} wrapMode="word">
+                    DAG by dependency layer · ● executing · ✗ blocked · ○ not started · ✓ done · ↷ skipped
+                  </text>
+                  <For each={dag().layers}>
+                    {(layer) => (
+                      <box flexDirection="column" paddingTop={1}>
+                        <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
+                          {`L${layer.level} ${layer.level === 0 ? "· roots" : "· depends on earlier"} (${layer.nodes.length})`}
+                        </text>
+                        <For each={layer.nodes}>
+                          {(node) => {
+                            const active = () => node.task.code === selected()
+                            const last = () => layer.nodes.at(-1)?.task.code === node.task.code
+                            const task = node.task
+                            return (
+                              <box
+                                flexDirection="column"
+                                backgroundColor={active() ? theme().background.raised.high : undefined}
+                                onMouseUp={() => select(task.code)}
+                              >
+                                <text
+                                  fg={
+                                    active()
+                                      ? theme().text.base
+                                      : task.status === "running"
+                                        ? theme().text.feedback.warning.base
+                                        : statusColor(theme(), task.status)
+                                  }
+                                  attributes={task.status === "running" ? TextAttributes.BOLD : undefined}
+                                  wrapMode="word"
+                                >
+                                  {`${last() ? "└─" : "├─"} ${statusMarker(task.status)} ${task.code} ${task.title}`}
+                                </text>
+                                <text fg={theme().text.muted} wrapMode="word">
+                                  {`${last() ? "   " : "│  "}${dagNodeStatus(node, now())}${
+                                    node.parents.length > 0 ? ` · needs ${node.parents.join(", ")}` : ""
+                                  }${node.cycle ? " · CYCLE" : ""}`}
+                                </text>
+                              </box>
+                            )
+                          }}
+                        </For>
                       </box>
-                    </box>
-                  )
-                }}
-              </For>
-            </scrollbox>
+                    )}
+                  </For>
+                  <Show when={dag().cycles.length > 0}>
+                    <text fg={theme().text.feedback.error.base} wrapMode="word">
+                      {`Cycle detected among: ${dag().cycles.join(", ")} (DAG layering is best-effort; use list view)`}
+                    </text>
+                  </Show>
+                </box>
+              </scrollbox>
+            </Show>
           </Show>
         </box>
 
@@ -538,10 +609,27 @@ export function WorkloopPage(props: {
                         </text>
                       </box>
 
-                      <Show when={current().dependsOn.length > 0}>
-                        <text fg={theme().text.muted} wrapMode="word">
-                          {`Depends on: ${current().dependsOn.join(", ")}`}
-                        </text>
+                      <Show when={selectedNode()}>
+                        {(node) => (
+                          <box flexDirection="column" gap={0}>
+                            <text fg={theme().text.base} attributes={TextAttributes.BOLD}>
+                              {`DAG · layer ${node().level}/${dag().maxLevel} · ${dagNodeStatus(node(), now())}`}
+                            </text>
+                            <text fg={theme().text.muted} wrapMode="word">
+                              {`Depends on: ${dagDependencyLabel(node(), dag().byCode)}`}
+                            </text>
+                            <Show when={node().children.length > 0}>
+                              <text fg={theme().text.muted} wrapMode="word">
+                                {`Unlocks: ${node()
+                                  .children.map((code) => {
+                                    const child = dag().byCode.get(code)
+                                    return `${code} [${child?.task.status ?? "missing"}]`
+                                  })
+                                  .join(", ")}`}
+                              </text>
+                            </Show>
+                          </box>
+                        )}
                       </Show>
 
                       <Show when={current().candidate}>
@@ -614,7 +702,7 @@ export function WorkloopPage(props: {
 
       <box flexShrink={0} paddingTop={1}>
         <text fg={theme().text.muted} wrapMode="none">
-          {`r refresh · ↑/↓ select · enter session${taskActionHint(selectedTask()) ? ` · ${taskActionHint(selectedTask())}` : ""} · p pause/resume · a ack notifications${approvals().length > 0 ? " · y/d approve/deny" : ""} · esc back`}
+          {`r refresh · v ${view() === "dag" ? "list" : "DAG"} · ↑/↓ select · enter session${taskActionHint(selectedTask()) ? ` · ${taskActionHint(selectedTask())}` : ""} · p pause/resume · a ack notifications${approvals().length > 0 ? " · y/d approve/deny" : ""} · esc back`}
         </text>
       </box>
     </box>

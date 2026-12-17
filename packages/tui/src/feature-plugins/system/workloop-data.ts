@@ -245,3 +245,143 @@ export function taskActionHint(task: TaskSummary | undefined): string {
   if (task.status === "pending" || task.status === "running") return "x cancel"
   return ""
 }
+
+/**
+ * DAG 展示投影（给 TUI 的拓扑列表，纯函数便于单测/审计）。
+ *
+ * 关键语义：
+ * - `level`：任务在依赖 DAG 中的拓扑层（无依赖为 L0；有依赖为所有前置层最大值 + 1）；
+ *   缺失的前置依赖按 L0 处理并保留在 `waitingOn` 中显式暴露，不静默忽略数据损坏。
+ * - 环保护：异常数据出现环时使用 visiting 集合中断递归，记录到 `cycles`，仍输出有限层，
+ *   确保 TUI 不会栈溢出/死循环；正常 store 写入已拒绝环。
+ * - `waitingOn`：pending 任务尚未 done 的前置 code（含缺失依赖），用于区分
+ *   “等待上游（未开始）”与“依赖已满足（ready，可被调度）”；
+ * - `downstream`：直接依赖它的后继 code，详情面板展示“blocks/unlocks”关系。
+ * - 层内排序复用 `sortTasks`（running 优先、priority/createdAt），保证选中与 TODO 顺序一致。
+ */
+export interface WorkloopDagNode {
+  readonly task: TaskSummary
+  readonly level: number
+  readonly parents: ReadonlyArray<string>
+  readonly children: ReadonlyArray<string>
+  readonly waitingOn: ReadonlyArray<string>
+  readonly cycle: boolean
+}
+
+export interface WorkloopDagLayer {
+  readonly level: number
+  readonly nodes: ReadonlyArray<WorkloopDagNode>
+}
+
+export interface WorkloopDag {
+  readonly layers: ReadonlyArray<WorkloopDagLayer>
+  readonly nodes: ReadonlyArray<WorkloopDagNode>
+  readonly byCode: ReadonlyMap<string, WorkloopDagNode>
+  readonly cycles: ReadonlyArray<string>
+  readonly maxLevel: number
+}
+
+export function buildWorkloopDag(tasks: ReadonlyArray<TaskSummary>): WorkloopDag {
+  const byTaskCode = new Map(tasks.map((task) => [task.code, task]))
+  const children = new Map<string, string[]>()
+  for (const task of tasks) {
+    for (const dep of task.dependsOn) {
+      const list = children.get(dep) ?? []
+      if (!list.includes(task.code)) list.push(task.code)
+      children.set(dep, list)
+    }
+  }
+  const memo = new Map<string, number>()
+  const visiting = new Set<string>()
+  const cycles = new Set<string>()
+  const cycleNodes = new Set<string>()
+  const levelOf = (code: string): number => {
+    const cached = memo.get(code)
+    if (cached !== undefined) return cached
+    if (visiting.has(code)) {
+      cycles.add(code)
+      cycleNodes.add(code)
+      return 0
+    }
+    const task = byTaskCode.get(code)
+    if (task === undefined) {
+      memo.set(code, 0)
+      return 0
+    }
+    visiting.add(code)
+    let level = 0
+    for (const dep of task.dependsOn) {
+      if (!byTaskCode.has(dep)) continue
+      const parentLevel = levelOf(dep)
+      if (parentLevel + 1 > level) level = parentLevel + 1
+    }
+    visiting.delete(code)
+    memo.set(code, level)
+    return level
+  }
+  const nodes: WorkloopDagNode[] = tasks.map((task) => {
+    const level = levelOf(task.code)
+    const waitingOn = task.dependsOn.filter((dep) => byTaskCode.get(dep)?.status !== "done")
+    return {
+      task,
+      level,
+      parents: [...task.dependsOn],
+      children: [...new Set(children.get(task.code) ?? [])].sort(),
+      waitingOn,
+      cycle: cycleNodes.has(task.code) || cycles.has(task.code),
+    }
+  })
+  const grouped = new Map<number, WorkloopDagNode[]>()
+  for (const node of nodes) {
+    const list = grouped.get(node.level) ?? []
+    list.push(node)
+    grouped.set(node.level, list)
+  }
+  const layers: WorkloopDagLayer[] = [...grouped.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([level, items]) => ({
+      level,
+      nodes: sortTasks(items.map((item) => item.task)).map((task) => nodes.find((n) => n.task.code === task.code)!),
+    }))
+  const byCode = new Map(nodes.map((node) => [node.task.code, node]))
+  return {
+    layers,
+    nodes,
+    byCode,
+    cycles: [...cycles],
+    maxLevel: layers.at(-1)?.level ?? 0,
+  }
+}
+
+/** DAG 节点的人类可读状态：明确区分 executing / blocked / not started（ready 或等待上游）/ 终态。 */
+export function dagNodeStatus(node: WorkloopDagNode, now = Date.now()): string {
+  const task = node.task
+  if (task.status === "running") {
+    const phase = task.workerPhase ?? "running"
+    return `executing · ${phase}${task.elapsedMs === undefined ? "" : ` · ${formatElapsed(task.elapsedMs)}`}`
+  }
+  if (task.status === "blocked") {
+    return `blocked${task.blockedKind === undefined ? "" : ` (${task.blockedKind})`}${
+      task.blockedReason === undefined ? "" : ` · ${task.blockedReason}`
+    }${task.blockedRetryAt === undefined ? "" : ` · retry ${formatRelative(task.blockedRetryAt, now)}`}`
+  }
+  if (task.status === "pending") {
+    if (node.waitingOn.length > 0) return `not started · waiting on ${node.waitingOn.join(", ")}`
+    if (task.nextAutoAt !== undefined && task.nextAutoAt > now)
+      return `not started · queued ${formatRelative(task.nextAutoAt, now)}`
+    return "not started · ready"
+  }
+  if (task.status === "done") return `done${task.finishedAt === undefined ? "" : ` · ${formatElapsed(task.elapsedMs)}`}`
+  if (task.status === "skipped") return `skipped${task.blockedReason === undefined ? "" : ` · ${task.blockedReason}`}`
+  return task.status
+}
+
+export function dagDependencyLabel(node: WorkloopDagNode, byCode: ReadonlyMap<string, WorkloopDagNode>): string {
+  if (node.parents.length === 0) return "root (no dependencies)"
+  return node.parents
+    .map((dep) => {
+      const parent = byCode.get(dep)
+      return parent === undefined ? `${dep} (missing)` : `${dep} [${parent.task.status}]`
+    })
+    .join(", ")
+}
