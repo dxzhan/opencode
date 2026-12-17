@@ -180,6 +180,16 @@ export function createFetch(override?: FetchHandler, events?: ReturnType<typeof 
     if (url.pathname === "/api/experimental/migration/v1") return json({ status: "completed" })
     // The prompt footer reads the routed session's goal from the goal plugin's RPC; no fixture sets one.
     if (url.pathname === "/api/rpc/opencode.goal/get") return json({ output: null })
+    // 侧边栏 Workloop 区块/prompt 状态栏会读取只读 workloop 快照；fixture 默认无任务、无活动。
+    if (url.pathname === "/api/rpc/opencode.harness.workloop/snapshot")
+      return json({
+        output: {
+          directory,
+          generatedAt: Date.now(),
+          stats: { pending: 0, running: 0, done: 0, blocked: 0, cancelled: 0, skipped: 0 },
+          tasks: [],
+        },
+      })
     throw new Error(`unexpected request: ${url.pathname}`)
   }
   fetch.preconnect = () => {}
