@@ -7,6 +7,7 @@
 - 最高纪律（二）：**存量影响评估与平滑演进优先**。所有功能推进必须先列出受影响存量对象（DB/KV/任务/审批/配置/API/TUI/插件/旧脚本/用户 `~/.ai`/OpenSpec change 等）、兼容/迁移/回滚/灰度/观测/停机窗口与验证测试；缺影响矩阵或兼容/回滚方案的设计/阶段不得进入实现或验收；升级必须 feature flag 控制、自动备份后迁移、旧路径只读可回退，至少保留一个发布周期并显式废弃计划；禁止静默破坏存量或覆盖用户数据。
 - 最高纪律（三）：**自动处理优先、最小打扰**。除非确有必要（人机闸门审批、用户修改文件的升级冲突、needs_input/需人工决策、失败/阻塞/不可逆/资源耗尽/安全拒绝），用户应无感：同步补齐、未改默认自动升级、备份/清理/裁剪、迁移、重试/恢复/续作/重派、标准档位降级、读入内嵌默认回退、doctor 安全补齐等全部由应用自动完成并留审计/事件，不弹交互、不阻塞启动、不发无行动价值通知；禁止每拍刷屏/重复提醒/启动交互问答；用户主动查看时通过 TUI/`status`/`doctor` 可完整审计。
 - 最高纪律（四）：**步步为营、有序稳健推进**。任务划分与实施必须按可独立交付的垂直切片推进：每一步只做当前 DAG 节点，完成并通过本步可运行交付、自动验证、客观评价、回滚/兼容测试后才进入下一步；每步必须交付可运行、可验证、可评价的内容，禁止大爆炸式多能力混合提交、半成品、占位 stub/死代码、只写表不跑通、只写接口无实现或以"下一步再接"为名留下不可运行状态。
+- 最高纪律（五）：**workloop 自动推进、默认不询问**。调度器/worker 应持续自主推进：可逆且安全的歧义自主选择保守默认并记录 assumption/证据；可自动重试/续作/重派/降级/规划/归档/恢复/清理的全部自动完成；不得因普通不确定、等待确认或“要不要继续”停下来询问用户。仅真正的必要人工闸门（human_stop/审批、不可逆/无安全默认、用户改过文件冲突、用户专属信息缺失、循环级事故/安全拒绝）才进入等待/attention，且等待单个任务不得阻塞其它 ready 任务或调度引擎；notify/TUI 异步可见而非打断提问。
 
 ## 0. 评审修订摘要（本轮采纳的共识）
 
@@ -290,11 +291,12 @@ verifying --crash/lease expire/cancel--> failed/cancelled 或 stalled 后重试�
   3. 批准：同事务 approval approved + Job `waiting_approval→resuming`（保留 session_ref、优先级不重新排队竞争）+ wakeup；Dispatcher 在本地执行 resume prompt（幂等 token，检查 Job 仍为 resuming 且 token 匹配，防重复 prompt）；拒绝/过期/取消：同事务 Job `failed`/`cancelled` + WorkerInstance释放/interrupt + 事件/通知。
 - 旧 approval 记录无 jobId：解码兼容返回，迁移/状态显示为 legacy；worker guard 继续禁止自批与受保护路径。
 
-### 6.3 needs_input（worker 问人，不猜）
+### 6.3 needs_input（仅在必要闸门问人；默认自动推进）
 
-- 新增 Job 状态 `needs_input`（与 waiting_approval 同级），Payload 结构化 `{question, options?, context_refs, evidence}` 写入 Job/事件；worker 通过受控工具/标记（如 `scheduler action=needs_input` 或 workloop 工具，需权限矩阵允许自己的 Job）提交，不能直接继续改代码（guard 对 needs_input/stalled 会话限制写入工具）。
-- 资源与审批一致：保留会话现场、释放 running 槽、占 held_session 配额、租约/回答 TTL 明确定义（默认 `needs_input_ttl_ms=3600000`）；用户主会话/主 agent 通过 `scheduler action=answer` 回答后 Job `needs_input→resuming` 同会话续作（token 幂等，防重复回答/重复 prompt）；超时/拒绝→`blocked`/`failed` 并通知；无答案时 worker 不得继续修改代码/勾选 tasks。
-- 规划 Job 产出需要变更/不清晰时同样走 needs_input；planning 产物变更写事件并通知（轻量确认/有变更摘要）。
+- **自动推进优先**：普通不确定/设计细节/可逆选择不得停下来问用户；workloop/Worker/OpenSpec planning 必须先采用安全、保守、可回滚的默认方案并在 Job `assumptions`/evidence 中记录理由与影响，继续实施；Verifier 失败则自动重试/规划修订；只有以下情况才允许进入 `needs_input`：命中不可自动决定的用户专属偏好/不可逆契约/缺少必须由用户提供的凭据或信息/无安全默认且可能造成破坏性后果/规划与既有规格根本冲突无法安全推断。
+- `needs_input` 状态（与 waiting_approval 同级）：Payload 结构化 `{question, options?, safe_default?, context_refs, evidence, blocking_reason}`；worker 只能通过受控工具提交（需权限矩阵允许自己的 Job），提交后不能继续改代码（guard 对 needs_input 写入工具限制）；**其他 ready Task/项目继续调度，不得因一个 holding 任务暂停整个循环**。
+- 资源与审批一致：保留会话现场、释放 running 槽、占 held_session 配额、租约/回答 TTL（默认 `needs_input_ttl_ms=3600000`）；用户主会话/主 agent 通过 `scheduler action=answer` 回答后 Job `needs_input→resuming` 同会话续作（token 幂等，防重复回答/重复 prompt）；超时/拒绝→`blocked`/`failed` 并通知；无答案时不得继续勾选 tasks/伪装推进。对可逆歧义要求记录 assumptions 并自动完成，不允许把 needs_input 当逃避默认路径。
+- 规划 Job 产出需要变更/不清晰时同样优先在 change 工件记录 assumption 并自动校验；只有根本冲突/缺失用户信息才 needs_input，变更摘要异步通知不阻塞。
 
 ## 7. OpenSpec 集成（单一真源 + 断点续作 + apply 路由）
 
@@ -488,6 +490,13 @@ verifying --crash/lease expire/cancel--> failed/cancelled 或 stalled 后重试�
   - 每个 slice 更新文档/changelog/废弃窗口（doc-freshness 登记门禁），并记录本步存量影响/兼容/迁移/回滚/灰度/遗留风险（最高纪律二）；新增后续事项登记为独立 pending/task，不藏在主路径。
 - **每步发布与回退**：每步可独立提交/部署/回滚（feature flag 默认遵循仓库规则关闭 release，本地/测试可开）；部署前校验备份/迁移/旧路径只读兼容；回滚命令/测试在同一 slice 交付并演练通过；不允许"只能前进不能退回"的步骤。
 - **交付证据包**：每个任务完成时产出可审计证据（命令+退出码+日志/报告路径+指标+diff摘要+flag/回滚验证+存量影响矩阵），存入 workloop evidence/评审记录；缺证据即视为未完成，不得进入下一 DAG 节点。
+
+## 10.9 沙箱开发态/运行态分离（交付验证要求）
+
+- **开发态沙箱**：保留现有 `/work` 源码挂载/热缓存用于编码、构建、单测、pack；可读写源码与缓存，允许快速迭代。
+- **运行态沙箱**：保持纯净隔离：只安装已打好的交付成品包（npm tarball + postinstall），不带源码 bind mount、不带开发快照/未发布文件/自定义缓存；使用隔离 HOME/XDG/数据库/服务端口；从空用户目录或模拟的存量用户状态（无 `~/.ai`、旧 manifest/旧脚本、自定义冲突、旧 DB/task、旧配置）启动，模拟真实用户部署与升级/回滚。
+- **交付验证矩阵**：每个交付版本必须在运行态沙箱验证：全新安装初始化、存量升级/三向合并/冲突/tombstone/只读、迁移/回滚/导出、调度/worker/审批/OpenSpec/档位/可观测（含周期摘要/SLA）、性能基线（启动耗时、调度调度延迟、吞吐、内存/SQLite 体积/事件量、通知噪音）、安全反向样本（guard/fence/权限/路径/子会话/命令注入/秘密脱敏）、资源清理/备份恢复；结果产出可复现报告与退出码，未通过不得 deploy/交付。
+- **边界**：运行态沙箱不得写宿主真实用户目录/服务/数据库；测试结束自清理；mock provider 仅验证编排不验证模型质量，需另列真实模型抽检项。
 
 ## 11. 非目标与剩余风险
 

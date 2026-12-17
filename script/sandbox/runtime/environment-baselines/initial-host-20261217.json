@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "kind": "environment-initial-baseline",
+  "environmentFingerprint": "f8ee692f612493509cdc702754c4857924e823aabe8da40913d45be2a4f37f3f",
+  "fingerprintInput": {
+    "platform": "linux",
+    "arch": "x64",
+    "release": "7.0.0-48-generic",
+    "cpus": 16,
+    "cpuModel": "AMD Ryzen 7 4800H with Radeon Graphics",
+    "totalMemoryMb": 14881,
+    "fsTypeRoot": "ext2/ext3",
+    "node": "v26.15.0"
+  },
+  "capturedAt": "2026-12-17T07:40:42.698Z",
+  "hostObservations": {
+    "freeMemoryMb": 5983,
+    "loadavg": [1.6, 1.77, 2.02],
+    "disks": [
+      { "mount": "/", "total_kb": 49431120, "used_kb": 38698732, "avail_kb": 8188980, "fs": "/dev/nvme1n1p7" },
+      { "mount": "/tmp", "total_kb": 7618880, "used_kb": 3284912, "avail_kb": 4333968, "fs": "tmpfs" }
+    ],
+    "opencodeVersion": "opencode v2.5.1+local.20261217032306",
+    "gitCommit": "163bc0001d"
+  },
+  "metrics": {
+    "version_ms": {
+      "samples": [85.32, 83.14, 98.29, 91.04, 88.37],
+      "min": 83.14,
+      "median": 88.37,
+      "p95": 98.29
+    }
+  },
+  "policy": {
+    "comment": "本机环境作为初始环境基线：首次评测/发布基线校准来源；后续同指纹按历史最佳 0% 劣化自动棘轮，不同指纹分桶标定。",
+    "baselineScope": "host-environment",
+    "maxRegressionPercent": 0,
+    "autoRatchet": true
+  }
+}
