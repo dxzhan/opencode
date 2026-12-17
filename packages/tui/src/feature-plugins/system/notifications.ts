@@ -84,7 +84,14 @@ export default Plugin.define({
           return
         }
         errored.add(sessionID)
-        if (!["provider.free-limit", "provider.go-limit", "provider.go-access"].includes(event.data.error.type)) {
+        // 用量/套餐类错误由会话内联 UsageLimitNotice 展示，不再做全局 toast：否则其它项目/旧自动化会话
+        // 在 free 模型上被 OpenCode Go 网关拒绝（provider.go-active）时会每 5 分钟弹一次无关提示，
+        // 即使当前会话已经使用 OpenCode Go 模型也会被误扰。这里把 go-active 一并交给内联提示处理。
+        if (
+          !["provider.free-limit", "provider.go-limit", "provider.go-access", "provider.go-active"].includes(
+            event.data.error.type,
+          )
+        ) {
           notify(context, sessionID, event.data.error.message, "error")
           context.ui.toast.show({
             sessionID,

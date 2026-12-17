@@ -24,7 +24,7 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
 
 4. **原生 workloop 任务系统**
    - 原生循环每 15s 认领一个依赖满足且已到 `nextAutoAt` 的 pending 任务，在独立 Session 中执行，订阅 `session.execution.*` 事件结算；同一项目串行。
-   - 任务未显式指定 `model` 时继承当前项目最近一次普通会话的模型（跳过 workloop 自己创建的 worker 会话）；显式 `model` 始终优先。
+   - 任务未显式指定 `model` 时继承当前项目最近一次普通会话的模型（跳过 workloop 自己创建的 worker 会话）；显式 `model` 始终优先。若最近会话是 `opencode/*-free` 而宿主可用模型里存在 `opencode-go/<去-free 同名>`（工作区已开通 Go 时 free 模型会被 `FreeLimitGoActiveError` 拒绝），自动升级到对应 Go 模型；全部 free 且 Go 可用时回退到第一个可用 Go 文本模型，避免无人值守 worker 反复失败并提示切换模型。
    - 运行中 worker 带租约：认领时写入 `leaseExpiresAt`/`heartbeatAt`，默认 30 分钟到期。重启后能按会话状态恢复（idle 即结算，会话失联则按重试策略处理）；租约过期会中断 worker 并按失败处理，避免单个卡死的 running 任务堵死整个池。
    - 失败自动重试与退避：同时尊重流水线阶段的 `max_attempts`/`backoff_s` 与任务的 `maxAttempts`，未耗尽时自动回到 pending 并设置 `nextAutoAt = now + backoff_s`，任一上限耗尽才标 `blocked`，不会无限重试；手动 `retry` 重置尝试次数与调度字段。
    - 完成判据由项目流水线证据决定（兼容 `.ai/superagent/pipeline.toml` 阶段与 assert），不采信 worker 自述。**最高纪律：能力固化优先于模型自律**——状态机、约束与验收必须落到代码、hook、门禁与测试，不把关键边界只写在任务 brief / prompt 里。
@@ -38,8 +38,10 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - 候选准入四要素（`Candidate` schema）：`workloop:*` 自动候选必须带 `evidence/acceptance/impact/fingerprint`，`store.add` 缺项直接 `E_WORKLOOP_INPUT` 拒绝。
    - 流水线配置优先读全局抽取副本 `<global.data>/files/memory/projects/<project>/harness/superagent/pipeline.toml`，兼容旧项目 `.ai/`；运行日志统一写全局 `<global.data>/harness/workloop/runs/<project>/`，不再往项目目录写运行期状态。
    - 已通过的阶段在重试时跳过；多模型回退等仍待演进。
-   - TUI 原生进度面板：`/workloop` 命令（或命令面板 `Workloop tasks`）打开列表/状态统计/详情视图；进行中任务排在最前并高亮，展示 sessionID、耗时与当前流水线证据，支持 `r` 手动刷新、定期轮询并在任务变化事件到达时刷新。
-   - TUI 读取的服务端 RPC 定义与纯投影位于 `src/workloop/api.ts` / `src/workloop/projection.ts`（`opencode.harness.workloop`：`snapshot` 返回当前项目目录的任务摘要与 pending/running/done/blocked/cancelled 统计，`detail` 返回 brief/origin/dependsOn/evidence 各阶段 verdict/exitCode/logPath/sessionID/耗时，`changed` 在任务变更时通知）；TUI 侧独立文件 `packages/tui/src/feature-plugins/system/workloop.tsx` 仅做最小 builtin 接线，不新增官方 DB schema/migration。
+   - TUI 原生进度与交互：`/workloop` 命令（或命令面板 `Workloop tasks`）打开面板；顶部展示自主循环有效状态（active/paused/suspended/safe_mode/config_error）、心跳 tick/新鲜度、配置错误与挂起原因、未读通知数、待审批数与统计；列表进行中优先高亮并显示 phase/lastProgress/阻塞归因/自动重试 ETA；详情展示 brief/dependsOn/candidate/evidence 与明确失败原因。显式按键：`t` 重试（blocked/cancelled/skipped）、`x` 取消（先确认，running 会中断 worker）、`p` 暂停/恢复自主补货（运行时 manualPaused，不改锚点文件）、`a` 确认全部未读通知、`y/d` 审批/拒绝待处理 gate、`enter` 打开 worker 会话。
+   - TUI 常驻感知：会话侧边栏 `Workloop` 区块与 prompt 底部状态指示仅在项目有活动/未读/待审批时出现，展示 running/blocked/pending/done、当前运行任务耗时、自主状态与最近通知；共享 `WorkloopFeed` 2s 轮询 + `changed` 事件推送，新未读通知只对基线之后的新增项弹一次 toast（已读/历史不重复），评估页面外无额外后台。
+   - TUI 读取/交互的服务端 RPC 定义与纯投影位于 `src/workloop/api.ts` / `src/workloop/projection.ts`（`opencode.harness.workloop`：`snapshot` 返回任务摘要/统计/autonomy/未读通知/待审批；`detail` 返回任务详情与证据；`control` 执行 retry/cancel/pause_autonomy/resume_autonomy/reset_autonomy；`ack` 确认通知；`decideApproval` 决策审批；`changed` 在任务/通知/审批变更时通知）；TUI 侧独立文件 `packages/tui/src/feature-plugins/system/workloop.tsx`/`workloop-feed.ts`/`workloop-data.ts` 仅做最小 builtin 接线，不新增官方 DB schema/migration。
+   - 模型/套餐提示去重：TUI 全局通知对 `provider.free-limit|go-limit|go-access|go-active` 不做 `Session failed` toast（由会话内联 `UsageLimitNotice` 说明），避免其它项目遗留 free 模型自动化会话每 5 分钟全局弹出 “Switch to an OpenCode Go model”，干扰已使用 Go 模型的当前会话。
 
 5. **原生自主补货 / 自我迭代（`workloop/autonomy.ts`）**
    - 完全用 TypeScript 原生实现，替代旧 `~/.ai/scripts/loop-tick.py` 的无人值守语义，不调用 Python 或旧 SuperAgent 数据库。

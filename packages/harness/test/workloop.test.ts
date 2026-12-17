@@ -295,6 +295,58 @@ describe("native workloop task store", () => {
     expect(resolveTaskModel("openai/gpt-5", sessions)).toBe("openai/gpt-5")
     expect(resolveTaskModel(undefined, [{ metadata: {} }])).toBeUndefined()
   })
+
+  test("upgrades opencode free model to OpenCode Go counterpart when Go is available", () => {
+    const available = [
+      {
+        providerID: "opencode-go",
+        id: "deepseek-v4.1-flash",
+        enabled: true,
+        status: "active",
+        capabilities: { input: ["text"], output: ["text"] },
+        variants: [{ id: "default" }],
+      },
+      {
+        providerID: "opencode-go",
+        id: "fallback-go",
+        enabled: true,
+        status: "active",
+        capabilities: { input: ["text"], output: ["text"] },
+      },
+    ]
+    const freeSession = [
+      {
+        metadata: {},
+        model: { providerID: "opencode", id: "deepseek-v4.1-flash-free", variant: "default" },
+      },
+      { metadata: {}, model: { providerID: "opencode-go", id: "older-go" } },
+    ]
+    // 有精确 Go 对应模型：直接升级到 Go，不继承会被 FreeLimitGoActiveError 拒绝的 free 模型。
+    expect(resolveTaskModel(undefined, freeSession, { available })).toBe("opencode-go/deepseek-v4.1-flash#default")
+    // 无精确对应模型：跳过 free，继承最近的非 free 会话模型。
+    expect(
+      resolveTaskModel(
+        undefined,
+        [
+          { metadata: {}, model: { providerID: "opencode", id: "unknown-free" } },
+          { metadata: {}, model: { providerID: "opencode-go", id: "older-go" } },
+        ],
+        { available },
+      ),
+    ).toBe("opencode-go/older-go")
+    // 全部都是 free 且无对应模型，但 Go 可用：回退到第一个可用 Go 文本模型，避免 worker 持续失败。
+    expect(
+      resolveTaskModel(
+        undefined,
+        [{ metadata: {}, model: { providerID: "opencode", id: "unknown-free" } }],
+        { available },
+      ),
+    ).toBe("opencode-go/deepseek-v4.1-flash")
+    // 不传 available 时保持旧行为（兼容旧宿主与旧测试）。
+    expect(
+      resolveTaskModel(undefined, [{ metadata: {}, model: { providerID: "opencode", id: "deepseek-v4.1-flash-free" } }]),
+    ).toBe("opencode/deepseek-v4.1-flash-free")
+  })
 })
 
 describe("native workloop retry policy", () => {

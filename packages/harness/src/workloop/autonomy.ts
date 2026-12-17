@@ -314,8 +314,27 @@ const AutonomyStateSchema = Schema.Struct({
   safeMode: Schema.optionalKey(Schema.Boolean),
   suspendedAt: Schema.optionalKey(Schema.Finite),
   suspendedReason: Schema.optionalKey(Schema.String),
+  /** 人工在 TUI/RPC 显式暂停自主补货；与自动 suspended/safeMode 分离，resume 时一并清除。 */
+  manualPaused: Schema.optionalKey(Schema.Boolean),
+  manualPausedAt: Schema.optionalKey(Schema.Finite),
 })
 export interface AutonomyState extends Schema.Schema.Type<typeof AutonomyStateSchema> {}
+
+/**
+ * 人工暂停/恢复自主补货（TUI/RPC 显式用户动作，不修改 loop-project.toml 配置本身）。
+ * 边界：pause 只写运行态 manualPaused，不改变 config.status；resume 同时清除自动挂起/SAFE 与计数，
+ * 让用户显式恢复后立即重新具备补货能力；reset 仍由调用方写 initialAutonomyState()。
+ */
+export function pauseAutonomyState(state: AutonomyState, now = Date.now()): AutonomyState {
+  return { ...state, manualPaused: true, manualPausedAt: now }
+}
+
+export function resumeAutonomyState(state: AutonomyState): AutonomyState {
+  const next = { ...resetEmptyState(state) } as Record<string, unknown>
+  delete next.manualPaused
+  delete next.manualPausedAt
+  return next as unknown as AutonomyState
+}
 
 const decodeState = Schema.decodeUnknownOption(Schema.fromJsonString(AutonomyStateSchema))
 
@@ -995,6 +1014,11 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
           if (normalized.changed) yield* writeAutonomyState(storage, directory, normalized.state)
           return { kind: "return" as const, result: emptyResult(config.status, normalized.state) }
         }
+        // 人工暂停优先于自动补货：不跑 check、不建任务，直到用户 resume 或 reset。
+        if (normalized.state.manualPaused === true) {
+          if (normalized.changed) yield* writeAutonomyState(storage, directory, normalized.state)
+          return { kind: "return" as const, result: emptyResult("paused", normalized.state) }
+        }
         if (normalized.state.suspendedAt !== undefined) {
           if (normalized.changed) yield* writeAutonomyState(storage, directory, normalized.state)
           return { kind: "return" as const, result: emptyResult("suspended", normalized.state) }
@@ -1043,6 +1067,10 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
         if (config.status !== "active") {
           if (normalized.changed) yield* writeAutonomyState(storage, directory, state)
           return emptyResult(config.status, state)
+        }
+        if (state.manualPaused === true) {
+          if (normalized.changed) yield* writeAutonomyState(storage, directory, state)
+          return emptyResult("paused", state)
         }
         if (state.suspendedAt !== undefined) {
           if (normalized.changed) yield* writeAutonomyState(storage, directory, state)

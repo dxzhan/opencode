@@ -201,6 +201,24 @@ describe("internal notifications TUI plugin", () => {
     } as OpenCodeEvent)
     expect(harness.toasts).toHaveLength(2)
     expect(harness.notifications).toHaveLength(2)
+
+    // 工作区已有 OpenCode Go 时，遗留 free 模型会话会被网关拒绝（provider.go-active）；
+    // 该提示由会话内联 UsageLimitNotice 处理，不能全局 toast 反复打扰已切到 Go 模型的其他会话。
+    harness.emit(executionStarted("go-active"))
+    harness.emit({
+      id: "go-active-failed",
+      created: 0,
+      type: "session.execution.failed",
+      data: {
+        sessionID: "session",
+        error: {
+          type: "provider.go-active",
+          message: "OpenCode Go is active. Switch to an OpenCode Go model to keep going.",
+        },
+      },
+    } as OpenCodeEvent)
+    expect(harness.toasts).toHaveLength(2)
+    expect(harness.notifications).toHaveLength(2)
   })
 
   test.each<Route>([{ type: "home" }, { type: "session", sessionID: "other" }])(

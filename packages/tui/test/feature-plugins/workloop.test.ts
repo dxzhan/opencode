@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { TaskDetail, TaskSummary } from "@opencode/harness/workloop/api"
 import {
+  autonomySummary,
   defaultSelection,
   detailSummaryItems,
   EMPTY_STATE_HINT,
@@ -8,13 +9,19 @@ import {
   emptyStats,
   evidenceLabel,
   formatElapsed,
+  formatRelative,
   formatStats,
   formatTaskMeta,
+  hasWorkloopActivity,
+  heartbeatLabel,
   latestEvidence,
+  pendingApprovals,
   sortTasks,
   statsEntries,
   statusLabel,
   statusMarker,
+  taskActionHint,
+  unreadNotifications,
 } from "../../src/feature-plugins/system/workloop-data"
 
 const evidence = {
@@ -127,5 +134,133 @@ describe("workloop TUI formatting", () => {
     expect(latestEvidence(undefined)).toBeUndefined()
     expect(emptyStateMessage()).toContain("No workloop tasks")
     expect(EMPTY_STATE_HINT).toContain("workloop tool")
+  })
+
+  test("formats autonomy, heartbeat, relative retry/progress and attention metadata", () => {
+    expect(formatRelative(1_000, 1_000)).toBe("now")
+    expect(formatRelative(5_000, 1_000)).toBe("in 4s")
+    expect(formatRelative(1_000, 61_000)).toBe("1m 00s ago")
+    expect(formatRelative(undefined, 1_000)).toBe("—")
+
+    const blocked = summary({
+      status: "blocked",
+      blockedKind: "environment",
+      blockedReason: "execution failed: OpenCode Go is active",
+      blockedRetryAt: 91_000,
+    })
+    expect(formatTaskMeta(blocked, 1_000)).toBe(
+      "p50 · attempt 0/2 · environment · execution failed: OpenCode Go is active · auto retry in 1m 30s",
+    )
+    expect(formatTaskMeta({ ...blocked, blockedRetryAt: 500 }, 1_000)).toContain("auto retry due")
+    const running = summary({
+      status: "running",
+      workerPhase: "active",
+      lastProgressAt: 1_000,
+      elapsedMs: 90_000,
+    })
+    expect(formatTaskMeta(running, 16_000)).toBe("p50 · attempt 0/2 · active · progress 15s ago · 1m 30s")
+    expect(formatTaskMeta(summary({ status: "pending", nextAutoAt: 5_000 }), 1_000)).toBe(
+      "p50 · attempt 0/2 · ready in 4s",
+    )
+  })
+
+  test("summarizes autonomy/halt/heartbeat/attention and hides when no activity exists", () => {
+    const snapshot = {
+      directory: "/project",
+      generatedAt: 10_000,
+      stats: emptyStats(),
+      tasks: [],
+      autonomy: {
+        configured: true,
+        status: "suspended",
+        state: {
+          schemaVersion: 1 as const,
+          noCandidateTicks: 3,
+          suspendedAt: 9_000,
+          suspendedReason: "连续 3 拍无候选",
+        },
+        heartbeat: {
+          schemaVersion: 1 as const,
+          at: 1_000,
+          tick: 7,
+          ready: 0,
+          pending: 0,
+          running: 0,
+          done: 0,
+          blocked: 0,
+          cancelled: 0,
+          verdict: "tick",
+        },
+      },
+      notifications: [
+        {
+          id: "n1",
+          level: "error" as const,
+          kind: "workloop.blocked",
+          title: "Task blocked",
+          body: "env",
+          createdAt: 9_000,
+        },
+        {
+          id: "n2",
+          level: "info" as const,
+          kind: "workloop.done",
+          title: "Done",
+          body: "ok",
+          createdAt: 1_000,
+          readAt: 2_000,
+        },
+      ],
+      unreadNotifications: 1,
+      pendingApprovals: [
+        {
+          id: "a1",
+          kind: "git_push" as const,
+          status: "pending" as const,
+          defaultAction: "deny" as const,
+          requestedAt: 9_000,
+          expiresAt: 20_000,
+        },
+      ],
+    }
+    expect(autonomySummary(snapshot.autonomy)).toEqual({
+      status: "suspended",
+      label: "suspended",
+      tone: "error",
+      reason: "连续 3 拍无候选",
+    })
+    expect(heartbeatLabel(snapshot.autonomy, 70_000)).toBe("tick #7 · 1m 09s ago · STALE")
+    expect(unreadNotifications(snapshot).map((item) => item.id)).toEqual(["n1"])
+    expect(pendingApprovals(snapshot).map((item) => item.id)).toEqual(["a1"])
+    expect(hasWorkloopActivity(snapshot)).toBe(true)
+    expect(taskActionHint(summary({ status: "blocked" }))).toBe("t retry")
+    expect(taskActionHint(summary({ status: "running" }))).toBe("x cancel")
+    expect(taskActionHint(summary({ status: "done" }))).toBe("")
+
+    expect(autonomySummary({ configured: false, status: "not_configured", state: { schemaVersion: 1, noCandidateTicks: 0 } })).toMatchObject({
+      status: "not_configured",
+      tone: "muted",
+    })
+    expect(autonomySummary({ configured: true, status: "config_error", state: { schemaVersion: 1, noCandidateTicks: 0 }, configError: "L12: 未知键 round_deadline_ms" })).toMatchObject({
+      status: "config_error",
+      tone: "error",
+      reason: "L12: 未知键 round_deadline_ms",
+    })
+    expect(
+      autonomySummary({
+        configured: true,
+        status: "paused",
+        state: { schemaVersion: 1, noCandidateTicks: 0, manualPaused: true },
+      }),
+    ).toMatchObject({ status: "paused", label: "paused (manual)", tone: "warning" })
+    expect(
+      hasWorkloopActivity({
+        directory: "/p",
+        generatedAt: 1,
+        stats: emptyStats(),
+        tasks: [],
+        autonomy: { configured: false, status: "not_configured", state: { schemaVersion: 1, noCandidateTicks: 0 } },
+      }),
+    ).toBe(false)
   })
 })

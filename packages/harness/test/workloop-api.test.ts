@@ -113,11 +113,78 @@ describe("native workloop TUI projection", () => {
     expect(Schema.decodeUnknownSync(TaskDetail)(empty)).toEqual(empty)
   })
 
-  test("exposes a portable workloop RPC definition with snapshot, detail and changed", () => {
+  test("exposes a portable workloop RPC definition with read and control methods", () => {
     expect(Definition.id).toBe("opencode.harness.workloop")
-    expect(Object.keys(Definition.methods).sort()).toEqual(["detail", "snapshot"])
+    expect(Object.keys(Definition.methods).sort()).toEqual(["ack", "control", "decideApproval", "detail", "snapshot"])
     expect(Object.keys(Definition.events)).toEqual(["changed"])
     expect(Definition.methods.snapshot.input["~standard"].vendor).toBe("effect")
     expect(Definition.events.changed.schema["~standard"].vendor).toBe("effect")
+  })
+
+  test("snapshot schema accepts enriched autonomy, notification and approval projections", () => {
+    const snapshot = {
+      directory: "/project",
+      generatedAt: 3_000,
+      stats: { pending: 0, running: 0, done: 0, blocked: 1, cancelled: 0, skipped: 0 },
+      tasks: [projectTaskSummary(task({ status: "blocked", blockedKind: "environment", blockedRetryAt: 9_000 }), 3_000)],
+      autonomy: {
+        configured: true,
+        status: "paused",
+        config: {
+          status: "active",
+          selfImprove: true,
+          taskCodePrefix: "WL",
+          dailyTaskLimit: 20,
+          checkIntervalMs: 300_000,
+          checkCommand: "true",
+          noCandidateLimit: 3,
+          roundDeadlineMs: 2_700_000,
+        },
+        state: { schemaVersion: 1, noCandidateTicks: 0, manualPaused: true, manualPausedAt: 2_000 },
+        heartbeat: {
+          schemaVersion: 1,
+          at: 2_500,
+          tick: 4,
+          ready: 0,
+          pending: 0,
+          running: 0,
+          done: 0,
+          blocked: 1,
+          cancelled: 0,
+          verdict: "paused",
+        },
+      },
+      notifications: [
+        {
+          id: "n1",
+          level: "warning",
+          kind: "workloop.blocked_environment",
+          title: "blocked",
+          body: "environment failure",
+          createdAt: 2_000,
+          taskCode: "T1",
+        },
+      ],
+      unreadNotifications: 1,
+      pendingApprovals: [
+        {
+          id: "a1",
+          kind: "git_push",
+          status: "pending",
+          defaultAction: "deny",
+          action: "git push origin dev",
+          reason: "push",
+          taskCode: "T1",
+          requestedAt: 2_000,
+          expiresAt: 8_000,
+        },
+      ],
+    }
+    const decoded = Schema.decodeUnknownSync(WorkloopSnapshot)(snapshot)
+    expect(decoded).toMatchObject({
+      autonomy: { configured: true, status: "paused", state: { manualPaused: true } },
+      unreadNotifications: 1,
+      pendingApprovals: [{ id: "a1", kind: "git_push" }],
+    })
   })
 })

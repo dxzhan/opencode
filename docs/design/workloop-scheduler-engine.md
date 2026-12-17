@@ -271,6 +271,7 @@ verifying --crash/lease expire/cancel--> failed/cancelled 或 stalled 后重试�
   - `debug`（BUG/门禁失败/未知排查）：默认 `["default", "medium", "high"]`。
   - 任务/Job 可显式 `requested_effort` 覆盖 profile；`loop-project.toml`/`scheduler.toml` 可覆盖 profiles；`strict_effort=true` 且无可用档位 → 拒绝派发/失败 `E_EFFORT_UNAVAILABLE`。
 - **解析与落盘**：模型来自 `Model.Info`（含 `variants`）；解析步骤：请求 profile 偏好链 → 仅选择模型 `variants` 中存在的 variant ID（`default`/缺失视为不传 variant）→ 写入 Job `worker_model_ref`（`provider/model#variant`）、`requested_effort`、`resolved_effort`、`effort_resolution_reason`；新建/恢复 session 用该 snapshot；失败重派新 Job 重新解析（模型/版本可能变化）。不静默把不支持档位当成功，事件/摘要/状态显示 requested vs resolved。
+- **模型继承防呆（存量兼容）**：未显式指定 `model` 时继承最近非 workloop 会话；若其模型是 `opencode/*-free` 且宿主可用模型中存在 `opencode-go/<去-free>` 对应模型（工作区 Go 已开通时 free 模型会返回 `FreeLimitGoActiveError`），自动升级到对应 Go 模型并仅保留受支持的 variant；若最近会话全是 free 且 Go 可用则回退首个可用 Go 文本模型；无可用模型信息时保持旧语义。显式 `task.model` 永远优先。
 - **主会话/评审角色**：主 agent 不直接实施；OpenSpec planning/review 阶段默认建议 high 档（评审角色配置/skill 提示+可在 OpenSpec apply 前由主会话保持 high）；应用时主会话只调度/查询，不消耗实施思考。主会话不强行修改用户当前会话模型，但提供策略建议与记录。
 
 ## 6. 审批、needs_input 与资源配额
@@ -418,7 +419,7 @@ verifying --crash/lease expire/cancel--> failed/cancelled 或 stalled 后重试�
   2. **变化摘要（coalesced）**：有活跃 Job 时默认每 `progress_digest_interval_ms=60000` 检查；仅当自上次摘要以来状态/阶段/进度/重试/队列位置发生实质变化才发一条（引擎/项目级一条，hash 去重）；空闲/paused/无活跃 Job 停发；异常（stale/审批/blocked）走 attention 即时；不自动注入 LLM 上下文。
   3. **全量审计**：`scheduler_events` + TUI events 供排障/审计，不作为用户推送噪音源。
 - **摘要字段（真实来源）**：引擎状态（normal/paused/draining/leader epoch）、active/queued/held/waiting_approval/needs_input/blocked/failed 计数、change `x/y` 已应用项、当前 Job item/phase/attempt/retries/elapsed/queue 位置、最近事件、heartbeat age/lease remaining、requested/resolved effort；不输出无依据百分比/ETA。
-- **TUI**：`/workloop` 面板（引擎、队列、待你处理、任务/changes、workers/phase/重试/心跳、配额、事件尾部、按需 pause/takeover 提示）；全局状态栏/提示区轻量指示（`active N`、`waiting approval N`、`needs input N`、`blocked/failed N`、引擎 paused）；异常 warning 样式；只读投影，不自动注入模型上下文。
+- **TUI**：`/workloop` 面板（引擎/队列/待你处理/任务/changes/workers/phase/重试/心跳/配额/事件尾部/按需 pause/takeover 提示）；全局状态栏/提示区轻量指示（`active N`、`waiting approval N`、`needs input N`、`blocked/failed N`、引擎 paused）；异常 warning 样式；默认只读投影，不自动注入模型上下文。当前原生实现已落地：面板与侧边栏/prompt 状态栏展示 autonomy 有效状态/configError/心跳新鲜度/blockedKind/自动重试 ETA/未读通知/待审批；显式用户动作经 RPC `control`/`ack`/`decideApproval`（`t` retry、`x` cancel 先确认、`p` pause/resume autonomy、`a` ack all、`y/d` approve/deny、enter 打开 worker 会话），不自动修改项目锚点文件；`changed` 事件+周期轮询共享 `WorkloopFeed`；新通知基线后增量 toast、不重放历史、不每拍刷屏。
 - **待你处理聚合**：统一投影列出 approval（含剩余 TTL）、needs_input、blocked/failed、archive_failed、guard/permission 拒绝、stale/heartbeat 异常；每项带 taskCode/change/step/原因/建议动作；支持从主会话 `scheduler attention` 查询与对应 answer/decide/retry/takeover。
 - **可见性 SLA/指标**（可测）：
   - 状态迁移提交→DB 投影/query 可见 ≤5s（同进程事件立即）；跨进程处理 ≤reconcile_interval_ms(15s)；

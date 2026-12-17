@@ -5,7 +5,7 @@ import { Model } from "@opencode/schema/model"
 import { Session } from "@opencode/schema/session"
 import { Skill } from "@opencode/schema/skill"
 import { Global } from "@opencode/util/global"
-import { Cause, Duration, Effect, Option, Schema, Semaphore, Stream } from "effect"
+import { Cause, Duration, Effect, Option, Result, Schema, Semaphore, Stream } from "effect"
 import {
   doctorHarnessHome,
   harnessAiSyncStatus,
@@ -45,9 +45,11 @@ import {
   initialAutonomyState,
   initialHeartbeat,
   loadAutonomyConfig,
+  pauseAutonomyState,
   readAutonomyState,
   readHeartbeat,
   replenishAutonomy,
+  resumeAutonomyState,
   writeAutonomyState,
   writeHeartbeat,
 } from "./workloop/autonomy.js"
@@ -442,27 +444,10 @@ export const Plugin = define({
     const notificationStore = createNotificationStore(storage, directory)
     const lock = Semaphore.makeUnsafe(1)
     const maintenance = { lastAt: 0, intervalMs: 60 * 60 * 1000 }
-    const rpc = yield* ctx.rpc
-      .register(Definition, {
-        snapshot: () =>
-          baseStore.list().pipe(
-            Effect.map((tasks) => projectSnapshot(tasks, directory, Date.now())),
-            Effect.orDie,
-          ),
-        detail: (input) =>
-          baseStore.list().pipe(
-            Effect.map((tasks) => {
-              const task = tasks.find((item) => item.code === input.code || item.id === input.code)
-              return task ? projectTaskDetail(task, Date.now()) : null
-            }),
-            Effect.orDie,
-          ),
-      })
-      .pipe(Effect.orDie)
-    const changed = () =>
-      rpc.events.emit("changed", { directory }).pipe(
-        Effect.catchCause((cause) => Effect.logWarning("failed to publish workloop change", { directory, cause })),
-      )
+    const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
+    // changed 事件发布器：rpc 注册完成后才可用，先用占位避免 rpc handler ↔ store 的相互类型推断环。
+    let publishChanged: () => Effect.Effect<void, never> = () => Effect.void
+    const changed = () => publishChanged()
     const withChanged = <A, E>(effect: Effect.Effect<A, E>) => effect.pipe(Effect.tap(() => changed()))
     const store: WorkloopStore = {
       ...baseStore,
@@ -478,7 +463,6 @@ export const Plugin = define({
           .claimNext(now, leaseMs)
           .pipe(Effect.tap((task) => (task === undefined ? Effect.void : changed()))),
     }
-
     const pushNotification = (notification: Notification) => {
       if (notification.sessionID === undefined) return Effect.void
       const sessionID = Session.ID.make(notification.sessionID)
@@ -497,7 +481,12 @@ export const Plugin = define({
         )
     }
     const createNotification = (input: AddNotificationInput) =>
-      notificationStore.add(input).pipe(Effect.tap((notification) => pushNotification(notification)))
+      notificationStore
+        .add(input)
+        .pipe(
+          Effect.tap(() => changed()),
+          Effect.tap((notification) => pushNotification(notification)),
+        )
     const notifyBestEffort = (input: AddNotificationInput) =>
       createNotification(input).pipe(
         Effect.catchCause((cause) =>
@@ -506,6 +495,7 @@ export const Plugin = define({
       )
     const expireApprovals = (now = Date.now()) =>
       approvalStore.expire(now).pipe(
+        Effect.tap((expired) => (expired.length === 0 ? Effect.void : changed())),
         Effect.tap((expired) =>
           Effect.forEach(
             expired,
@@ -521,6 +511,199 @@ export const Plugin = define({
             { discard: true },
           ),
         ),
+      )
+    /**
+     * 构造 TUI 展示所需的自主循环投影：配置解析失败不抛出，而是显式标 status=config_error + configError，
+     * 让用户直接看到锚点问题（例如旧服务版本不认 round_deadline_ms），而不是黑盒沉默或只出现在日志里。
+     */
+    const autonomyView = () =>
+      Effect.gen(function* () {
+        const state = yield* readAutonomyState(storage, directory).pipe(
+          Effect.catchCause(() => Effect.succeed(initialAutonomyState())),
+        )
+        const heartbeat = yield* readHeartbeat(storage, directory).pipe(
+          Effect.catchCause(() => Effect.succeed(undefined)),
+        )
+        let config: ReturnType<typeof loadAutonomyConfig> = undefined
+        let configError: string | undefined
+        try {
+          config = loadAutonomyConfig(directory, global.data)
+        } catch (error) {
+          configError = errorText(error)
+        }
+        const effective = (() => {
+          if (configError !== undefined) return "config_error"
+          if (config === undefined) {
+            if (state.manualPaused === true) return "paused"
+            if (state.suspendedAt !== undefined) return "suspended"
+            return "not_configured"
+          }
+          if (config.status !== "active") return config.status
+          if (state.manualPaused === true) return "paused"
+          if (state.suspendedAt !== undefined) return "suspended"
+          if (state.safeMode === true) return "safe_mode"
+          return "active"
+        })()
+        return {
+          configured: config !== undefined,
+          status: effective,
+          ...(config === undefined
+            ? {}
+            : {
+                config: {
+                  status: config.status,
+                  selfImprove: config.selfImprove,
+                  taskCodePrefix: config.taskCodePrefix,
+                  dailyTaskLimit: config.dailyTaskLimit,
+                  checkIntervalMs: config.checkIntervalMs,
+                  checkCommand: config.checkCommand,
+                  noCandidateLimit: config.noCandidateLimit,
+                  roundDeadlineMs: config.roundDeadlineMs,
+                  ...(config.workerAgent === undefined ? {} : { workerAgent: config.workerAgent }),
+                  ...(config.workerModel === undefined ? {} : { workerModel: config.workerModel }),
+                },
+              }),
+          state,
+          ...(heartbeat === undefined ? {} : { heartbeat }),
+          ...(configError === undefined ? {} : { configError }),
+        }
+      })
+
+    const rpc = yield* ctx.rpc
+      .register(Definition, {
+        snapshot: () =>
+          Effect.gen(function* () {
+            const now = Date.now()
+            const tasks = yield* baseStore.list().pipe(Effect.orDie)
+            const base = projectSnapshot(tasks, directory, now)
+            const autonomy = yield* autonomyView()
+            const notifications = yield* notificationStore
+              .list({ limit: 20 })
+              .pipe(Effect.catchCause(() => Effect.succeed([])))
+            const unread = yield* notificationStore
+              .list({ unreadOnly: true })
+              .pipe(Effect.catchCause(() => Effect.succeed([])))
+            const approvals = yield* approvalStore
+              .list()
+              .pipe(Effect.catchCause(() => Effect.succeed([])))
+            return {
+              ...base,
+              autonomy,
+              notifications: [...notifications],
+              unreadNotifications: unread.length,
+              pendingApprovals: approvals.filter((item) => item.status === "pending" && item.expiresAt > now),
+            }
+          }).pipe(Effect.orDie),
+        detail: (input) =>
+          baseStore.list().pipe(
+            Effect.map((tasks) => {
+              const task = tasks.find((item) => item.code === input.code || item.id === input.code)
+              return task ? projectTaskDetail(task, Date.now()) : null
+            }),
+            Effect.orDie,
+          ),
+        control: (input) =>
+          Effect.gen(function* () {
+            const outcome = yield* lock
+              .withPermit(
+                Effect.gen(function* () {
+                  if (input.action === "retry") {
+                    if (input.code === undefined || input.code.trim() === "")
+                      return { ok: false, message: "retry 需要 code" }
+                    const attempted = yield* Effect.result(store.retry(input.code))
+                    return Result.isSuccess(attempted)
+                      ? { ok: true, message: `已重试任务 ${attempted.success.code}` }
+                      : { ok: false, message: errorText(attempted.failure) }
+                  }
+                  if (input.action === "cancel") {
+                    if (input.code === undefined || input.code.trim() === "")
+                      return { ok: false, message: "cancel 需要 code" }
+                    const before = yield* Effect.result(store.byCode(input.code))
+                    if (!Result.isSuccess(before)) return { ok: false, message: errorText(before.failure) }
+                    if (before.success.status === "running" && before.success.sessionID !== undefined) {
+                      yield* ctx.session
+                        .interrupt({ sessionID: before.success.sessionID as never, resume: false })
+                        .pipe(
+                          Effect.timeoutOption(WORKER_CONTROL_TIMEOUT),
+                          Effect.catchCause((cause) =>
+                            Effect.logWarning("failed to interrupt cancelled workloop worker", { cause }),
+                          ),
+                          Effect.asVoid,
+                        )
+                    }
+                    const cancelled = yield* Effect.result(store.cancel(input.code))
+                    return Result.isSuccess(cancelled)
+                      ? { ok: true, message: `已取消任务 ${cancelled.success.code}` }
+                      : { ok: false, message: errorText(cancelled.failure) }
+                  }
+                  if (input.action === "pause_autonomy") {
+                    const state = yield* readAutonomyState(storage, directory)
+                    yield* writeAutonomyState(storage, directory, pauseAutonomyState(state, Date.now()))
+                    return { ok: true, message: "自主补货已暂停（可随时 resume）" }
+                  }
+                  if (input.action === "resume_autonomy") {
+                    const state = yield* readAutonomyState(storage, directory)
+                    yield* writeAutonomyState(storage, directory, resumeAutonomyState(state))
+                    return { ok: true, message: "自主补货已恢复" }
+                  }
+                  yield* writeAutonomyState(storage, directory, initialAutonomyState())
+                  return { ok: true, message: "自主补货运行态已重置" }
+                }),
+              )
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.succeed({ ok: false, message: `control failed: ${Cause.pretty(cause)}` }),
+                ),
+              )
+            if (outcome.ok) yield* changed()
+            return outcome
+          }).pipe(Effect.orDie),
+        ack: (input) =>
+          Effect.gen(function* () {
+            const outcome = yield* Effect.gen(function* () {
+              if (input.all === true) {
+                const items = yield* notificationStore.ackAll()
+                return { ok: true, message: `已确认 ${items.length} 条通知` }
+              }
+              if (input.id === undefined || input.id.trim() === "")
+                return { ok: false, message: "ack 需要 id 或 all=true" }
+              const item = yield* notificationStore.ack(input.id)
+              return { ok: true, message: `已确认通知：${item.title}` }
+            }).pipe(Effect.result)
+            const result = Result.isSuccess(outcome)
+              ? outcome.success
+              : { ok: false, message: errorText(outcome.failure) }
+            if (result.ok) yield* changed()
+            return result
+          }).pipe(Effect.orDie),
+        decideApproval: (input) =>
+          Effect.gen(function* () {
+            const outcome = yield* approvalStore
+              .decide(input.id, input.decision, input.note, Date.now())
+              .pipe(Effect.result)
+            if (!Result.isSuccess(outcome)) {
+              return { ok: false, message: errorText(outcome.failure) }
+            }
+            const approval = outcome.success
+            yield* notifyBestEffort({
+              level: approval.status === "approved" ? "info" : "warning",
+              kind: "approval.decided",
+              title: `Approval ${approval.status}: ${approval.kind}`,
+              body: `Approval ${approval.id} was ${approval.status} by user${approval.decisionNote === undefined ? "" : `: ${approval.decisionNote}`}.`,
+              approvalId: approval.id,
+              ...(approval.sessionID === undefined ? {} : { sessionID: approval.sessionID }),
+            })
+            yield* changed()
+            return {
+              ok: true,
+              message: `${approval.kind} ${approval.status} (${approval.id})`,
+            }
+          }).pipe(Effect.orDie),
+      })
+      .pipe(Effect.orDie)
+    publishChanged = () =>
+      rpc.events.emit("changed", { directory }).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("failed to publish workloop change", { directory, cause })),
       )
 
     const HARNESS_TOOLS = new Set(["workloop", "memory", "review", "harness_docs", "approval", "notify", "observe", "harness"])
@@ -1842,7 +2025,15 @@ export const Plugin = define({
               Effect.map((page) => page.data),
               Effect.catchCause(() => Effect.succeed([])),
             )
-          const modelRef = resolveTaskModel(task.model, recent)
+          // 取宿主当前可用模型，用于在“工作区已开通 OpenCode Go”时避免继承 free 模型
+          // （FreeLimitGoActiveError 会让 worker 反复失败并提示 Switch to an OpenCode Go model）。
+          const availableModels = yield* ctx.model
+            .list()
+            .pipe(
+              Effect.map((result) => result.data),
+              Effect.catchCause(() => Effect.succeed([])),
+            )
+          const modelRef = resolveTaskModel(task.model, recent, { available: availableModels })
           const created = yield* ctx.session
             .create({
               title: `${task.code} ${task.title}`,
@@ -1858,6 +2049,12 @@ export const Plugin = define({
             yield* failTask(task, `session create failed: ${Cause.pretty(created.cause)}`)
             return
           }
+          yield* Effect.logInfo("harness workloop task dispatched", {
+            code: task.code,
+            model: modelRef ?? null,
+            explicitModel: task.model ?? null,
+            sessionID: String(created.session.id),
+          })
           const withSession = yield* store.update(task, {
             sessionID: String(created.session.id),
             workerPhase: "running",

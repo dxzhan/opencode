@@ -1,15 +1,21 @@
 import { Rpc } from "@opencode/schema/rpc"
 import { Schema } from "effect"
+import { Approval } from "../approval.js"
+import { Notification } from "../notify.js"
 import { Candidate, StageEvidence, TaskStatus } from "./model.js"
 
 /**
- * TUI 与插件之间的 workloop RPC schema（只读投影，不暴露写能力）。
+ * TUI 与插件之间的 workloop RPC schema。
  *
- * 审计要点：
+ * 审计要点（2026-12-17 可交互/可感知扩展）：
  * - `TaskSummary/TaskDetail/WorkloopSnapshot` 是新字段进入 TUI 的唯一契约；改字段必须同步
  *   projection.ts、TUI workloop-data.ts 与类型测试，避免旧客户端解码失败。
+ * - 新增 `control`/`ack`/`decideApproval` 写 RPC：都是用户显式操作（TUI 按键或显式调用），
+ *   不自动触发；服务端 handler 用 `ControlResult { ok, message }` 明确回报成功/失败，不伪装成功。
+ * - `autonomy`/`notifications`/`pendingApprovals` 是快照的只读投影（暴露当前循环状态、未读通知、
+ *   待审批，避免 workloop 成为黑盒）；不包含任何项目目录写操作，不携带敏感正文（通知本身已脱敏）。
  * - 统计新增 `skipped` 后，workloop-data 的 STATS_ORDER/emptyStats 与测试必须一起更新。
- * - 边界：RPC 只从 harness.db 读取投影，不写项目目录；事件 `changed` 只传目录，不携带任务内容，
+ * - 边界：RPC 只从 harness.db 读写投影，不写项目目录；事件 `changed` 只传目录，不携带任务内容，
  *   客户端收到后自行重新 snapshot，避免大 payload 与越权注入。
  * - 待完善点：目前没有版本协商字段，后续若客户端跨版本需增加 projection schemaVersion。
  */
@@ -57,11 +63,83 @@ export const TaskStats = Schema.Struct({
 }).annotate({ identifier: "Workloop.TaskStats" })
 export type TaskStats = typeof TaskStats.Type
 
+/**
+ * 自主循环与心跳的可观测投影（TUI 顶部/侧边栏展示用）。
+ * `status` 是综合配置、人工暂停、自动挂起与 SAFE 模式后的有效展示状态：
+ * not_configured | config_error | draft | active | paused | suspended | safe_mode。
+ */
+export const AutonomyConfigView = Schema.Struct({
+  status: Schema.String,
+  selfImprove: Schema.Boolean,
+  taskCodePrefix: Schema.String,
+  dailyTaskLimit: Schema.Finite,
+  checkIntervalMs: Schema.Finite,
+  checkCommand: Schema.String,
+  noCandidateLimit: Schema.Finite,
+  roundDeadlineMs: Schema.Finite,
+  workerAgent: Schema.optionalKey(Schema.String),
+  workerModel: Schema.optionalKey(Schema.String),
+}).annotate({ identifier: "Workloop.AutonomyConfigView" })
+export type AutonomyConfigView = typeof AutonomyConfigView.Type
+
+export const AutonomyStateView = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  noCandidateTicks: Schema.Finite,
+  configFingerprint: Schema.optionalKey(Schema.String),
+  lastCheckAt: Schema.optionalKey(Schema.Finite),
+  lastCheckExit: Schema.optionalKey(Schema.Finite),
+  lastCheckFailures: Schema.optionalKey(Schema.Array(Schema.String)),
+  lastAutoAt: Schema.optionalKey(Schema.Finite),
+  lastAutoCode: Schema.optionalKey(Schema.String),
+  lastFocus: Schema.optionalKey(Schema.String),
+  safeMode: Schema.optionalKey(Schema.Boolean),
+  suspendedAt: Schema.optionalKey(Schema.Finite),
+  suspendedReason: Schema.optionalKey(Schema.String),
+  manualPaused: Schema.optionalKey(Schema.Boolean),
+  manualPausedAt: Schema.optionalKey(Schema.Finite),
+}).annotate({ identifier: "Workloop.AutonomyStateView" })
+export type AutonomyStateView = typeof AutonomyStateView.Type
+
+export const AutonomyHeartbeatView = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  at: Schema.Finite,
+  tick: Schema.Finite,
+  ready: Schema.Finite,
+  pending: Schema.Finite,
+  running: Schema.Finite,
+  done: Schema.Finite,
+  blocked: Schema.Finite,
+  cancelled: Schema.Finite,
+  skipped: Schema.optionalKey(Schema.Finite),
+  verdict: Schema.String,
+  owner: Schema.optionalKey(Schema.String),
+  epoch: Schema.optionalKey(Schema.Finite),
+  phase: Schema.optionalKey(Schema.String),
+  lastCheckAt: Schema.optionalKey(Schema.Finite),
+  lastCheckExit: Schema.optionalKey(Schema.Finite),
+  suspendedAt: Schema.optionalKey(Schema.Finite),
+}).annotate({ identifier: "Workloop.AutonomyHeartbeatView" })
+export type AutonomyHeartbeatView = typeof AutonomyHeartbeatView.Type
+
+export const AutonomyView = Schema.Struct({
+  configured: Schema.Boolean,
+  status: Schema.String,
+  config: Schema.optionalKey(AutonomyConfigView),
+  state: AutonomyStateView,
+  heartbeat: Schema.optionalKey(AutonomyHeartbeatView),
+  configError: Schema.optionalKey(Schema.String),
+}).annotate({ identifier: "Workloop.AutonomyView" })
+export type AutonomyView = typeof AutonomyView.Type
+
 export const WorkloopSnapshot = Schema.Struct({
   directory: Schema.String,
   generatedAt: Schema.Finite,
   stats: TaskStats,
   tasks: Schema.Array(TaskSummary),
+  autonomy: Schema.optionalKey(AutonomyView),
+  notifications: Schema.optionalKey(Schema.Array(Notification)),
+  unreadNotifications: Schema.optionalKey(Schema.Finite),
+  pendingApprovals: Schema.optionalKey(Schema.Array(Approval)),
 }).annotate({ identifier: "Workloop.Snapshot" })
 export type WorkloopSnapshot = typeof WorkloopSnapshot.Type
 
@@ -117,8 +195,41 @@ export const ChangedEvent = Schema.Struct({
 export type ChangedEvent = typeof ChangedEvent.Type
 
 /**
- * TUI 读取的原生 workloop RPC 定义：服务端插件按 Location 注册，客户端调用
- * `snapshot`/`detail` 并在 `changed` 事件到达后刷新。只读投影，不提供写任务 RPC。
+ * 显式用户控制动作（TUI 按键/RPC 调用）：
+ * - retry：仅 blocked/cancelled/skipped 任务可重试，重置 attempts 并保留已通过证据；
+ * - cancel：pending/running/blocked 任务取消；running 会先中断 worker 会话；
+ * - pause_autonomy / resume_autonomy / reset_autonomy：运行时暂停/恢复/重置自主补货状态。
+ * 动作不修改 loop-project.toml，不写项目目录；结果以 ControlResult 明确回报。
+ */
+export const ControlInput = Schema.Struct({
+  action: Schema.Literals(["retry", "cancel", "pause_autonomy", "resume_autonomy", "reset_autonomy"]),
+  code: Schema.optionalKey(Schema.String),
+}).annotate({ identifier: "Workloop.ControlInput" })
+export type ControlInput = typeof ControlInput.Type
+
+export const ControlResult = Schema.Struct({
+  ok: Schema.Boolean,
+  message: Schema.String,
+}).annotate({ identifier: "Workloop.ControlResult" })
+export type ControlResult = typeof ControlResult.Type
+
+export const AckInput = Schema.Struct({
+  id: Schema.optionalKey(Schema.String),
+  all: Schema.optionalKey(Schema.Boolean),
+}).annotate({ identifier: "Workloop.AckInput" })
+export type AckInput = typeof AckInput.Type
+
+export const DecideApprovalInput = Schema.Struct({
+  id: Schema.String,
+  decision: Schema.Literals(["approve", "deny"]),
+  note: Schema.optionalKey(Schema.String),
+}).annotate({ identifier: "Workloop.DecideApprovalInput" })
+export type DecideApprovalInput = typeof DecideApprovalInput.Type
+
+/**
+ * TUI 读取/交互的原生 workloop RPC 定义：服务端插件按 Location 注册。
+ * 读取方法 snapshot/detail 为只读投影；control/ack/decideApproval 对应用户显式操作，
+ * 每次变更后服务端 emit `changed` 让所有 TUI 实例刷新（仍保留周期轮询兜底）。
  */
 export const Definition = Rpc.define({
   id: "opencode.harness.workloop",
@@ -130,6 +241,18 @@ export const Definition = Rpc.define({
     detail: {
       input: Schema.toStandardSchemaV1(DetailInput),
       output: Schema.toStandardSchemaV1(Schema.NullOr(TaskDetail)),
+    },
+    control: {
+      input: Schema.toStandardSchemaV1(ControlInput),
+      output: Schema.toStandardSchemaV1(ControlResult),
+    },
+    ack: {
+      input: Schema.toStandardSchemaV1(AckInput),
+      output: Schema.toStandardSchemaV1(ControlResult),
+    },
+    decideApproval: {
+      input: Schema.toStandardSchemaV1(DecideApprovalInput),
+      output: Schema.toStandardSchemaV1(ControlResult),
     },
   },
   events: {

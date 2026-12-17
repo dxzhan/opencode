@@ -11,9 +11,11 @@ import {
   loadAutonomyConfig,
   nextSelfDraft,
   parseAutonomyConfig,
+  pauseAutonomyState,
   planCheckDrafts,
   readAutonomyState,
   replenishAutonomy,
+  resumeAutonomyState,
   runShellCheck,
   parseCheckFailures,
   writeAutonomyState,
@@ -320,6 +322,49 @@ describe("native autonomy replenish loop", () => {
       expect(busy.status).toBe("busy")
       expect(runs).toBe(1)
       expect(await run(env.store.list())).toHaveLength(1)
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test("manual pause gates replenishment and resume clears suspension/safe counters", async () => {
+    const env = await setup(
+      configSource({ check_command: '"true"', check_interval_ms: "60000", focus_cycle: '["correctness", "performance"]' }),
+    )
+    try {
+      const passing: CheckRunner = async () => ({ exitCode: 0, output: "ok", timedOut: false })
+      const first = await env.replenish({ now: 1_000, runCheck: passing })
+      expect(first.status).toBe("created_self")
+      const task = await run(env.store.byCode(first.created[0]!.code))
+      await run(env.store.update(task, { status: "done", finishedAt: 1_500 }))
+
+      // 人工暂停 + 同时存在的自动挂起：暂停优先级更高，不跑 check、不建任务。
+      const pausedState = pauseAutonomyState(
+        { ...first.state, suspendedAt: 1_800, suspendedReason: "simulated suspension", noCandidateTicks: 1 },
+        2_000,
+      )
+      await run(writeAutonomyState(env.storage, env.work, pausedState))
+      let checks = 0
+      const shouldNotRun: CheckRunner = async () => {
+        checks += 1
+        return { exitCode: 1, output: "✗ unexpected: should not run", timedOut: false }
+      }
+      const paused = await env.replenish({ now: 2_100, runCheck: shouldNotRun })
+      expect(paused.status).toBe("paused")
+      expect(paused.created).toEqual([])
+      expect(checks).toBe(0)
+
+      // resume 清除 manualPaused 与自动挂起/计数，下一次可立即重新补货。
+      const stored = await run(readAutonomyState(env.storage, env.work))
+      expect(stored.manualPaused).toBe(true)
+      await run(writeAutonomyState(env.storage, env.work, resumeAutonomyState(stored)))
+      const resumedState = await run(readAutonomyState(env.storage, env.work))
+      expect(resumedState.manualPaused).toBeUndefined()
+      expect(resumedState.suspendedAt).toBeUndefined()
+      expect(resumedState.safeMode).toBeUndefined()
+      expect(resumedState.noCandidateTicks).toBe(0)
+      const resumed = await env.replenish({ now: 2_200, runCheck: passing })
+      expect(resumed.status).toBe("created_self")
     } finally {
       await env.cleanup()
     }
