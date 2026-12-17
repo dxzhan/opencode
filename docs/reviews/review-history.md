@@ -97,3 +97,12 @@
 
 - 设计已修订但尚未进行第二轮复评/实现；若进入实现前需确认：`WL-SCHED-OPENSPEC-INIT` 独立 change 的创建、官方 CLI 版本锁定策略、以及本仓 `.ai/gates/check-freshness.sh`/doc registry 登记结果。
 - 主要实现风险：SQLite 单写者热点、Location Dispatcher 跨进程唤醒延迟、held_session 上限/清理、OpenSpec CLI 版本变化、旧版数据迁移/导出器、`spawnSync` 异步化工作量。
+
+### 评审后用户增补需求（已并入设计，进入第二轮稿修订）
+
+- 思考档位按工作类型选择：planning/review→high 优先；确定性 execution→low/minimal/none/default；debug→default；预校验模型 variants、偏好链降级并记录 requested/resolved（设计 §5.4，新增 `WL-SCHED-EFFORT`）。
+- OpenSpec apply skill/命令必须经 `scheduler action=openspec_apply` 入队 workloop，主会话不直接实施；主会话 dispatcher 绑定 + deny-by-default guard + takeover（设计 §6.4/§7.3，新增 `WL-SCHED-OPENSPEC-APPLY`）。
+- 用户可感知进度：TUI 面板+全局状态指示+通知/摘要+待你处理聚合，禁止后台黑盒；默认异步返回句柄+按需 status/wait，周期摘要变化才发，SLO/用户指标（设计 §8.1/§10，新增 `WL-SCHED-OBSERVABILITY`）。
+- `~/.ai` 关键能力原生化 TS（旧脚本不参与主路径）、新部署无 `~/.ai` 自动初始化覆盖层、已有目录用 `.harness/manifest` 三向合并（缺失补齐/未改升级/用户改冲突保留询问）、tombstone、doctor 安全补齐、文件锁/备份/原子写、只读回退内嵌默认、`harness` 工具 `doctor/sync/status/resolve/restore`（设计 §10.5/§12.6，新增 `WL-SCHED-AI-INTERNALIZE`、`WL-SCHED-AI-SYNC`）。
+- 最高纪律二：所有功能推进必须含存量影响矩阵、兼容/迁移/回滚/灰度/观测/停机窗口与测试；feature flag + 自动备份后迁移 + 旧路径只读回退；至少保留一个发布周期与显式废弃计划（设计 §10.6/§12.7）。
+- 最高纪律三：自动处理优先、最小打扰；日常同步/迁移/清理/重试/恢复/标准降级自动处理不询问，仅 human 审批/needs_input/真实用户冲突/失败阻塞/健康事故等必要项进入 attention，无交互启动、通知去重、摘要被动可查、不静默失败（设计 §10.7/§12.8）。

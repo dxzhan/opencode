@@ -3,7 +3,9 @@
 - 状态：第二轮（已按 2026-12-17 多专家评审发现修订，待收敛复核）
 - 日期：2026-12-17
 - 范围：`packages/harness` 原生 workloop 调度内核（独立 `harness.db`，不新增官方数据库表/迁移）
-- 最高纪律：**能力固化优先于模型自律**。凡是能机械判定的约束，必须落到代码、事务、hook、门禁与测试，不依赖模型遵循 prompt。
+- 最高纪律（一）：**能力固化优先于模型自律**。凡是能机械判定的约束，必须落到代码、事务、hook、门禁与测试，不依赖模型遵循 prompt。
+- 最高纪律（二）：**存量影响评估与平滑演进优先**。所有功能推进必须先列出受影响存量对象（DB/KV/任务/审批/配置/API/TUI/插件/旧脚本/用户 `~/.ai`/OpenSpec change 等）、兼容/迁移/回滚/灰度/观测/停机窗口与验证测试；缺影响矩阵或兼容/回滚方案的设计/阶段不得进入实现或验收；升级必须 feature flag 控制、自动备份后迁移、旧路径只读可回退，至少保留一个发布周期并显式废弃计划；禁止静默破坏存量或覆盖用户数据。
+- 最高纪律（三）：**自动处理优先、最小打扰**。除非确有必要（人机闸门审批、用户修改文件的升级冲突、needs_input/需人工决策、失败/阻塞/不可逆/资源耗尽/安全拒绝），用户应无感：同步补齐、未改默认自动升级、备份/清理/裁剪、迁移、重试/恢复/续作/重派、标准档位降级、读入内嵌默认回退、doctor 安全补齐等全部由应用自动完成并留审计/事件，不弹交互、不阻塞启动、不发无行动价值通知；禁止每拍刷屏/重复提醒/启动交互问答；用户主动查看时通过 TUI/`status`/`doctor` 可完整审计。
 
 ## 0. 评审修订摘要（本轮采纳的共识）
 
@@ -66,6 +68,10 @@
 | 思考档位 | 按 Job 类型经 `scheduler.toml effort_profiles` 选 worker 模型 variant（见 §5.4）：planning/review→high 优先；execution→low/minimal/none/default；debug→default/medium/high；不支持按偏好链降级并记录 requested/resolved，strict 可配失败；主会话 apply/评审角色提供建议默认档 |
 | 进度感知 | 主会话异步入队+即时句柄+按需 `scheduler status/wait`；TUI `/workloop` 面板+全局状态指示；notify 分层（actionable 即时 attention / 变化才发合并摘要 / 全量事件审计）；活动期摘要默认 60s 且内容未变不重复发；不伪造百分比/ETA、不自动注入 LLM 上下文 |
 | 实施节奏 | 分阶段 DAG 任务，每阶段独立测试/部署/回滚；先完成评审收敛与本仓 OpenSpec 初始化前置 |
+| ~/.ai 内化边界 | 工作循环关键能力全部原生 TS 化（调度/autonomy/monitor/审批/通知/观测/review 编排/OpenSpec/verify-loop/ledger/event/card/handoff/closure/freshness/budget/refs/review-evolution/heartbeat 等）；agents/skills/rules 文本作为内置默认资产+~/.ai 覆盖层；~/.ai 缺失可运行 |
+| 默认树初始化 | 新部署无 ~/.ai 时初始化“仍需文件承载的覆盖层”（rules/agents/skills/memory 模板/用户可编辑配置）；已原生化的旧脚本/旧契约不再默认下发；旧部署残留标 legacy 只读兼容、不删除 |
+| ~/.ai 同步策略 | 清单基线三向合并：`~/.ai/.harness/manifest.json` 记默认基线/安装 hash/状态；缺失默认自动新增（additive）；本地未改过的默认自动升级；用户改过且默认变化→保留用户版+生成待确认项（不覆盖、不静默）；老部署无 manifest 安全接管：只补缺失、已有为本地基线；用户删除记录 tombstone 不自动复活，doctor 提示 restore |
+| 同步交互/健康 | 冲突通过 notify/scheduler attention + `harness` 工具 `doctor/sync/status/resolve/restore` 询问与处理；doctor 检查缺失目录/hash/manifest/格式/失效引用/legacy 标记/权限并安全补齐；写入前备份+锁+原子 rename；只读/初始化失败使用内嵌默认资产继续运行并显式警告 `E_AI_INIT_READONLY` |
 
 ## 3. 拓扑与组件职责
 
@@ -402,6 +408,67 @@ verifying --crash/lease expire/cancel--> failed/cancelled 或 stalled 后重试�
   - 摘要：活动且状态有变化时每 60s ±5s 至多 1 条；状态未变时 0 条；空闲 0 条；不注入上下文（session context 不含 digest 断言）；
   - 指标基线：每活跃小时通知条数（去重后）、每 change 人工介入次数、guard 拒绝/误伤数、apply→首次可见进度延迟、stale/可观测事故数；记录到测试/观测报告。
 
+## 10.5 `~/.ai` 内化、初始化与升级同步
+
+### 10.5.1 内化与覆盖层
+
+- **原生 TS 内核**：所有 workloop 运行时关键能力不得调用旧 `~/.ai/scripts/*.py|*.sh`；在 `packages/harness` 以 TS 模块实现并有单测：调度/autonomy/worker monitor/lease/heartbeat/approval/notify/observe/review 编排/记忆/文档查询/gates 相关（verify-loop/handoff/closure/ledger/event/card/long-run/freshness/budget/refs/review-evolution/mechanization/loop-heartbeat 等）。旧脚本仅作为旧项目/用户文件只读兼容，不再被原生主路径调用。
+- **内嵌默认资产**：rules/agents/skills/templates/playbooks 等文本资产打包进 `default-bundle`；普通注册/查询优先读 `~/.ai` 覆盖层，缺失/不可读时回退内嵌默认（只读），以便无 `~/.ai` 部署也能运行且不依赖旧脚本。
+- **新部署初始化**：`~/.ai` 不存在时插件启动（或 `harness sync/doctor`）自动创建仍需要的覆盖层目录/文件与 manifest；已被原生化且新部署不再需要的旧脚本/旧契约**不默认物化**，避免双真源；若文件系统只读/创建失败，记录 `E_AI_INIT_READONLY` 警告并继续使用内嵌默认，不阻塞内核。
+- **已有 ~/.ai**：作为用户覆盖层与个人记忆；现有合法自定义内容保留；旧版本残留的 legacy 脚本不自动删除、标 legacy 只读提示。
+
+### 10.5.2 三向合并与冲突/删除语义
+
+- **状态目录**：`~/.ai/.harness/manifest.json`（schema_version、bundle_version=发布包版本、entries：path→{kind, default_hash, installed_hash, base_hash?, state: synced|auto_updated|user_modified|tombstone|pending_conflict, mode, updated_at}）、`~/.ai/.harness/pending/*.json`（冲突 diff/旧默认/新默认/用户 hash）、`~/.ai/.harness/backups/<stamp>/`、`~/.ai/.harness/lock`（owner/pid/expires_at，跨进程互斥；TTL 过期可回收）、`.harness/stale-temp cleanup`。
+- **安全接管（无 manifest 的老部署）**：首次扫描已有文件：内容==当前默认则记 synced；不同则保留为用户版并记 user_modified baseline（不覆盖、不误报冲突）；缺失默认文件自动补齐；生成初始 manifest/报告；不删除任何已有文件。
+- **有 manifest 的升级**：
+  1. 新默认路径且本地缺失、非 tombstone → 自动新增（默认增强）并记 synced/auto_added，写事件/摘要；
+  2. 本地 hash == manifest.installed_hash（未被用户改过）且新默认 hash 变化 → 先备份再原子更新并更新 manifest；
+  3. 用户修改过（本地 hash != installed_hash）且新默认变化 → 保留用户文件，生成 `pending_conflict` + diff 文件 + 通知/待你处理，不自动覆盖；用户经 `harness action=resolve decision=accept-default|keep-user|apply-diff`（绑定 human 权限/worker 拒绝）处理，前后备份/事件；
+  4. 用户修改过但默认未变 → 保留不动；
+  5. 本地文件不存在且 manifest 曾安装默认 → 记录 `tombstone`（用户有意删除），后续同步不自动复活；`harness action=restore path` 可显式恢复，doctor 提示可恢复项；
+  6. 新版本不再包含某默认文件（contract/废弃）→ 不自动删除用户已有文件，只标 legacy/deprecated 并在报告中提示；fresh init 不下发。
+- **事务/回滚/并发**：所有写操作在 `.harness/lock` 文件锁下：计算计划 → 备份受影响文件（保留策略默认 10 份/30 天，自清理过期）→ temp 文件写入+rename → 原子更新 manifest/pending → 释放；失败回滚已改文件并保留原 manifest/备份；重复启动幂等（无变化不写盘）。多 Location/多进程同时启动由文件锁串行，后到者重读 manifest 并做幂等无操作；崩溃遗留锁按 TTL/内容回收。
+- **doctor 健康检查/安全补齐**：manifest JSON/版本/hash 一致性、缺失目录、损坏 JSON/YAML frontmatter、失效引用、遗留 legacy/pending 状态、权限/只读；sync 可安全修复缺失目录/manifest 重建/清理过期 backups/temp/lock，不自动改用户正文；不可判定/冲突项保留并报告 `E_AI_*`（含 `E_AI_INIT_READONLY|E_AI_CONFLICT|E_AI_MANIFEST_CORRUPT|E_AI_LOCK_TIMEOUT` 等封闭错误码）。
+
+### 10.5.3 用户入口
+
+- 新增 `harness` 工具（及 CLI/命令等价）：`status`（版本/manifest/pending/tombstone/只读状态/摘要）、`doctor`（只读检查+计划+report）、`sync`（`dry_run` 可选；执行安全新增/未改默认更新/备份/manifest；返回 added/updated/conflicts/pending 清单）、`resolve`（逐项接受默认/保留用户/应用 diff，human 权限）、`restore`（恢复 tombstone 默认项）。
+- 自动同步结果通过 notify 摘要/attention 呈现（新增默认/升级数量、冲突待处理、只读警告）；绝不静默改用户文件；`harness` 工具权限矩阵：worker 仅可 `status/doctor` 只读，`sync/resolve/restore` 仅 human/主会话（可按审批策略）。
+
+## 10.6 存量影响与平滑演进（最高纪律二的执行规范）
+
+- **每个 change/阶段必填「存量影响矩阵」**（评审前/实现前必须存在，缺项评审拒绝、阶段门禁失败）：
+  1. 受影响存量对象：`harness.db`（schema/KV/任务/审批/通知/lease/心跳）、旧 `~/.ai` 文件/脚本/配置、旧插件与旧 tick、既有会话/worker、OpenSpec changes/specs、API/RPC/TUI 投影、环境变量/配置文件、运行中任务与证据；
+  2. 兼容策略：读取兼容（旧数据/旧字段/旧解码/旧配置版本）、写入策略（扩展-收缩/双读/只读兼容/不双写）、默认值变更与影响；
+  3. 迁移步骤：停机/排空（drain/quiesce）、备份校验、幂等迁移、迁移报告、失败回滚/降级/导出器、旧版本能否打开及数据丢失窗口；
+  4. 灰度/上线：feature flag（release 默认关/本地开发可开，按仓库 flag 规则）、新旧引擎互斥、双跑禁止或如何防止、回滚开关；
+  5. 观测与告警：迁移/兼容失败错误码、pending/legacy 状态、用户感知通知与 doctor 检查；
+  6. 验证测试：旧数据/旧配置/旧 API/TUI fixture、迁移中断/重入、回滚演练、双跑互斥、兼容窗口到期清理测试。
+- **兼容与废弃窗口**：旧任务/旧 KV/旧 `~/.ai` 脚本/旧 API 字段/旧 TUI 投影至少保留一个 minor 发布周期只读/兼容；在 README/合同/changelog 写显式废弃计划与迁移出口（导出器/命令/错误提示）；到期后以独立 change 清理并保留导出器，不得在同一次改动静默删除/覆盖。
+- **默认上线方式**：新调度引擎/OpenSpec/同步等大改动均由 feature flag 控制（仓库 flag 规则：release 默认关闭、本地 dev 可开；opt-in 除外）；启用流程先 drain/quiesce + premigrate 校验备份 + 自动迁移/报告，旧路径只读保留可回退；任何阶段失败保持旧路径可用或显式阻断，不部分切换。
+- **变更评审门禁**：设计/OpenSpec proposal 必须有上述矩阵章节；实现阶段验收必须含旧 fixture/迁移/回滚/双跑/flag 测试；没有影响矩阵/兼容方案/回滚测试的阶段不得标 done。
+
+## 10.7 自动处理优先与最小打扰（最高纪律三的执行规范）
+
+- **默认自动处理（不询问用户）**：
+  - `~/.ai`：新部署初始化、缺失默认文件补齐、本地未改默认自动升级、manifest 重建、过期备份/temp/lock 清理、doctor 安全补齐、只读失败回退内嵌默认+状态标记；
+  - 调度：标准优先级/老化降级、配额正常等待、失败退避重试、worker 探活/续作/重派、lease 接管、恢复对账、归档闭包 gate 通过后的自动归档、标准 effort 档位降级、观测投影/摘要生成；
+  - 迁移/备份/清理/裁剪：备份校验、自动幂等迁移、回滚准备、VACUUM、事件保留裁剪；失败时保持旧路径可用并记录状态，不弹窗打断。
+- **仅必要才打扰用户（attention 封闭集）**：
+  1. 人机闸门审批（`approval` 待批/将过期/被拒/过期）；
+  2. `needs_input`（worker 结构化问题/规划需确认/项级无法自动验收）；
+  3. 用户修改过的 `~/.ai` 文件与新默认发生真实冲突（保留用户版，生成 pending diff，由用户决定是否接受默认/保留/应用 diff；不阻塞启动）；
+  4. `blocked/failed` 重试耗尽、`approval_denied`、`archive_failed`、guard/permission 拒绝、held 配额超限等需人工决策；
+  5. 引擎显式 paused/drain 完成、心跳 stale/租约异常等需要介入的健康事故；
+  6. 用户显式发起的 `wait` 超时/验收结果需要确认。
+- **不打扰的边界**：
+  - 无交互启动（服务/插件/TUI 启动不 prompt）；`harness sync` 先自动执行安全计划，只有冲突/失败生成 pending/attention，不在启动时要求回答；
+  - 同因提醒去重（相同 key/状态未变不重复发；`notification_coalesce_ms=5000` 合并；冷却/已确认不刷）；所有日常成功/进度只进 TUI/notify feed/事件（被动可查），默认不推送打断；
+  - 60s 进度摘要在活动且内容变化时只写 TUI/notify feed 的普通条目（不占 attention、不默认强推）；push 仅用于 attention 类（若用户显式开启进度 push 才推送摘要）；
+  - 用户无感知时数据仍完整：TUI 状态指示/`scheduler status`/`harness status/doctor` 可随时查看真实状态、pending 冲突、迁移报告、备份与事件；不把“无打扰”做成“黑盒/静默失败”。
+- **验收**：模拟日常同步/迁移/重试/清理/正常恢复/标准 effort 降级全程 0 用户 prompt、0 attention 通知、启动不阻塞；只有注入 approval/needs_input/真实冲突/失败耗尽/健康事故才产生 attention；相同异常重复 tick 通知数不增长；所有自动动作有事件/报告可审计；失败或只读降级绝不静默吞错（写入 warning/error 状态与 doctor 可见）。
+
 ## 11. 非目标与剩余风险
 
 - 不做多主机分布式 SQLite/网络文件系统队列；首版单机本地 `harness.db`（与独立库定位一致）。
@@ -441,6 +508,27 @@ verifying --crash/lease expire/cancel--> failed/cancelled 或 stalled 后重试�
 - 故障注入：长任务/停滞/heartbeat stale/重试耗尽/审批挂起/needs_input/guard 拒绝/archive_failed/引擎 paused 必须在规定时限内出现在 notify/TUI/待你处理（SLA 见 §10）；断言 session context 无 digest 注入；push 失败不标成功；摘要时钟注入测试（59.9s/60s、无变化 0 条、空闲 0 条）。
 - 指标基线：每活跃小时通知上限（去重后默认 ≤ 状态变化数 + 10，具体阈值写入测试可调）；apply→首次可见进度 ≤2s（同进程）/≤reconcile 周期（跨进程）；guard 误伤样本（允许工具全部放行）为 0；E2E mock provider 覆盖慢/卡/崩溃/审批/回答/恢复 + 双 Location 跨项目派发/通知/TUI 投影。
 
+### 12.6 `~/.ai` 内化/同步验收
+
+- 新部署无 `~/.ai`：初始化仅物化覆盖层（不含旧脚本），manifest/目录/文件 hash 正确；`~/.ai` 不存在且目录只读：进程继续运行、使用内嵌默认、输出 `E_AI_INIT_READONLY` 警告/通知，不崩溃。
+- 老部署无 manifest：已有相同默认记 synced、不同文件保持用户版且不误报冲突、缺失默认补齐；重复启动 0 写入（幂等）。
+- 有 manifest 升级：缺失自动补；未改默认自动更新（备份可回滚）；用户修改+默认变化保留用户并生成 pending_conflict/diff/通知且不覆盖；resolve 三选项状态/manifest 正确；tombstone 不复活，restore 恢复；废弃默认不自动删用户文件且 fresh init 不下发。
+- 并发/故障：两个子进程并发 sync 恰好一个执行、其余幂等无破坏；写 temp 中崩溃/中断后重启恢复并清理过期 temp；损坏 manifest 可检测/备份重建；备份保留/清理策略断言。
+- doctor 报告覆盖缺失目录/坏 JSON/YAML/失效引用/legacy/pending/权限并给出封闭错误码；安全补齐不改用户正文。
+- 内化约束：workloop 原生路径不执行 `~/.ai/scripts/loop-tick.py`、`verify-loop.sh` 等旧脚本（通过调用拦截/静态扫描断言），旧脚本仅只读兼容。
+
+### 12.7 存量影响与平滑演进验收（最高纪律二）
+
+- 每个阶段/change 交付物包含「存量影响矩阵」并经过检查（缺矩阵/兼容/滚动/回滚/测试任一项 → 门禁失败）；字段包括受影响对象、兼容策略、迁移/回滚、flag 灰度、观测、旧 fixture 测试。
+- 必测：旧 schema/KV/配置解压兼容、旧任务/审批/通知/TUI/API 读路径、旧 `~/.ai` 缺失/改过/老部署；迁移中断重入与备份回滚；导出器降级后旧 reader 可读；新旧 tick/引擎双跑互斥；feature flag 关闭路径、开启迁移、失败自动阻断/回退；兼容窗口/废弃提示与到期清理独立 change 记录。
+- 文档：changelog/README/合同写明废弃窗口与迁移命令；界面/通知显示 legacy/pending/迁移报告，不静默；无数据静默丢失。
+
+### 12.8 最小打扰/自动处理验收
+
+- 日常场景（新/老 `~/.ai` 同步、未改默认升级、迁移/备份/清理、失败退避重试、worker 续作/重派、恢复对账、标准 effort 降级、tick 心跳）全程：0 交互 prompt、0 attention 通知、启动不阻塞、无重复提醒；事件/状态/TUI 可审计。
+- 仅封闭 attention 集触发打扰；同一事件多拍重复 tick 不重复通知（去重窗口/状态不变不重发）；进度摘要默认只写被动 feed/TUI，除非用户显式开启 push。
+- 失败/不可判定/只读/冲突不静默：生成明确状态/错误码/doctor 报告/pending；不覆盖用户文件；降级仍运行但可查。
+
 ### 12.5 测试组合裁剪与阶段门禁
 
 - 完整状态迁移矩阵 + 控制动作×活跃状态成对组合（pairwise 工具生成/固定 seed 矩阵）；排序/老化/公平属性测试（注入时钟+固定种子）；OpenSpec 变更类型/模式矩阵（change mode vs task mode、feature/refactor/contract/bug/ops/unknown）；Driver=fake（所有内核/恢复测试）与 SessionDriver（E2E 少量）分离。
@@ -455,18 +543,20 @@ verifying --crash/lease expire/cancel--> failed/cancelled 或 stalled 后重试�
 
 前置独立 change：**WL-SCHED-OPENSPEC-INIT**（本仓初始化 OpenSpec 根，列出写入/覆盖文件/门禁/双视图关系后再执行，不捆绑调度内核）。
 
-1. **WL-SCHED-SCHEMA**：`scheduler.toml` 默认模板/严格校验/参数表冻结、v3 规范化表与约束/部分唯一索引、HarnessRepository 单事务、v2→v3 映射/迁移/备份/跳过报告/v3→v2 导出器/旧 key prune 保护、迁移测试。
-2. **WL-SCHED-RUNTIME-ISOLATION**：Verifier/pipeline 异步隔离子进程+心跳续租、调度事件循环无同步阻塞测试、长阶段注入验证（CORE 硬前置）。
-3. **WL-SCHED-CORE**：全局 Leader 租约/选举/fencing、Location Dispatcher 协议/双 Location 测试、事件驱动 wakeup+周期对账、ready/队列、老化/项目轮转/头阻塞、全局/项目/Driver running+held 配额、原子派发/dispatch_token、完整 Job 状态机与恢复、Task 投影真值表、事件审计、崩溃/多进程/并发反向测试。
-4. **WL-SCHED-DRIVER**：WorkerDriver 接口 + SessionDriver（实例登记、dispatch/probe/resume/cancel/heartbeat、metadata token、worker guard/验证）、fake driver 矩阵、session 对账/孤儿恢复测试。
-5. **WL-SCHED-VERIFIER**：Verifier 接口 + pipeline 异步 Verifier、verdict/evidence/unknown 上限、证据哈希/路径校验、fake driver 不直接 succeeded 负样本测试。
-6. **WL-SCHED-APPROVAL**：HarnessRepository 事务化审批+Job waiting_approval/批准→resuming/拒绝过期、held_session 配额/会话保留/清理、approval jobId 兼容、并发竞争/续作幂等测试；**needs_input** 状态/answer/超时/权限。
-7. **WL-SCHED-OPENSPEC**：原生 TS 适配流程 + 官方 CLI JSON oracle/合同测试/版本锁定、change/checkpoint/outbox/CAS/文件锁、路径边界/显式不变量例外、planning Job/项级验收/自动归档闭包 gate/archive_failed/journal、OpenSpec 测试矩阵。
-8. **WL-SCHED-OPENSPEC-APPLY**：`scheduler openspec_apply/status/archive/answer/takeover` 桥接、OpenSpec apply skill/命令改入队、默认异步+可选 wait、主会话 dispatcher 绑定/子会话继承/deny-by-default shell guard/DB 重启恢复、scope/同会话续作、幂等/已归档拒绝、反向样本。
-9. **WL-SCHED-EFFORT**：effort_profiles 配置/schema、Job kind→profile 解析、Model.Info variants 校验/降级链/strict 失败、model#variant 落盘与重派重解析、主会话/评审建议默认档、requested/resolved 观测与测试。
-10. **WL-SCHED-CONTROL**：权限矩阵/控制面工具动作、pause/resume/drain/project pause、job/task cancel/retry/promote、takeover/pause 解锁、术语/动词收敛、事件审计/并发测试。
-11. **WL-SCHED-OBSERVABILITY**：scheduler status/wait 真实摘要、待你处理聚合、三级通知/去重合并、活动期变化才发 60s 摘要、TUI 面板扩展+全局状态指示、SLO/时钟注入/不注入上下文断言测试。
-12. **WL-SCHED-API-TUI**：RPC/projection schema 演进、TUI workloop-data/视图、`scheduler`/`workloop` 工具契约测试、默认资产/合同同步/文档登记。
-13. **WL-SCHED-E2E**：隔离 HOME + mock provider 全链路（双 Location 跨项目、派发/验证/审批/needs_input/取消/崩溃重入/迁移/回滚导出/配额/公平性/OpenSpec apply/planning/checkpoint outbox/归档/档位/可观测 SLO），每阶段证据与反向样本汇总。
+1. **WL-SCHED-AI-INTERNALIZE**：把工作循环关键 `~/.ai` 能力原生化 TS（verify-loop/handoff/closure/ledger/event/card/long-run/gates 相关等；旧 Python/shell 不参与主路径）、内嵌默认资产只读回退、新部署默认树不再物化旧脚本、兼容旧残留 legacy、测试调用拦截/静态断言。
+2. **WL-SCHED-AI-SYNC**：`~/.ai/.harness` manifest/备份/锁/pending、新部署初始化、老部署安全接管、缺失自动补/未改自动升/用户改冲突保留询问、tombstone/restore、doctor 检查+安全补齐、只读失败回退内嵌默认+警告、`harness` 工具 doctor/sync/status/resolve/restore、多进程并发/崩溃恢复/幂等测试。
+3. **WL-SCHED-SCHEMA**：`scheduler.toml` 默认模板/严格校验/参数表冻结、v3 规范化表与约束/部分唯一索引、HarnessRepository 单事务、v2→v3 映射/迁移/备份/跳过报告/v3→v2 导出器/旧 key prune 保护、迁移测试。
+4. **WL-SCHED-RUNTIME-ISOLATION**：Verifier/pipeline 异步隔离子进程+心跳续租、调度事件循环无同步阻塞测试、长阶段注入验证（CORE 硬前置）。
+5. **WL-SCHED-CORE**：全局 Leader 租约/选举/fencing、Location Dispatcher 协议/双 Location 测试、事件驱动 wakeup+周期对账、ready/队列、老化/项目轮转/头阻塞、全局/项目/Driver running+held 配额、原子派发/dispatch_token、完整 Job 状态机与恢复、Task 投影真值表、事件审计、崩溃/多进程/并发反向测试。
+6. **WL-SCHED-DRIVER**：WorkerDriver 接口 + SessionDriver（实例登记、dispatch/probe/resume/cancel/heartbeat、metadata token、worker guard/验证）、fake driver 矩阵、session 对账/孤儿恢复测试。
+7. **WL-SCHED-VERIFIER**：Verifier 接口 + pipeline 异步 Verifier、verdict/evidence/unknown 上限、证据哈希/路径校验、fake driver 不直接 succeeded 负样本测试。
+8. **WL-SCHED-APPROVAL**：HarnessRepository 事务化审批+Job waiting_approval/批准→resuming/拒绝过期、held_session 配额/会话保留/清理、approval jobId 兼容、并发竞争/续作幂等测试；**needs_input** 状态/answer/超时/权限。
+9. **WL-SCHED-OPENSPEC**：原生 TS 适配流程 + 官方 CLI JSON oracle/合同测试/版本锁定、change/checkpoint/outbox/CAS/文件锁、路径边界/显式不变量例外、planning Job/项级验收/自动归档闭包 gate/archive_failed/journal、OpenSpec 测试矩阵。
+10. **WL-SCHED-OPENSPEC-APPLY**：`scheduler openspec_apply/status/archive/answer/takeover` 桥接、OpenSpec apply skill/命令改入队、默认异步+可选 wait、主会话 dispatcher 绑定/子会话继承/deny-by-default shell guard/DB 重启恢复、scope/同会话续作、幂等/已归档拒绝、反向样本。
+11. **WL-SCHED-EFFORT**：effort_profiles 配置/schema、Job kind→profile 解析、Model.Info variants 校验/降级链/strict 失败、model#variant 落盘与重派重解析、主会话/评审建议默认档、requested/resolved 观测与测试。
+12. **WL-SCHED-CONTROL**：权限矩阵/控制面工具动作、pause/resume/drain/project pause、job/task cancel/retry/promote、takeover/pause 解锁、术语/动词收敛、事件审计/并发测试。
+13. **WL-SCHED-OBSERVABILITY**：scheduler status/wait 真实摘要、待你处理聚合、三级通知/去重合并、活动期变化才发 60s 摘要、TUI 面板扩展+全局状态指示、SLO/时钟注入/不注入上下文断言测试。
+14. **WL-SCHED-API-TUI**：RPC/projection schema 演进、TUI workloop-data/视图、`scheduler`/`workloop`/`harness` 工具契约测试、默认资产/合同同步/文档登记。
+15. **WL-SCHED-E2E**：隔离 HOME + mock provider 全链路（双 Location 跨项目、派发/验证/审批/needs_input/取消/崩溃重入/迁移/回滚导出/配额/公平性/OpenSpec apply/planning/checkpoint outbox/归档/档位/可观测 SLO/~/.ai 初始化与升级冲突/tombstone/只读回退），每阶段证据与反向样本汇总。
 
-依赖：OPENSPEC-INIT 独立前置；SCHEMA → RUNTIME-ISOLATION → CORE → DRIVER/VERIFIER/APPROVAL（按 DAG 顺序）→ OPENSPEC → OPENSPEC-APPLY/EFFORT → CONTROL → OBSERVABILITY → API-TUI → E2E；每阶段独立可部署/回滚，feature flag 控制新引擎启用并禁止旧 tick 同时运行。
+依赖：OPENSPEC-INIT 独立前置；AI-INTERNALIZE → AI-SYNC → SCHEMA → RUNTIME-ISOLATION → CORE → DRIVER/VERIFIER/APPROVAL（按 DAG 顺序）→ OPENSPEC → OPENSPEC-APPLY/EFFORT → CONTROL → OBSERVABILITY → API-TUI → E2E；每阶段独立可部署/回滚，feature flag 控制新引擎启用并禁止旧 tick 同时运行。
