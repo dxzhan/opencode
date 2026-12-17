@@ -71,7 +71,7 @@ const isReady = (task: Task, byCode: ReadonlyMap<string, Task>, now: number): bo
 }
 
 /**
- * Read-only observation projection over native KV state. Every derived field
+ * Read-only observation projection over harness.db state. Every derived field
  * points back to a stored task/approval/notification; missing facts stay absent
  * instead of being guessed.
  */

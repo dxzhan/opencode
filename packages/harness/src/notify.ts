@@ -40,7 +40,7 @@ export interface ListNotificationOptions {
 
 const prefixFor = (directory: string) => `harness/notify/${encodeURIComponent(directory)}/entry/`
 
-/** Native notification feed: per-project KV records, no self-built project library. */
+/** Native notification feed: per-project records in harness.db, no self-built project library. */
 export function createNotificationStore(storage: StorageDomain, directory: string) {
   const prefix = prefixFor(directory)
 

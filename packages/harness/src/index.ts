@@ -1,6 +1,7 @@
 export * as HarnessPlugin from "./plugin.js"
 export * as HarnessApproval from "./approval.js"
 export * as HarnessBootstrap from "./bootstrap.js"
+export * as HarnessDb from "./db.js"
 export * as HarnessDocs from "./docs.js"
 export * as HarnessMemory from "./memory.js"
 export * as HarnessNotify from "./notify.js"

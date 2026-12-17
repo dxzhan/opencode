@@ -119,7 +119,7 @@ const matchesScope = (approval: Approval, scope: ApprovalScope): boolean => {
   return true
 }
 
-/** Approval records live per project in OpenCode KV storage; no project database is created. */
+/** Approval records live per project in harness.db; no project database is created. */
 export function createApprovalStore(storage: StorageDomain, directory: string) {
   const prefix = prefixFor(directory)
 

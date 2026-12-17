@@ -1,0 +1,415 @@
+import { describe, expect, test } from "bun:test"
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { StorageDomain } from "@opencode/plugin/effect/storage"
+import { Effect, Schema, Semaphore } from "effect"
+import { memoryLayout } from "../src/memory.js"
+import {
+  autonomyConfigPath,
+  initialAutonomyState,
+  loadAutonomyConfig,
+  nextSelfDraft,
+  parseAutonomyConfig,
+  planCheckDrafts,
+  readAutonomyState,
+  replenishAutonomy,
+  runShellCheck,
+  parseCheckFailures,
+  writeAutonomyState,
+  type AutonomyConfig,
+  type CheckRunner,
+} from "../src/workloop/autonomy.js"
+import { createWorkloopStore } from "../src/workloop/store.js"
+
+const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect)
+
+function memoryStorage() {
+  const map = new Map<string, Schema.Json>()
+  const storage: StorageDomain = {
+    get: (key) => Effect.sync(() => map.get(key)),
+    set: (key, value) => Effect.sync(() => void map.set(key, value)),
+    remove: (key) => Effect.sync(() => void map.delete(key)),
+    scan: (options) =>
+      Effect.sync(() => {
+        const entries = [...map.entries()]
+          .filter(([key]) => key.startsWith(options.prefix) && (options.after === undefined || key > options.after))
+          .sort(([a], [b]) => a.localeCompare(b))
+          .slice(0, options.limit ?? 100)
+          .map(([key, value]) => ({ key, value }))
+        return { entries }
+      }),
+  }
+  return { map, storage }
+}
+
+const baseConfig = (overrides: Partial<AutonomyConfig> = {}): AutonomyConfig => ({
+  schemaVersion: 1,
+  status: "active",
+  taskCodePrefix: "WL",
+  selfImprove: true,
+  focusCycle: ["correctness", "performance"],
+  focusCooldownMs: 0,
+  dailyTaskLimit: 10,
+  checkCommand: "true",
+  checkTimeoutMs: 10_000,
+  checkIntervalMs: 60_000,
+  noCandidateLimit: 2,
+  humanStop: ["destructive", "push", "contract", "money", "compliance"],
+  ...overrides,
+})
+
+function configSource(overrides: Record<string, string> = {}): string {
+  const entries: Record<string, string> = {
+    schema_version: "1",
+    status: '"active"',
+    task_code_prefix: '"WL"',
+    self_improve: "true",
+    focus_cycle: '["correctness", "performance"]',
+    focus_cooldown_ms: "0",
+    daily_task_limit: "10",
+    check_command: '"true"',
+    check_timeout_ms: "10000",
+    check_interval_ms: "60000",
+    no_candidate_limit: "2",
+    human_stop: '["destructive", "push", "contract", "money", "compliance"]',
+    ...overrides,
+  }
+  return Object.entries(entries)
+    .filter(([, value]) => value !== "__omit__")
+    .map(([key, value]) => `${key} = ${value}`)
+    .join("\n")
+}
+
+async function withProject(fn: (paths: { project: string; data: string }) => Promise<void>) {
+  const root = await mkdtemp(join(tmpdir(), "opencode-autonomy-"))
+  const project = join(root, "project")
+  await mkdir(project, { recursive: true })
+  try {
+    await fn({ project, data: join(root, "data") })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+async function writeAnchor(data: string, project: string, source: string) {
+  const path = join(memoryLayout(data, project).projectHarness, "loop-project.toml")
+  await mkdir(join(path, ".."), { recursive: true })
+  await writeFile(path, source, "utf8")
+  return path
+}
+
+describe("native autonomy anchor parsing", () => {
+  test("parses strict anchor and rejects unknown, duplicate, missing and inmutable removals", () => {
+    const config = parseAutonomyConfig(
+      `${configSource()}\nworker_agent = "build"\nworker_model = "anthropic/claude"\n`,
+    )
+    expect(config).toMatchObject({
+      schemaVersion: 1,
+      status: "active",
+      selfImprove: true,
+      focusCycle: ["correctness", "performance"],
+      workerAgent: "build",
+      workerModel: "anthropic/claude",
+    })
+    expect(() => parseAutonomyConfig(`${configSource()}\nunknown = 1`)).toThrow(/未知键 unknown/)
+    expect(() => parseAutonomyConfig(`${configSource()}\nschema_version = 1`)).toThrow(/重复键/)
+    expect(() => parseAutonomyConfig(configSource({ status: "__omit__" }))).toThrow(/缺必填项：status/)
+    expect(() => parseAutonomyConfig(`${configSource()}\n[stage]\n`)).toThrow(/不支持分段配置/)
+    expect(() => parseAutonomyConfig(configSource({ schema_version: "2" }))).toThrow(/schema_version=2/)
+    expect(() => parseAutonomyConfig(configSource({ human_stop: '["push"]' }))).toThrow(/human_stop 不得删除默认项/)
+    expect(() => parseAutonomyConfig(configSource({ focus_cycle: "[]" }))).toThrow(/focus_cycle 不能为空/)
+    expect(() => parseAutonomyConfig(configSource({ status: '"running"' }))).toThrow(/status 只能是/)
+  })
+
+  test("prefers the global project memory anchor and falls back to legacy project .ai read-only", async () => {
+    await withProject(async ({ project, data }) => {
+      const legacyPath = join(project, ".ai", "loop-project.toml")
+      await mkdir(join(project, ".ai"), { recursive: true })
+      await writeFile(legacyPath, configSource({ status: '"paused"' }), "utf8")
+      expect(autonomyConfigPath(project, data)).toBe(legacyPath)
+      expect(loadAutonomyConfig(project, data)?.status).toBe("paused")
+
+      const globalPath = await writeAnchor(data, project, configSource({ status: '"active"' }))
+      expect(autonomyConfigPath(project, data)).toBe(globalPath)
+      expect(loadAutonomyConfig(project, data)?.status).toBe("active")
+    })
+  })
+})
+
+describe("native autonomy candidate planning", () => {
+  test("parses check failures and deduplicates repair / regression tasks", () => {
+    expect(
+      parseCheckFailures("ok\n✗ packages/harness:test\n❌ lint:fail\n"),
+    ).toEqual([
+      { name: "packages/harness:test", detail: "✗ packages/harness:test" },
+      { name: "lint:fail", detail: "❌ lint:fail" },
+    ])
+    expect(parseCheckFailures("some command\nfailed hard\n")[0]).toMatchObject({
+      name: "check",
+      detail: "some command | failed hard",
+    })
+
+    const config = baseConfig()
+    const failing = { exitCode: 1, output: "✗ typecheck: fail", timedOut: false }
+    const first = planCheckDrafts(config, [], failing, { directory: "/project", now: 1_000 })
+    expect(first).toHaveLength(1)
+    expect(first[0]).toMatchObject({
+      code: "WL-GATE-TYPECHECK",
+      origin: "workloop:check:typecheck",
+      priority: 95,
+      dependsOn: [],
+    })
+    expect(first[0]!.brief).toContain("human_stop: destructive/push/contract/money/compliance")
+
+    const pending = [
+      {
+        id: "t1",
+        code: "WL-GATE-TYPECHECK",
+        title: "pending",
+        brief: "x",
+        origin: "workloop:check:typecheck",
+        directory: "/project",
+        status: "pending" as const,
+        priority: 95,
+        dependsOn: [],
+        attempts: 0,
+        maxAttempts: 2,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ]
+    expect(planCheckDrafts(config, pending, failing, { directory: "/project", now: 2_000 })).toEqual([])
+
+    const done = pending.map((task) => ({ ...task, status: "done" as const }))
+    const regression = planCheckDrafts(config, done, failing, { directory: "/project", now: 3_000 })
+    expect(regression[0]).toMatchObject({
+      code: "WL-GATE-TYPECHECK-R2",
+      title: "门禁回归修复：typecheck",
+    })
+
+    const timeout = planCheckDrafts(
+      config,
+      done,
+      { exitCode: 124, output: "", timedOut: true },
+      { directory: "/project", now: 4_000 },
+    )
+    expect(timeout[0]).toMatchObject({ code: "WL-GATE-CHECK-TIMEOUT", origin: "workloop:check:check-timeout" })
+    expect(planCheckDrafts(config, [], { exitCode: 0, output: "ok", timedOut: false }, { directory: "/p", now: 1 })).toEqual([])
+  })
+
+  test("schedules self-improvement focus by least count/oldest while honoring cooldown and daily limit", () => {
+    const config = baseConfig({ focusCooldownMs: 1_000, dailyTaskLimit: 3 })
+    const first = nextSelfDraft(config, [], { directory: "/project", now: 1_000 })
+    expect(first.kind).toBe("task")
+    if (first.kind !== "task") throw new Error("expected task")
+    expect(first.draft).toMatchObject({ code: "WL-SELF-CORRECTNESS", origin: "workloop:self:correctness" })
+
+    const task = (code: string, focus: string, createdAt: number) => ({
+      id: code,
+      code,
+      title: code,
+      brief: "x",
+      origin: `workloop:self:${focus}`,
+      directory: "/project",
+      status: "done" as const,
+      priority: 50,
+      dependsOn: [],
+      attempts: 1,
+      maxAttempts: 2,
+      createdAt,
+      updatedAt: createdAt,
+    })
+    const cooled = nextSelfDraft(config, [task("WL-SELF-CORRECTNESS", "correctness", 1_000)], {
+      directory: "/project",
+      now: 1_500,
+    })
+    expect(cooled.kind).toBe("task")
+    if (cooled.kind !== "task") throw new Error("expected task")
+    expect(cooled.focus).toBe("performance")
+
+    const stillCooling = nextSelfDraft(
+      config,
+      [task("A", "correctness", 1_000), task("B", "performance", 1_100)],
+      { directory: "/project", now: 1_500 },
+    )
+    expect(stillCooling).toEqual({ kind: "cooldown", nextAt: 2_000 })
+
+    const limited = nextSelfDraft(
+      baseConfig({ focusCooldownMs: 1_000, dailyTaskLimit: 2 }),
+      [task("A", "correctness", 50_000), task("B", "performance", 50_100)],
+      { directory: "/project", now: 50_200 },
+    )
+    expect(limited).toEqual({ kind: "rate_limited", count: 2 })
+    const atLimit = nextSelfDraft(
+      config,
+      [task("A", "correctness", 50_000), task("B", "performance", 50_001), task("C", "correctness", 50_002)],
+      { directory: "/project", now: 50_003 },
+    )
+    expect(atLimit).toEqual({ kind: "rate_limited", count: 3 })
+    expect(nextSelfDraft(baseConfig({ selfImprove: false }), [], { directory: "/p", now: 1 }).kind).toBe("disabled")
+  })
+})
+
+describe("native autonomy replenish loop", () => {
+  async function setup(anchor: string) {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    const project = await mkdtemp(join(tmpdir(), "opencode-autonomy-run-"))
+    const data = join(project, "data")
+    const work = join(project, "work")
+    await mkdir(work, { recursive: true })
+    const path = await writeAnchor(data, work, anchor)
+    const lock = Semaphore.makeUnsafe(1)
+    return {
+      storage,
+      store,
+      project,
+      work,
+      data,
+      path,
+      lock,
+      cleanup: () => rm(project, { recursive: true, force: true }),
+      replenish: (options: { now?: number; runCheck?: CheckRunner } = {}) =>
+        run(
+          replenishAutonomy({
+            storage,
+            store,
+            directory: work,
+            dataDirectory: data,
+            lock,
+            ...(options.now === undefined ? {} : { clock: () => options.now! }),
+            ...(options.runCheck === undefined ? {} : { runCheck: options.runCheck }),
+          }),
+        ),
+    }
+  }
+
+  test("repairs failing gates first and deduplicates same failure", async () => {
+    const env = await setup(configSource({ check_command: '"false"', self_improve: "true" }))
+    try {
+      let runs = 0
+      const failing: CheckRunner = async () => {
+        runs += 1
+        return { exitCode: 1, output: "✗ security-scan: bad input", timedOut: false }
+      }
+      const first = await env.replenish({ now: 1_000, runCheck: failing })
+      expect(first.status).toBe("created_check")
+      expect(first.created.map((task) => task.code)).toEqual(["WL-GATE-SECURITY-SCAN"])
+      expect(first.notices[0]?.taskCode).toBe("WL-GATE-SECURITY-SCAN")
+      expect(first.state).toMatchObject({ lastCheckAt: 1_000, lastCheckExit: 1, lastCheckFailures: ["security-scan"] })
+
+      const busy = await env.replenish({ now: 2_000, runCheck: failing })
+      expect(busy.status).toBe("busy")
+      expect(runs).toBe(1)
+      expect(await run(env.store.list())).toHaveLength(1)
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test("rotates self-improvement focuses when check passes and pool drains", async () => {
+    const env = await setup(
+      configSource({ check_command: '"true"', check_interval_ms: "60000", focus_cycle: '["correctness", "performance"]' }),
+    )
+    try {
+      let runs = 0
+      const passing: CheckRunner = async () => {
+        runs += 1
+        return { exitCode: 0, output: "ok", timedOut: false }
+      }
+      const first = await env.replenish({ now: 1_000, runCheck: passing })
+      expect(first.status).toBe("created_self")
+      expect(first.created[0]).toMatchObject({ code: "WL-SELF-CORRECTNESS", origin: "workloop:self:correctness" })
+      expect(first.state).toMatchObject({ lastCheckAt: 1_000, lastCheckExit: 0, lastAutoCode: "WL-SELF-CORRECTNESS" })
+      expect(runs).toBe(1)
+
+      const task = await run(env.store.byCode("WL-SELF-CORRECTNESS"))
+      await run(env.store.update(task, { status: "done", finishedAt: 1_500 }))
+      const second = await env.replenish({ now: 2_000, runCheck: passing })
+      expect(second.status).toBe("created_self")
+      expect(second.created[0]).toMatchObject({ code: "WL-SELF-PERFORMANCE", origin: "workloop:self:performance" })
+      expect(runs).toBe(1)
+
+      const secondTask = await run(env.store.byCode("WL-SELF-PERFORMANCE"))
+      await run(env.store.update(secondTask, { status: "done", finishedAt: 2_500 }))
+      const third = await env.replenish({ now: 61_000, runCheck: passing })
+      expect(third.status).toBe("created_self")
+      expect(third.created[0].code).toBe("WL-SELF-CORRECTNESS-R2")
+      expect(runs).toBe(2)
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test("suspends after consecutive empty ticks, notifies, and clears on config change", async () => {
+    const env = await setup(configSource({ self_improve: "false", no_candidate_limit: "2", check_command: '"none"' }))
+    try {
+      const first = await env.replenish({ now: 1_000 })
+      expect(first.status).toBe("no_candidates")
+      expect(first.state.noCandidateTicks).toBe(1)
+      const second = await env.replenish({ now: 2_000 })
+      expect(second.status).toBe("suspended")
+      expect(second.notices[0]).toMatchObject({ kind: "workloop.autonomy_suspended", level: "error" })
+      const third = await env.replenish({ now: 3_000 })
+      expect(third.status).toBe("suspended")
+      expect(third.notices).toEqual([])
+
+      await writeAnchor(env.data, env.work, configSource({ self_improve: "false", no_candidate_limit: "3", check_command: '"none"' }))
+      const refreshed = await env.replenish({ now: 4_000 })
+      expect(refreshed.status).toBe("no_candidates")
+      expect(refreshed.state.noCandidateTicks).toBe(1)
+      expect(refreshed.state.suspendedAt).toBeUndefined()
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test("paused/draft anchors never run checks and real shell checks enforce timeout", async () => {
+    const env = await setup(configSource({ status: '"draft"' }))
+    try {
+      let calls = 0
+      const runner: CheckRunner = async () => {
+        calls += 1
+        return { exitCode: 0, output: "", timedOut: false }
+      }
+      expect((await env.replenish({ now: 1_000, runCheck: runner })).status).toBe("draft")
+      expect(calls).toBe(0)
+      expect((await env.replenish({ now: 2_000, runCheck: runner })).status).toBe("draft")
+      expect(calls).toBe(0)
+    } finally {
+      await env.cleanup()
+    }
+
+    const started = Date.now()
+    const timeout = await runShellCheck("sleep 5", 50, process.cwd())
+    expect(timeout.timedOut).toBe(true)
+    expect(timeout.exitCode).toBe(124)
+    expect(Date.now() - started).toBeLessThan(4_000)
+
+    const ok = await runShellCheck('printf "hello"', 2_000, process.cwd())
+    expect(ok).toMatchObject({ exitCode: 0, output: "hello", timedOut: false })
+  })
+
+  test("rejects invalid anchor config instead of silently using defaults", async () => {
+    const env = await setup(configSource({ check_timeout_ms: "0" }))
+    try {
+      await expect(env.replenish({ now: 1_000 })).rejects.toThrow(/check_timeout_ms 必须是 >= 1/)
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test("tool reset state clears persisted suspension", async () => {
+    const env = await setup(configSource())
+    try {
+      const suspended = { ...initialAutonomyState(), noCandidateTicks: 2, suspendedAt: 100, suspendedReason: "x" }
+      await run(writeAutonomyState(env.storage, env.work, suspended))
+      expect(await run(readAutonomyState(env.storage, env.work))).toMatchObject({ suspendedReason: "x" })
+      await run(writeAutonomyState(env.storage, env.work, initialAutonomyState()))
+      expect(await run(readAutonomyState(env.storage, env.work))).toEqual(initialAutonomyState())
+    } finally {
+      await env.cleanup()
+    }
+  })
+})

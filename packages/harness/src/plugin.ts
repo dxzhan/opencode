@@ -15,6 +15,7 @@ import {
   detectGate as detectApprovalGate,
   type ApprovalScope,
 } from "./approval.js"
+import { maintainHarnessDb, openHarnessDbAt } from "./db.js"
 import { listHarnessDocs, readHarnessDoc } from "./docs.js"
 import {
   deleteProjectMemory,
@@ -29,6 +30,15 @@ import { createNotificationStore, Notification, NotificationLevel, type AddNotif
 import { collectObservation, renderObservationMarkdown } from "./observe.js"
 import { readHarnessAgents, readHarnessSkills } from "./registry.js"
 import { collectRoleConclusion, readReviewRoles, splitReviewTask } from "./review.js"
+import {
+  autonomyConfigPath,
+  autonomyStateKey,
+  initialAutonomyState,
+  loadAutonomyConfig,
+  readAutonomyState,
+  replenishAutonomy,
+  writeAutonomyState,
+} from "./workloop/autonomy.js"
 import { isLeaseExpired, leaseDeadline } from "./workloop/lease.js"
 import { resolveTaskModel, WORKLOOP_SESSION_SOURCE } from "./workloop/model-select.js"
 import { loadPipeline, runTaskStages } from "./workloop/pipeline.js"
@@ -36,13 +46,14 @@ import { Task, type StageEvidence } from "./workloop/model.js"
 import { projectSnapshot, projectTaskDetail } from "./workloop/projection.js"
 import { Definition } from "./workloop/api.js"
 import { decideFailureRetry } from "./workloop/retry.js"
+import { guardWorkloopToolCall } from "./workloop/guard.js"
 import { createWorkloopStore, type WorkloopStore } from "./workloop/store.js"
 
 const TICK = Duration.seconds(15)
 
-const Action = Schema.Literals(["add", "list", "show", "ready", "retry", "cancel", "status"])
+const Action = Schema.Literals(["add", "list", "show", "ready", "retry", "cancel", "status", "autonomy"])
 const Input = Schema.Struct({
-  action: Action.annotate({ description: "Workloop task action: add, list, show, ready, retry, cancel or status" }),
+  action: Action.annotate({ description: "Workloop action: add, list, show, ready, retry, cancel, status or autonomy" }),
   code: Schema.optionalKey(Schema.String).annotate({ description: "Task code (required for show/retry/cancel)" }),
   title: Schema.optionalKey(Schema.String),
   brief: Schema.optionalKey(Schema.String).annotate({ description: "What the worker should do; defaults to title" }),
@@ -54,11 +65,15 @@ const Input = Schema.Struct({
   maxAttempts: Schema.optionalKey(Schema.Finite).annotate({
     description: "Maximum automatic attempts before blocking; default 2",
   }),
+  reset: Schema.optionalKey(Schema.Boolean).annotate({
+    description: "For autonomy: clear runtime autonomy state (suspension and counters)",
+  }),
 })
 const Output = Schema.Struct({
   action: Schema.String,
   tasks: Schema.optionalKey(Schema.Array(Task)),
   task: Schema.optionalKey(Task),
+  autonomy: Schema.optionalKey(Schema.Json),
 })
 
 const MemoryInput = Schema.Struct({
@@ -318,10 +333,14 @@ export const Plugin = define({
         .pipe(Effect.orDie)
     }
 
-    const baseStore = createWorkloopStore(ctx.storage, directory)
-    const approvalStore = createApprovalStore(ctx.storage, directory)
-    const notificationStore = createNotificationStore(ctx.storage, directory)
+    const harnessDb = openHarnessDbAt(global.data)
+    yield* Effect.addFinalizer(() => Effect.sync(() => harnessDb.close()))
+    const storage = harnessDb.storage
+    const baseStore = createWorkloopStore(storage, directory)
+    const approvalStore = createApprovalStore(storage, directory)
+    const notificationStore = createNotificationStore(storage, directory)
     const lock = Semaphore.makeUnsafe(1)
+    const maintenance = { lastAt: 0, intervalMs: 60 * 60 * 1000 }
     const rpc = yield* ctx.rpc
       .register(Definition, {
         snapshot: () =>
@@ -419,6 +438,22 @@ export const Plugin = define({
 
     yield* ctx.tool.hook("execute.before", (event) =>
       Effect.gen(function* () {
+        const tasks = yield* baseStore.list()
+        const workerTask = tasks.find(
+          (task) => task.status === "running" && task.sessionID === String(event.sessionID),
+        )
+        if (workerTask !== undefined) {
+          const decision = guardWorkloopToolCall({
+            tool: event.tool,
+            input: event.input,
+            task: workerTask,
+          })
+          if (!decision.allowed) {
+            return yield* Effect.fail(
+              new ToolFailure({ message: `${decision.code}: ${decision.reason}` }),
+            )
+          }
+        }
         if (HARNESS_TOOLS.has(event.tool)) return
         const text = gateText(event.tool, event.input)
         const kind = detectApprovalGate(text)
@@ -561,6 +596,32 @@ export const Plugin = define({
                     output: { action: input.action, tasks },
                     content: JSON.stringify({ directory, total: tasks.length, counts }, null, 2),
                     metadata: { counts },
+                  }
+                }
+                case "autonomy": {
+                  const config = yield* run(
+                    Effect.try({
+                      try: () => loadAutonomyConfig(directory, global.data),
+                      catch: failure,
+                    }),
+                  )
+                  if (input.reset) {
+                    yield* run(writeAutonomyState(storage, directory, initialAutonomyState()))
+                  }
+                  const state = yield* run(readAutonomyState(storage, directory))
+                  const snapshot = JSON.parse(
+                    JSON.stringify({
+                      configured: config !== undefined,
+                      path: autonomyConfigPath(directory, global.data),
+                      stateKey: autonomyStateKey(directory),
+                      config: config ?? null,
+                      state,
+                    }),
+                  ) as Schema.Json
+                  return {
+                    output: { action: input.action, autonomy: snapshot },
+                    content: JSON.stringify(snapshot, null, 2),
+                    metadata: { configured: config !== undefined, reset: input.reset === true },
                   }
                 }
               }
@@ -931,7 +992,7 @@ export const Plugin = define({
         editor.add({
           name: "approval",
           description: [
-            "Native human-gate approvals stored per project in OpenCode KV storage (no custom project database).",
+            "Native human-gate approvals stored per project in harness.db (separate from the official database).",
             "Actions: policies lists gate kinds with default deny TTL; check classifies a command and passes on an approved record or creates/reuses a pending request;",
             "request creates a pending approval; list shows pending/decided records; decide approves/denies; expire applies the default action to expired requests.",
           ].join(" "),
@@ -1092,7 +1153,7 @@ export const Plugin = define({
         editor.add({
           name: "notify",
           description: [
-            "Native per-project notification feed stored in OpenCode KV storage, with best-effort push delivery when a session id is known.",
+            "Native per-project notification feed stored in harness.db, with best-effort push delivery when a session id is known.",
             "Actions: list (optionally unreadOnly/limit), ack (mark read by id), add (record a project notification with level/kind/title/body).",
           ].join(" "),
           input: NotifyInput,
@@ -1362,6 +1423,71 @@ export const Plugin = define({
           )
         }),
       ).pipe(Effect.catchCause((cause) => Effect.logWarning("harness workloop tick failed", { cause })))
+      const autonomy = yield* replenishAutonomy({
+        storage,
+        store,
+        directory,
+        dataDirectory: global.data,
+        lock,
+      }).pipe(
+        Effect.catchCause((cause) => {
+          return Effect.logWarning("harness autonomy replenish failed", { cause }).pipe(Effect.as(undefined))
+        }),
+      )
+      if (autonomy !== undefined && autonomy.notices.length > 0) {
+        yield* Effect.forEach(autonomy.notices, notifyBestEffort, { discard: true })
+      }
+      if (Date.now() - maintenance.lastAt >= maintenance.intervalMs) {
+        const report = yield* maintainHarnessDb({ db: harnessDb, storage, now: Date.now() }).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              maintenance.lastAt = Date.now()
+            }),
+          ),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("harness.db maintenance failed", { cause }).pipe(Effect.as(undefined)),
+          ),
+        )
+        if (report !== undefined) {
+          if (report.errors.length > 0) {
+            yield* Effect.logWarning("harness.db maintenance partial failure", { errors: report.errors })
+            yield* notifyBestEffort({
+              level: "warning",
+              kind: "harness.db.maintenance_failed",
+              title: "Harness DB maintenance failed",
+              body: report.errors.join("; "),
+            })
+          }
+          if (
+            report.backupPath !== undefined ||
+            report.pruned.total > 0 ||
+            report.cleanup.total > 0 ||
+            report.vacuumed
+          ) {
+            yield* Effect.logInfo("harness.db maintenance", {
+              backupPath: report.backupPath,
+              pruned: report.pruned,
+              cleanup: report.cleanup,
+              vacuumed: report.vacuumed,
+            })
+          }
+        }
+      }
+      const dbEvents = harnessDb.drainEvents()
+      for (const event of dbEvents) {
+        const body = `${event.message}${event.path === undefined ? "" : `（${event.path}）`}`
+        if (event.level === "info") {
+          yield* Effect.logInfo("harness.db event", { kind: event.kind, message: event.message })
+          continue
+        }
+        yield* Effect.logWarning("harness.db event", { kind: event.kind, message: event.message })
+        yield* notifyBestEffort({
+          level: event.level === "warning" ? "warning" : "error",
+          kind: event.kind,
+          title: `Harness DB: ${event.kind}`,
+          body,
+        })
+      }
     })
 
     yield* ctx.event
