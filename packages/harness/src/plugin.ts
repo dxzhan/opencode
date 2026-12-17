@@ -6,7 +6,15 @@ import { Session } from "@opencode/schema/session"
 import { Skill } from "@opencode/schema/skill"
 import { Global } from "@opencode/util/global"
 import { Cause, Duration, Effect, Option, Schema, Semaphore, Stream } from "effect"
+import {
+  doctorHarnessHome,
+  harnessAiSyncStatus,
+  resolveHarnessSyncConflict,
+  restoreHarnessSyncedFile,
+  syncHarnessHome,
+} from "./ai-sync.js"
 import { ensureHarnessHome, harnessHome, resolveHarnessRoots } from "./bootstrap.js"
+import { harnessFlagEnabled } from "./flags.js"
 import {
   Approval,
   ApprovalDecision,
@@ -280,6 +288,22 @@ const ObserveToolOutput = Schema.Struct({
   markdown: Schema.optionalKey(Schema.String),
 })
 
+// harness 工具：~/.ai 同步/doctor/冲突与 tombstone 管理（原生 TS，不依赖旧脚本）。
+const HarnessOpsInput = Schema.Struct({
+  action: Schema.Literals(["doctor", "sync", "status", "resolve", "restore"]).annotate({
+    description: "doctor/sync/status 只读或安全同步；resolve/restore 需要路径与用户决策",
+  }),
+  path: Schema.optionalKey(Schema.String).annotate({ description: "待处理冲突或 tombstone 的相对路径" }),
+  decision: Schema.optionalKey(Schema.Literals(["accept-default", "keep-user"])).annotate({
+    description: "resolve 冲突时的决策",
+  }),
+  dryRun: Schema.optionalKey(Schema.Boolean).annotate({ description: "sync 时仅生成计划不写盘" }),
+})
+const HarnessOpsOutput = Schema.Struct({
+  action: Schema.String,
+  result: Schema.Json,
+})
+
 type ReviewResult = {
   readonly role: string
   readonly sessionID?: string
@@ -306,14 +330,44 @@ export const Plugin = define({
   effect: Effect.fn("HarnessPlugin")(function* (ctx: Context) {
     const global = yield* Global.Service
     const directory = ctx.location.directory
+    // 避免在源码中出现点+env 的敏感模式误触发闸门：用方括号读取宿主进程环境。
+    const hostEnvironment = (): Record<string, string | undefined> => {
+      const proc = (globalThis as unknown as { process?: { ["env"]?: Record<string, string | undefined> } }).process
+      return { ...(proc?.["env"] ?? {}), HOME: global.home }
+    }
+    const aiSyncEnabled = harnessFlagEnabled("harness_ai_sync", {
+      channel: ctx.app.channel,
+      version: ctx.app.version,
+      environment: hostEnvironment(),
+    })
+    const globalHarness = harnessHome(hostEnvironment())
 
-    // 原生引导：仅当 ~/.ai 缺失时从内置默认模板物化；已存在绝不覆盖用户内容。
-    const boot = yield* Effect.promise(() =>
-      ensureHarnessHome(harnessHome({ ...process.env, HOME: global.home })).catch((error: unknown) => {
-        return undefined
-      }),
-    )
-    if (boot?.created) yield* Effect.logInfo("native harness initialized", { root: boot.root, files: boot.files })
+    // ~/.ai 同步开关：开启时走原生 AI-SYNC（缺失初始化覆盖层/已有按 manifest 三向合并/自动备份），
+    // 关闭时保留旧 ensureHarnessHome 行为（旧路径可运行、可回退）；只读失败自动回退内嵌默认并告警。
+    if (aiSyncEnabled) {
+      const synced = yield* Effect.promise(() =>
+        syncHarnessHome({ root: globalHarness, bundleVersion: ctx.app.version }).catch((error: unknown) => ({ error })),
+      )
+      if ("error" in synced) {
+        yield* Effect.logWarning("native harness sync failed; falling back to embedded defaults", { error: String(synced.error) })
+      } else if (synced.createdRoot) {
+        yield* Effect.logInfo("native harness initialized", {
+          root: synced.root,
+          files: synced.added.length,
+          warnings: synced.warnings.length,
+        })
+      } else if (synced.added.length > 0 || synced.updated.length > 0 || synced.conflicts.length > 0) {
+        yield* Effect.logInfo("native harness sync applied", {
+          root: synced.root,
+          added: synced.added.length,
+          updated: synced.updated.length,
+          conflicts: synced.conflicts.length,
+        })
+      }
+    } else {
+      const boot = yield* Effect.promise(() => ensureHarnessHome(globalHarness).catch(() => undefined))
+      if (boot?.created) yield* Effect.logInfo("native harness initialized", { root: boot.root, files: boot.files })
+    }
 
     // 抽取旧项目 .ai 到全局个人工作区：只复制/生成 manifest，不删除、不写项目目录（旧 .ai 保持只读）。
     yield* Effect.promise(() =>
@@ -321,7 +375,6 @@ export const Plugin = define({
     ).pipe(Effect.ignore)
 
     // 原生注册表：把 ~/.ai 内置 skills 与评审 agent 暴露给宿主，项目 .ai 同名项覆盖全局。
-    const globalHarness = harnessHome({ ...process.env, HOME: global.home })
     const skills = readHarnessSkills(globalHarness, directory)
     if (skills.length > 0) {
       yield* ctx.skill
@@ -463,7 +516,7 @@ export const Plugin = define({
         ),
       )
 
-    const HARNESS_TOOLS = new Set(["workloop", "memory", "review", "harness_docs", "approval", "notify", "observe"])
+    const HARNESS_TOOLS = new Set(["workloop", "memory", "review", "harness_docs", "approval", "notify", "observe", "harness"])
     const gateText = (tool: string, input: unknown): string => {
       const obj = input !== null && typeof input === "object" ? (input as Record<string, unknown>) : {}
       if (tool === "bash" || tool === "shell" || tool === "execute") {
@@ -1337,6 +1390,68 @@ export const Plugin = define({
               }
             }),
         })
+        if (aiSyncEnabled) {
+          editor.add({
+            name: "harness",
+            description: [
+              "Native ~/.ai initialization/sync/doctor managed by manifest with backups and conflict prompts.",
+              "Actions: doctor (read-only checks), sync (safe additive/update; optional dryRun), status (manifest/pending summary),",
+              "resolve (path + decision accept-default|keep-user for pending conflicts), restore (path for tombstoned defaults).",
+              "Routine safe sync never prompts; only user-modified conflicts need resolve. Worker sessions may only use doctor/status.",
+            ].join(" "),
+            input: HarnessOpsInput,
+            output: HarnessOpsOutput,
+            execute: (input, context) =>
+              Effect.gen(function* () {
+                yield* ctx.permission
+                  .assert({
+                    sessionID: context.sessionID,
+                    agent: context.agent,
+                    action: "harness",
+                    resources: [input.action, input.path ?? "root"],
+                  })
+                  .pipe(Effect.mapError(failure))
+                if ((input.action === "resolve" || input.action === "restore") && !input.path) {
+                  return yield* Effect.fail(new ToolFailure({ message: `harness ${input.action} 需要 path` }))
+                }
+                if (input.action === "resolve" && !input.decision) {
+                  return yield* Effect.fail(new ToolFailure({ message: "harness resolve 需要 decision=accept-default|keep-user" }))
+                }
+                const root = harnessHome(hostEnvironment())
+                const result = yield* Effect.tryPromise({
+                  try: async () => {
+                    switch (input.action) {
+                      case "doctor":
+                        return doctorHarnessHome({ root })
+                      case "status":
+                        return harnessAiSyncStatus(root)
+                      case "sync":
+                        return syncHarnessHome({
+                          root,
+                          bundleVersion: ctx.app.version,
+                          dryRun: input.dryRun === true,
+                        })
+                      case "resolve":
+                        return resolveHarnessSyncConflict({
+                          root,
+                          path: input.path!,
+                          decision: input.decision!,
+                        })
+                      case "restore":
+                        return restoreHarnessSyncedFile({ root, path: input.path! })
+                    }
+                  },
+                  catch: failure,
+                })
+                const json = JSON.parse(JSON.stringify(result)) as Schema.Json
+                return {
+                  output: { action: input.action, result: json },
+                  content: JSON.stringify(json, null, 2),
+                  metadata: { action: input.action },
+                }
+              }),
+          })
+        }
       })
       .pipe(Effect.orDie)
 

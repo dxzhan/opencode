@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { basename, join } from "node:path"
+import { materializedDefaultFilesSync } from "./bootstrap.js"
 
 export interface MarkdownDocument {
   readonly meta: Readonly<Record<string, string>>
@@ -55,6 +56,25 @@ export function readHarnessSkills(globalHome: string, projectDirectory: string):
       })
     }
   }
+  // ~/.ai 缺失/只读时回退内嵌默认 skills；已存在的项目/用户同名 skill 优先（不覆盖 out 已有项）。
+  if (!existsSync(join(globalHome, "skills"))) {
+    for (const [relativePath, content] of Object.entries(materializedDefaultFilesSync())) {
+      const match = /^skills\/([^/]+)\/SKILL\.md$/.exec(relativePath)
+      if (!match) continue
+      const id = match[1]!
+      if (out.has(id)) continue
+      const parsed = parseFrontmatter(content)
+      const description = parsed.meta.description?.trim()
+      out.set(id, {
+        id,
+        name: parsed.meta.name?.trim() || id,
+        ...(description ? { description } : {}),
+        path: join(globalHome, "skills", id, "SKILL.md"),
+        content: parsed.body,
+        scope: "global",
+      })
+    }
+  }
   return [...out.values()]
 }
 
@@ -93,6 +113,28 @@ export function readHarnessAgents(globalHome: string, projectDirectory: string):
         system: parsed.body,
         path: file,
         scope,
+      })
+    }
+  }
+  // ~/.ai 缺失/只读时回退内嵌默认评审 agent；用户/项目已有同 id 覆盖优先。
+  if (!existsSync(join(globalHome, "agents"))) {
+    for (const [relativePath, content] of Object.entries(materializedDefaultFilesSync())) {
+      const match = /^agents\/([^/]+)\.md$/.exec(relativePath)
+      if (!match) continue
+      const id = match[1]!
+      if (out.has(id)) continue
+      const parsed = parseFrontmatter(content)
+      const mode = parsed.meta.mode
+      if (mode !== "subagent" && mode !== "primary" && mode !== "all") continue
+      if (!parsed.body.trim()) continue
+      out.set(id, {
+        id,
+        name: parsed.meta.name?.trim() || id,
+        ...(parsed.meta.description?.trim() ? { description: parsed.meta.description.trim() } : {}),
+        mode,
+        system: parsed.body,
+        path: join(globalHome, "agents", `${id}.md`),
+        scope: "global",
       })
     }
   }

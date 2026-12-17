@@ -81,6 +81,19 @@ export function guardWorkloopToolCall(input: {
   if (input.task.status !== "running") return ALLOWED
   const payload = input.input !== null && typeof input.input === "object" ? (input.input as Record<string, unknown>) : {}
 
+  // 规则 0：~/.ai 同步控制面只允许 worker 只读 status/doctor；sync/resolve/restore 属人类/主会话权限，
+  // 防止 worker 改写全局规则/技能或替用户处理冲突。
+  if (input.tool === "harness") {
+    const action = typeof payload.action === "string" ? payload.action : ""
+    if (action !== "status" && action !== "doctor") {
+      return {
+        allowed: false,
+        code: "E_WORKER_PERMISSION",
+        reason: `workloop worker ${input.task.code} may only read harness status/doctor; ${action || "unknown"} is a human-session action`,
+      }
+    }
+  }
+
   // 规则 1：worker 不得调用 approval decide 自批自己触发的闸门；审批必须由非 worker 会话/用户完成。
   if (input.tool === "approval" && payload.action === "decide") {
     return {

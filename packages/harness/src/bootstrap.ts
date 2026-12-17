@@ -1,4 +1,16 @@
+import { gunzipSync } from "node:zlib"
 import { defaultHarnessBundle } from "./default-bundle.js"
+
+/**
+ * 旧默认可执行资产前缀：新部署只物化覆盖层，不默认下发旧脚本/门禁；老部署已有文件只读兼容。
+ * 该列表是 sync/registry/docs 回退的统一来源，新增原生化能力后在此扩展并写测试。
+ */
+export const AI_LEGACY_DEFAULT_PREFIXES = ["scripts/", "engine/", "adapters/", "gates/", "tools/"] as const
+
+export function isLegacyDefaultPath(relativePath: string): boolean {
+  const normalized = relativePath.replace(/\\/g, "/").replace(/^\.\//, "")
+  return AI_LEGACY_DEFAULT_PREFIXES.some((prefix) => normalized.startsWith(prefix))
+}
 
 /**
  * Native harness roots. Global `~/.ai` is the shared baseline; a project's `<dir>/.ai`
@@ -39,12 +51,29 @@ export function resolveHarnessRoots(projectDirectory: string, env: NodeJS.Proces
 
 let cachedDefaults: Readonly<Record<string, string>> | undefined
 
-export async function defaultHarnessFiles(): Promise<Readonly<Record<string, string>>> {
+/** 同步读取内嵌默认 bundle（供只读回退/同步函数使用；只在首次解压并缓存）。 */
+export function defaultHarnessFilesSync(): Readonly<Record<string, string>> {
   if (cachedDefaults) return cachedDefaults
-  const { gunzipSync } = await import("node:zlib")
   const text = gunzipSync(Buffer.from(defaultHarnessBundle, "base64")).toString("utf8")
   cachedDefaults = JSON.parse(text) as Readonly<Record<string, string>>
   return cachedDefaults
+}
+
+export async function defaultHarnessFiles(): Promise<Readonly<Record<string, string>>> {
+  return defaultHarnessFilesSync()
+}
+
+/** 只返回仍需要物化到 ~/.ai 的覆盖层默认文件（排除旧脚本/门禁等可执行目录）。 */
+export function materializedDefaultFilesSync(
+  defaults: Readonly<Record<string, string>> = defaultHarnessFilesSync(),
+): Readonly<Record<string, string>> {
+  return Object.fromEntries(Object.entries(defaults).filter(([relative]) => !isLegacyDefaultPath(relative)))
+}
+
+export async function materializedDefaultFiles(
+  defaults?: Readonly<Record<string, string>>,
+): Promise<Readonly<Record<string, string>>> {
+  return materializedDefaultFilesSync(defaults ?? defaultHarnessFilesSync())
 }
 
 /** Create the global `~/.ai` tree from built-in defaults only when the directory is absent. */
@@ -114,9 +143,23 @@ export async function listHarnessFiles(
 ): Promise<HarnessFile[]> {
   const roots = resolveHarnessRoots(projectDirectory, env)
   const merged = new Map<string, HarnessFile>()
-  for (const file of await readTree(roots.global)) {
-    if (file.path.startsWith("state/") || file.path.startsWith(".git/")) continue
-    merged.set(file.path, { ...file, scope: "global" })
+  const globalFiles = await readTree(roots.global)
+  if (globalFiles.length === 0) {
+    // ~/.ai 尚未初始化或只读不可读：使用内嵌覆盖层默认文件做只读回退，仍允许项目 .ai 覆盖。
+    for (const [relativePath, content] of Object.entries(materializedDefaultFilesSync())) {
+      if (relativePath.startsWith("state/") || relativePath.startsWith(".git/")) continue
+      merged.set(relativePath, {
+        path: relativePath,
+        scope: "global",
+        absolute: `${roots.global}/${relativePath}`,
+        content,
+      })
+    }
+  } else {
+    for (const file of globalFiles) {
+      if (file.path.startsWith("state/") || file.path.startsWith(".git/")) continue
+      merged.set(file.path, { ...file, scope: "global" })
+    }
   }
   for (const file of await readTree(roots.project)) {
     if (file.path.startsWith("state/") || file.path.startsWith(".git/")) continue
@@ -138,6 +181,11 @@ export async function readHarnessDocument(
     const absolute = path.join(base, relativePath)
     const content = await fs.readFile(absolute, "utf8").catch(() => undefined)
     if (content !== undefined) return { path: relativePath, scope, absolute, content }
+  }
+  // 磁盘缺失/只读时回退内嵌默认覆盖层，避免无 ~/.ai 部署能力空缺；不写回磁盘。
+  const embedded = materializedDefaultFilesSync()[relativePath]
+  if (embedded !== undefined) {
+    return { path: relativePath, scope: "global", absolute: path.join(roots.global, relativePath), content: embedded }
   }
   return undefined
 }

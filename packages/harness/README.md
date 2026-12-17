@@ -6,8 +6,9 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
 
 1. **全局 `~/.ai` 原生引导与两级解析**
    - `assets/default/**` 保存内置的规则、评审专家、skills、feedback 经验、gates 脚本等；构建时由 `script/generate-defaults.ts` 压成 `src/default-bundle.ts`。
-   - 首次启动若 `~/.ai` 不存在，自动从内置默认模板初始化；已存在则不改写。
-   - `bootstrap.ts` 提供 global `~/.ai` + 项目 `<dir>/.ai` 两级只读合并（项目同名文件覆盖全局；忽略 `state/`、`.git/`）。
+   - 新部署若 `~/.ai` 不存在，由原生 `ai-sync.ts` 初始化“仍需文件承载的覆盖层”（rules/agents/skills/memory 模板等），已原生化旧脚本/门禁/engine/adapters/tools 目录不再默认下沉；老部署已有旧脚本只读兼容不删除。
+   - 已有 `~/.ai` 使用 `.harness/manifest.json` 基线做三向合并：缺失默认自动补齐（additive）、本地未改过的默认自动升级并先备份、用户改过且默认变化则保留用户版并生成 `.harness/pending` diff 待确认（不覆盖）；老部署无 manifest 安全接管（已有内容保留为本地基线，只补缺失）；用户删除默认文件记 tombstone 不自动复活，可显式 restore；并发写入用 `.harness/lock` 互斥、原子 rename/manifest、失败回滚；只读/初始化失败时回退内嵌默认并告警 `E_AI_INIT_READONLY`。
+   - `bootstrap.ts` 提供 global `~/.ai` + 项目 `<dir>/.ai` 两级只读合并（项目同名文件覆盖全局；忽略 `state/`、`.git/`）；`~/.ai` 缺失/不可读时 registry/docs 读内嵌默认覆盖层作为只读 fallback（不写盘）。
 
 2. **原生记忆系统整合**
    - 与 OpenCode 已有个人工作区 `HomeMemoryPlugin` 对齐：`<global.data>/files/memory/projects/<project>/`（`<project>` 为项目目录名的安全化名称）；旧 `.ai/` 抽取副本位于其中的 `harness/` 子目录。
@@ -64,7 +65,7 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - `src/approval.ts`：沿用旧 SuperAgent 的五类人机闸门（`git_push` / `delete_data` / `restore_backup` / `change_secret` / `install_dependency`），默认动作 `deny`，TTL 与旧规格一致；`detectGate` 保留保守关键字匹配，命中才请求审批，未命中不承诺安全。
    - 审批记录持久化在独立 `harness.db`（按项目目录隔离），不写官方库、不写项目 `.ai/state`；支持 `request`（同 kind/scope 未决请求幂等复用）、`list`、`decide`、`expire`、`check`。`expire` 对超期未决请求按默认动作收口（`status=denied`、`decidedBy=expiry`），写入 `reason`/`action` 与决策 note 前用 `redactSecrets` 脱敏常见凭据。
    - `approval` 工具：`policies` / `check` / `request` / `list` / `decide` / `expire`；`decide` 通过原生 `ctx.permission.assert`（`action=approval`）受宿主权限规则约束。
-   - 工具执行前 hook（`ctx.tool.hook("execute.before")`）：先执行 workloop worker 机械 guard（`workloop/guard.ts`，拒绝自批审批与受保护配置篡改），再对非 harness 工具提取 shell 命令或工具参数文本，命中闸门且无已批准记录时自动建/复用 pending 审批并拒绝本次工具调用（`ToolFailure` 带审批 id 与到期时间）；常规 harness 元工具（`workloop`/`memory`/`review`/`harness_docs`/`approval`/`notify`/`observe`）不触发模式匹配，避免审批工具自身死锁或任务 brief 中提及 `git push` 被误拦。
+   - 工具执行前 hook（`ctx.tool.hook("execute.before")`）：先执行 workloop worker 机械 guard（`workloop/guard.ts`，拒绝自批审批、受保护配置篡改、worker 越权 harness sync/resolve/restore），再对非 harness 工具提取 shell 命令或工具参数文本，命中闸门且无已批准记录时自动建/复用 pending 审批并拒绝本次工具调用（`ToolFailure` 带审批 id 与到期时间）；常规 harness 元工具（`workloop`/`memory`/`review`/`harness_docs`/`approval`/`notify`/`observe`/`harness`）不触发模式匹配，避免审批工具自身死锁或任务 brief 中提及 `git push` 被误拦。
 
 10. **原生通知（notify）**
    - `src/notify.ts`：按项目持久化在 `harness.db` 的通知 feed（`info`/`success`/`warning`/`error`，可带 `taskCode`/`approvalId`/`sessionID`），支持 `add`/`list`（`unreadOnly`/`limit`）/`ack`/`ackAll`，标题与正文同样脱敏。
@@ -74,6 +75,11 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
 11. **原生观测（observe）**
    - `src/observe.ts`：对 `harness.db` 中任务、审批、通知做只读投影，派生任务状态统计、ready 数、DAG 边（`dependsOn` 前置状态与未满足标记）、死信（blocked）、证据缺口（running 无证据或最后 verdict=unknown）、未决审批剩余时间、未读通知数；取不到的字段留空，不猜。
    - `observe` 工具：`snapshot` 返回结构化 JSON 投影，`report` 返回 Markdown 报告；只读，不向项目目录写报告文件。
+
+12. **原生 `~/.ai` 同步 / doctor 工具（harness）**
+   - `src/ai-sync.ts`（详细中文注释含审计点/边界/坑点）：manifest 三向合并、安全接管、冲突 pending/备份/锁/原子写/失败回滚、tombstone/restore、doctor 只读检查+安全补齐、只读回退内嵌默认；`src/flags.ts` 提供 `harness_ai_sync` 本地 flag（local/dev/+local 默认开启，release 默认关闭，`OPENCODE_FLAGS`/`OPENCODE_HARNESS_FLAGS` 可覆盖）。
+   - `harness` 工具：`doctor`（只读检查/计划）、`sync`（安全新增/未改默认升级/生成冲突，`dryRun` 可选）、`status`（manifest/pending/tombstone 摘要）、`resolve`（`path`+`decision=accept-default|keep-user`）、`restore`（恢复 tombstone）；worker 会话仅允许 `status`/`doctor`（`E_WORKER_PERMISSION`），sync/resolve/restore 属主会话/人工权限。
+   - 验收测试 `test/ai-sync.test.ts` 覆盖：新部署无 `~/.ai` 初始化与旧脚本排除/内嵌 fallback、无 manifest 安全接管、未改自动升级备份、用户冲突保留+pending+resolve 两决策、tombstone/restore、manifest 损坏重建、活动锁超时、只读显式失败/doctor 标记、flag 语义。
 
 ## 旧 SuperAgent 能力迁移盘点
 

@@ -30,6 +30,19 @@ describe("workloop worker mechanical guard", () => {
     ).toEqual({ allowed: true })
   })
 
+  test("worker 只能读 harness status/doctor，不能 sync/resolve/restore ~/.ai", () => {
+    expect(
+      guardWorkloopToolCall({ tool: "harness", input: { action: "status" }, task: running }),
+    ).toEqual({ allowed: true })
+    expect(
+      guardWorkloopToolCall({ tool: "harness", input: { action: "doctor" }, task: running }),
+    ).toEqual({ allowed: true })
+    for (const action of ["sync", "resolve", "restore"]) {
+      const decision = guardWorkloopToolCall({ tool: "harness", input: { action }, task: running })
+      expect(decision).toMatchObject({ allowed: false, code: "E_WORKER_PERMISSION" })
+    }
+  })
+
   test("blocks worker from rewriting protected autonomy or pipeline config via memory tool", () => {
     for (const path of ["harness/loop-project.toml", "harness/superagent/pipeline.toml"]) {
       const decision = guardWorkloopToolCall({
