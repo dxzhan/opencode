@@ -466,6 +466,21 @@ export default Plugin.define({
                 context.ui.router.navigate({ type: "plugin", name: "workloop" })
               },
             },
+            {
+              id: "workloop.web",
+              title: "Workloop web console",
+              group: "System",
+              slash: { name: "workloop-web" },
+              palette: true,
+              async run() {
+                const result = await openWorkloopWeb()
+                context.ui.toast.show({
+                  title: "Workloop Web 管理台",
+                  message: result.message,
+                  variant: result.ok ? "info" : "warning",
+                })
+              },
+            },
           ],
         }))
         return null

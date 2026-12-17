@@ -20,7 +20,7 @@ import { createWorkloopStore } from "../workloop/store.js"
 import { parseAutonomyConfig } from "../workloop/autonomy.js"
 import { pipelinePath, loadPipeline } from "../workloop/pipeline.js"
 import { parsePipeline } from "../workloop/toml.js"
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { Effect, Result } from "effect"
 
@@ -477,14 +477,19 @@ export function readEvidenceLog(
   if (evidence === undefined) return { ok: false, message: `未找到证据：${stage}` }
   try {
     const stat = statSync(evidence.logPath)
-    const content = readFileSync(evidence.logPath, "utf8")
-    const truncated = stat.size > maxBytes || content.length > maxBytes
-    return {
-      ok: true,
-      content: truncated ? content.slice(-maxBytes) : content,
-      truncated,
-      path: evidence.logPath,
+    const truncated = stat.size > maxBytes
+    const start = truncated ? Math.max(0, stat.size - maxBytes) : 0
+    const length = stat.size - start
+    const fd = openSync(evidence.logPath, "r")
+    let content: string
+    try {
+      const buffer = Buffer.alloc(length)
+      const bytesRead = readSync(fd, buffer, 0, length, start)
+      content = buffer.subarray(0, bytesRead).toString("utf8")
+    } finally {
+      closeSync(fd)
     }
+    return { ok: true, content, truncated, path: evidence.logPath }
   } catch (error) {
     return { ok: false, message: `日志不可读：${error instanceof Error ? error.message : String(error)}` }
   }
