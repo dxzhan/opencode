@@ -64,6 +64,7 @@ export interface HarnessAgent {
   readonly description?: string
   readonly mode: "subagent" | "primary" | "all"
   readonly system: string
+  readonly path: string
   readonly scope: "global" | "project"
 }
 
@@ -90,6 +91,7 @@ export function readHarnessAgents(globalHome: string, projectDirectory: string):
         ...(parsed.meta.description?.trim() ? { description: parsed.meta.description.trim() } : {}),
         mode,
         system: parsed.body,
+        path: file,
         scope,
       })
     }

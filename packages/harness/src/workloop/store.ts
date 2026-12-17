@@ -1,7 +1,8 @@
 import type { StorageDomain } from "@opencode/plugin/effect/storage"
 import { Effect } from "effect"
 import { CodedError } from "./errors.js"
-import { decodeTask, type Task, type TaskStatus } from "./model.js"
+import { DEFAULT_WORKER_LEASE_MS } from "./lease.js"
+import { decodeTask, type StageEvidence, type Task, type TaskStatus } from "./model.js"
 
 export interface AddTaskInput {
   readonly code: string
@@ -108,34 +109,36 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
 
   const byCode = (code: string) => scan().pipe(Effect.map((tasks) => resolve(tasks, code)))
 
-  const isReady = (task: Task, tasks: ReadonlyArray<Task>) => {
+  const isReady = (task: Task, tasks: ReadonlyArray<Task>, now: number) => {
     if (task.status !== "pending") return false
+    if (task.nextAutoAt !== undefined && task.nextAutoAt > now) return false
     const byCode = new Map(tasks.map((item) => [item.code, item]))
     return task.dependsOn.every((dep) => byCode.get(dep)?.status === "done")
   }
 
-  const ready = () =>
+  const ready = (now = Date.now()) =>
     scan().pipe(
       Effect.map((tasks) =>
         tasks
-          .filter((task) => isReady(task, tasks))
+          .filter((task) => isReady(task, tasks, now))
           .sort((a, b) => b.priority - a.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id)),
       ),
     )
 
-  const claimNext = () =>
+  const claimNext = (now = Date.now(), leaseMs = DEFAULT_WORKER_LEASE_MS) =>
     Effect.gen(function* () {
       const tasks = yield* scan()
       const next = tasks
-        .filter((task) => isReady(task, tasks))
+        .filter((task) => isReady(task, tasks, now))
         .sort((a, b) => b.priority - a.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id))[0]
       if (!next) return undefined
-      const now = Date.now()
       const claimed: Task = {
-        ...drop(next, "blockedReason", "finishedAt"),
+        ...drop(next, "blockedReason", "finishedAt", "nextAutoAt"),
         status: "running",
         attempts: next.attempts + 1,
         startedAt: now,
+        heartbeatAt: now,
+        leaseExpiresAt: now + leaseMs,
         updatedAt: now,
       }
       yield* write(claimed)
@@ -158,7 +161,7 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
         if (task.status !== "blocked" && task.status !== "cancelled")
           return Effect.fail(new CodedError("E_WORKLOOP_TRANSITION", `只有 blocked/cancelled 可重试，当前 ${task.status}`, 1))
         const next: Task = {
-          ...drop(task, "blockedReason", "sessionID", "startedAt", "finishedAt"),
+          ...drop(task, "blockedReason", "sessionID", "startedAt", "finishedAt", "nextAutoAt", "leaseExpiresAt", "heartbeatAt"),
           status: "pending",
           attempts: 0,
           updatedAt: Date.now(),
@@ -175,7 +178,57 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
       }),
     )
 
-  return { directory, scan, list, byCode, ready, claimNext, add, update, setStatus, retry, cancel }
+  const requeueTask = (
+    task: Task,
+    input: { readonly nextAutoAt: number; readonly evidence?: readonly StageEvidence[]; readonly now?: number },
+  ) =>
+    Effect.gen(function* () {
+      const now = input.now ?? Date.now()
+      const next: Task = {
+        ...drop(task, "blockedReason", "sessionID", "startedAt", "finishedAt", "leaseExpiresAt", "heartbeatAt"),
+        status: "pending",
+        nextAutoAt: input.nextAutoAt,
+        updatedAt: now,
+        ...(input.evidence === undefined ? {} : { evidence: [...input.evidence] }),
+      }
+      yield* write(next)
+      return next
+    })
+
+  const blockTask = (
+    task: Task,
+    reason: string,
+    input: { readonly evidence?: readonly StageEvidence[]; readonly now?: number } = {},
+  ) =>
+    Effect.gen(function* () {
+      const now = input.now ?? Date.now()
+      const next: Task = {
+        ...drop(task, "nextAutoAt", "leaseExpiresAt", "heartbeatAt"),
+        status: "blocked",
+        blockedReason: reason,
+        finishedAt: now,
+        updatedAt: now,
+        ...(input.evidence === undefined ? {} : { evidence: [...input.evidence] }),
+      }
+      yield* write(next)
+      return next
+    })
+
+  return {
+    directory,
+    scan,
+    list,
+    byCode,
+    ready,
+    claimNext,
+    add,
+    update,
+    setStatus,
+    retry,
+    cancel,
+    requeueTask,
+    blockTask,
+  }
 }
 
 export type WorkloopStore = ReturnType<typeof createWorkloopStore>

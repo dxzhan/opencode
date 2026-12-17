@@ -34,6 +34,12 @@ export const Task = Schema.Struct({
   maxAttempts: Schema.Finite,
   blockedReason: Schema.optionalKey(Schema.String),
   sessionID: Schema.optionalKey(Schema.String),
+  /** Earliest time a failed task may be claimed again after automatic backoff. */
+  nextAutoAt: Schema.optionalKey(Schema.Finite),
+  /** Deadline for the running worker lease; expired running tasks are interrupted and recovered. */
+  leaseExpiresAt: Schema.optionalKey(Schema.Finite),
+  /** Last time the worker was observed while running. */
+  heartbeatAt: Schema.optionalKey(Schema.Finite),
   createdAt: Schema.Finite,
   updatedAt: Schema.Finite,
   startedAt: Schema.optionalKey(Schema.Finite),

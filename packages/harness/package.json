@@ -10,6 +10,8 @@
     ".": "./src/index.ts",
     "./bootstrap": "./src/bootstrap.ts",
     "./workloop": "./src/workloop/index.ts",
+    "./workloop/api": "./src/workloop/api.ts",
+    "./workloop/projection": "./src/workloop/projection.ts",
     "./*": "./src/*.ts"
   },
   "scripts": {

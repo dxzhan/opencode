@@ -61,11 +61,28 @@ export interface StageRunResult {
   readonly blockedReason?: string
 }
 
+/** Reject project-specific commands that were not explicitly declared in pipeline.toml. */
+function assertProjectAgnostic(pipeline: PipelineConfig): void {
+  for (const stage of pipeline.stages) {
+    if (stage.project_specific) continue
+    const command = stage.cmd.join(" ")
+    const hit = pipeline.project_coupled_patterns.find((pattern) => pattern !== "" && command.includes(pattern))
+    if (hit !== undefined) {
+      throw new CodedError(
+        "E_PROJECT_COUPLED",
+        `stage.${stage.code} 命令含项目专有模式 "${hit}"，请在 pipeline.toml 标 project_specific = true 或改用项目无关命令`,
+        2,
+      )
+    }
+  }
+}
+
 export function runTaskStages(task: Task, options: StageRunOptions, now = Date.now()): StageRunResult {
   const pipeline = loadPipeline(options.projectRoot, options.dataDirectory)
   if (!pipeline) {
     throw new CodedError("E_PIPELINE_MISSING", `缺流水线配置：${pipelinePath(options.projectRoot, options.dataDirectory)}`, 2)
   }
+  assertProjectAgnostic(pipeline)
   const root = resolve(options.projectRoot)
   const logs = runDirectory(options.projectRoot, options.dataDirectory)
   const evidence: StageEvidence[] = []

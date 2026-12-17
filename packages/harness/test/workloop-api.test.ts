@@ -1,0 +1,123 @@
+import { describe, expect, test } from "bun:test"
+import { Schema } from "effect"
+import { Definition, TaskDetail, TaskSummary, WorkloopSnapshot } from "../src/workloop/api.js"
+import type { Task } from "../src/workloop/model.js"
+import { projectSnapshot, projectTaskDetail, projectTaskSummary, taskElapsedMs, taskStats } from "../src/workloop/projection.js"
+
+const evidence = {
+  stage: "dev",
+  attempt: 1,
+  verdict: "fail" as const,
+  exitCode: 1,
+  logPath: "/global/runs/T1/dev-attempt-1.log",
+  logSha256: "a".repeat(64),
+  detail: "exit == 0:fail",
+  at: 1_100,
+}
+
+function task(overrides: Partial<Task> = {}): Task {
+  return {
+    id: "task-1",
+    code: "T1",
+    title: "First task",
+    brief: "Implement the feature",
+    origin: "user",
+    directory: "/project",
+    status: "running",
+    priority: 80,
+    dependsOn: ["T0"],
+    agent: "build",
+    model: "anthropic/claude",
+    attempts: 2,
+    maxAttempts: 3,
+    sessionID: "ses_worker",
+    nextAutoAt: 2_000,
+    leaseExpiresAt: 5_000,
+    heartbeatAt: 1_500,
+    createdAt: 1_000,
+    updatedAt: 1_500,
+    startedAt: 1_200,
+    evidence: [evidence],
+    ...overrides,
+  }
+}
+
+describe("native workloop TUI projection", () => {
+  test("summarizes status counts across the whole pool", () => {
+    const tasks = [
+      task({ id: "a", code: "A", status: "pending" }),
+      task({ id: "b", code: "B", status: "running" }),
+      task({ id: "c", code: "C", status: "done", finishedAt: 2_000 }),
+      task({ id: "d", code: "D", status: "blocked", blockedReason: "dev:fail:exit == 0" }),
+      task({ id: "e", code: "E", status: "cancelled" }),
+      task({ id: "f", code: "F", status: "pending" }),
+    ]
+    expect(taskStats(tasks)).toEqual({ pending: 2, running: 1, done: 1, blocked: 1, cancelled: 1 })
+    const snapshot = projectSnapshot(tasks, "/project", 3_000)
+    expect(snapshot).toMatchObject({
+      directory: "/project",
+      generatedAt: 3_000,
+      stats: { pending: 2, running: 1, done: 1, blocked: 1, cancelled: 1 },
+    })
+    expect(snapshot.tasks.map((item) => item.code)).toEqual(["A", "B", "C", "D", "E", "F"])
+    expect(Schema.decodeUnknownSync(WorkloopSnapshot)(snapshot)).toEqual(snapshot)
+  })
+
+  test("summary exposes scheduler fields and derived elapsed time", () => {
+    const running = projectTaskSummary(task(), 1_800)
+    expect(running).toMatchObject({
+      id: "task-1",
+      code: "T1",
+      title: "First task",
+      status: "running",
+      priority: 80,
+      attempts: 2,
+      maxAttempts: 3,
+      startedAt: 1_200,
+      sessionID: "ses_worker",
+      elapsedMs: 600,
+    })
+    expect(running.blockedReason).toBeUndefined()
+    expect(Schema.decodeUnknownSync(TaskSummary)(running)).toEqual(running)
+
+    expect(taskElapsedMs(task({ status: "done", startedAt: 1_200, finishedAt: 4_000 }), 9_000)).toBe(2_800)
+    expect(taskElapsedMs(task({ status: "blocked", startedAt: 1_200, updatedAt: 2_500 }), 9_000)).toBe(1_300)
+    expect(taskElapsedMs(task({ startedAt: undefined }), 9_000)).toBeUndefined()
+  })
+
+  test("detail includes brief, dependencies, session, evidence and elapsed time", () => {
+    const detail = projectTaskDetail(task(), 1_800)
+    expect(detail).toMatchObject({
+      id: "task-1",
+      code: "T1",
+      title: "First task",
+      brief: "Implement the feature",
+      origin: "user",
+      dependsOn: ["T0"],
+      sessionID: "ses_worker",
+      elapsedMs: 600,
+      evidence: [
+        {
+          stage: "dev",
+          verdict: "fail",
+          exitCode: 1,
+          logPath: "/global/runs/T1/dev-attempt-1.log",
+        },
+      ],
+    })
+    expect(Schema.decodeUnknownSync(TaskDetail)(detail)).toEqual(detail)
+
+    const empty = projectTaskDetail(task({ evidence: undefined, origin: undefined }), 1_800)
+    expect(empty.evidence).toEqual([])
+    expect(empty.origin).toBeUndefined()
+    expect(Schema.decodeUnknownSync(TaskDetail)(empty)).toEqual(empty)
+  })
+
+  test("exposes a portable workloop RPC definition with snapshot, detail and changed", () => {
+    expect(Definition.id).toBe("opencode.harness.workloop")
+    expect(Object.keys(Definition.methods).sort()).toEqual(["detail", "snapshot"])
+    expect(Object.keys(Definition.events)).toEqual(["changed"])
+    expect(Definition.methods.snapshot.input["~standard"].vendor).toBe("effect")
+    expect(Definition.events.changed.schema["~standard"].vendor).toBe("effect")
+  })
+})

@@ -4,8 +4,13 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { StorageDomain } from "@opencode/plugin/effect/storage"
 import { Effect, Schema } from "effect"
+import { isLeaseExpired, leaseDeadline } from "../src/workloop/lease.js"
+import { pickRecentSessionModel, resolveTaskModel, WORKLOOP_SESSION_SOURCE } from "../src/workloop/model-select.js"
 import { runTaskStages } from "../src/workloop/pipeline.js"
+import { decideFailureRetry } from "../src/workloop/retry.js"
 import { createWorkloopStore } from "../src/workloop/store.js"
+import { parsePipeline } from "../src/workloop/toml.js"
+import type { StageEvidence, Task } from "../src/workloop/model.js"
 
 function memoryStorage() {
   const map = new Map<string, Schema.Json>()
@@ -70,6 +75,160 @@ describe("native workloop task store", () => {
     await run(two.add({ code: "A", brief: "b" }))
     expect((await run(one.byCode("A"))).brief).toBe("a")
   })
+
+  test("claims with a lease, respects nextAutoAt backoff, and recovers pending/blocked state", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    const task = await run(store.add({ code: "A", brief: "a", maxAttempts: 3 }))
+    await run(store.update(task, { nextAutoAt: 2_000 }))
+
+    expect(await run(store.claimNext(1_000, 500))).toBeUndefined()
+    const claimed = await run(store.claimNext(2_000, 500))
+    expect(claimed).toMatchObject({
+      code: "A",
+      status: "running",
+      attempts: 1,
+      startedAt: 2_000,
+      leaseExpiresAt: 2_500,
+      heartbeatAt: 2_000,
+    })
+    expect(claimed!.nextAutoAt).toBeUndefined()
+    expect(leaseDeadline(claimed!)).toBe(2_500)
+    expect(isLeaseExpired(claimed!, 2_499)).toBe(false)
+    expect(isLeaseExpired(claimed!, 2_500)).toBe(true)
+
+    const requeued = await run(
+      store.requeueTask(claimed!, {
+        nextAutoAt: 5_000,
+        now: 2_100,
+        evidence: [
+          {
+            stage: "dev",
+            attempt: 1,
+            verdict: "fail",
+            exitCode: 1,
+            logPath: "/tmp/dev.log",
+            logSha256: "0".repeat(64),
+            at: 2_100,
+          },
+        ],
+      }),
+    )
+    expect(requeued).toMatchObject({ status: "pending", nextAutoAt: 5_000, attempts: 1 })
+    expect(requeued.leaseExpiresAt).toBeUndefined()
+    expect(requeued.heartbeatAt).toBeUndefined()
+    expect(requeued.startedAt).toBeUndefined()
+    expect(requeued.sessionID).toBeUndefined()
+    expect((await run(store.ready(4_999))).map((item) => item.code)).toEqual([])
+    expect((await run(store.ready(5_000))).map((item) => item.code)).toEqual(["A"])
+
+    const blocked = await run(store.blockTask(requeued, "dev:fail", { now: 5_001 }))
+    expect(blocked).toMatchObject({ status: "blocked", blockedReason: "dev:fail", finishedAt: 5_001 })
+    expect(blocked.nextAutoAt).toBeUndefined()
+    expect(blocked.leaseExpiresAt).toBeUndefined()
+  })
+
+  test("inherits the newest project session model and lets explicit task model win", () => {
+    const sessions = [
+      {
+        metadata: { source: WORKLOOP_SESSION_SOURCE },
+        model: { providerID: "worker", id: "forced" },
+      },
+      { metadata: {} },
+      { model: { providerID: "anthropic", id: "claude", variant: "high" } },
+      { model: { providerID: "older", id: "model" } },
+    ]
+    expect(pickRecentSessionModel(sessions)).toBe("anthropic/claude#high")
+    expect(resolveTaskModel(undefined, sessions)).toBe("anthropic/claude#high")
+    expect(resolveTaskModel("openai/gpt-5", sessions)).toBe("openai/gpt-5")
+    expect(resolveTaskModel(undefined, [{ metadata: {} }])).toBeUndefined()
+  })
+})
+
+describe("native workloop retry policy", () => {
+  const pipeline = parsePipeline(`schema_version = 1
+project_coupled_patterns = []
+[stage.dev]
+order_no = 1
+timeout_ms = 60000
+silence_timeout_ms = 30000
+cmd = ["sh", "-c", "true"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 2
+backoff_s = 30
+`)
+
+  const task = (attempts: number, maxAttempts: number): Task => ({
+    id: "t1",
+    code: "T1",
+    title: "T1",
+    brief: "do T1",
+    directory: "/project",
+    status: "running",
+    priority: 50,
+    dependsOn: [],
+    attempts,
+    maxAttempts,
+    createdAt: 1,
+    updatedAt: 1,
+  })
+
+  const evidence = (attempt: number): StageEvidence => ({
+    stage: "dev",
+    attempt,
+    verdict: "fail",
+    exitCode: 1,
+    logPath: `/tmp/dev-${attempt}.log`,
+    logSha256: "a".repeat(64),
+    at: 100,
+  })
+
+  test("re-queues failed tasks with stage backoff while both limits allow retry", () => {
+    const decision = decideFailureRetry({
+      task: task(1, 3),
+      evidence: [evidence(1)],
+      pipeline,
+      now: 1_000,
+    })
+    expect(decision).toMatchObject({
+      retry: true,
+      nextAutoAt: 31_000,
+      backoffMs: 30_000,
+      stage: "dev",
+      stageAttempts: 1,
+      stageMaxAttempts: 2,
+      taskAttempts: 1,
+      taskMaxAttempts: 3,
+    })
+  })
+
+  test("blocks once stage max_attempts or task maxAttempts is exhausted", () => {
+    const stageExhausted = decideFailureRetry({
+      task: task(2, 3),
+      evidence: [evidence(1), evidence(2)],
+      pipeline,
+      now: 1_000,
+    })
+    expect(stageExhausted).toMatchObject({ retry: false, stageAttempts: 2, stageMaxAttempts: 2 })
+
+    const taskExhausted = decideFailureRetry({
+      task: task(2, 2),
+      evidence: [evidence(1)],
+      pipeline,
+      now: 1_000,
+    })
+    expect(taskExhausted).toMatchObject({ retry: false, taskAttempts: 2, taskMaxAttempts: 2 })
+
+    const executionFailure = decideFailureRetry({
+      task: task(1, 2),
+      evidence: [],
+      pipeline,
+      now: 1_000,
+      defaultBackoffMs: 5_000,
+    })
+    expect(executionFailure).toMatchObject({ retry: true, nextAutoAt: 6_000, backoffMs: 5_000 })
+  })
 })
 
 describe("native workloop evidence pipeline", () => {
@@ -130,6 +289,69 @@ backoff_s = 30
     }
   })
 
+  test("runs dev/test/doc stages in order and requires every stage to pass", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-workloop-dtd-"))
+    try {
+      await mkdir(join(root, ".ai", "superagent"), { recursive: true })
+      await writeFile(
+        join(root, ".ai", "superagent", "pipeline.toml"),
+        `schema_version = 1
+project_coupled_patterns = []
+[stage.dev]
+order_no = 1
+timeout_ms = 60000
+silence_timeout_ms = 30000
+cmd = ["sh", "-c", "echo dev-ok"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 2
+backoff_s = 30
+[stage.test]
+order_no = 2
+timeout_ms = 60000
+silence_timeout_ms = 30000
+cmd = ["sh", "-c", "echo test-ok"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 2
+backoff_s = 30
+[stage.doc]
+order_no = 3
+timeout_ms = 60000
+silence_timeout_ms = 30000
+cmd = ["sh", "-c", "echo doc-ok"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 2
+backoff_s = 30
+`,
+      )
+      const task = {
+        id: "t1",
+        code: "DTD-1",
+        title: "DTD",
+        brief: "do DTD",
+        directory: root,
+        status: "running" as const,
+        priority: 50,
+        dependsOn: [],
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }
+      const result = runTaskStages(task, { projectRoot: root })
+      expect(result.ok).toBe(true)
+      expect(result.evidence.map((item) => `${item.stage}:${item.verdict}`)).toEqual([
+        "dev:pass",
+        "test:pass",
+        "doc:pass",
+      ])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test("retry resumes after already-passed stages instead of rerunning them", async () => {
     const root = await mkdtemp(join(tmpdir(), "opencode-workloop-retry-"))
     try {
@@ -180,6 +402,62 @@ backoff_s = 30
       const second = runTaskStages({ ...task, evidence: [...first.evidence] }, { projectRoot: root })
       expect(second.ok).toBe(true)
       expect(second.evidence.map((item) => `${item.stage}:${item.verdict}`)).toEqual(["test:pass"])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("rejects undeclared project-coupled stage commands", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-workloop-coupled-"))
+    try {
+      await mkdir(join(root, ".ai", "superagent"), { recursive: true })
+      await writeFile(
+        join(root, ".ai", "superagent", "pipeline.toml"),
+        `schema_version = 1
+project_coupled_patterns = ["npm"]
+[stage.dev]
+order_no = 1
+timeout_ms = 60000
+silence_timeout_ms = 30000
+cmd = ["npm", "test"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 2
+backoff_s = 30
+`,
+      )
+      const task = {
+        id: "t1",
+        code: "T1",
+        title: "T1",
+        brief: "do T1",
+        directory: root,
+        status: "running" as const,
+        priority: 50,
+        dependsOn: [],
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }
+      expect(() => runTaskStages(task, { projectRoot: root })).toThrow(/E_PROJECT_COUPLED/)
+      await writeFile(
+        join(root, ".ai", "superagent", "pipeline.toml"),
+        `schema_version = 1
+project_coupled_patterns = ["npm"]
+[stage.dev]
+order_no = 1
+timeout_ms = 60000
+silence_timeout_ms = 30000
+cmd = ["sh", "-c", "echo npm"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 2
+backoff_s = 30
+project_specific = true
+`,
+      )
+      expect(runTaskStages(task, { projectRoot: root }).ok).toBe(true)
     } finally {
       await rm(root, { recursive: true, force: true })
     }

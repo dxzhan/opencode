@@ -658,6 +658,7 @@
       "dependencies": {
         "@opencode/client": "workspace:*",
         "@opencode/core": "workspace:*",
+        "@opencode/harness": "workspace:*",
         "@opencode/latex": "workspace:*",
         "@opencode/merman": "workspace:*",
         "@opencode/plugin": "workspace:*",
