@@ -23,6 +23,8 @@ export const Info = Schema.Struct({
   remoteAccepted: Schema.optional(Schema.Literal(true)),
   hostname: Schema.optional(Schema.String),
   port: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(65_535))),
+  /** workloop web 管理台子进程端口（默认 49375，仅绑定本机 loopback）。 */
+  workloopPort: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(65_535))),
   password: Schema.optional(Schema.String),
   cors: Schema.optional(Schema.Array(Schema.String)),
   env: Schema.optional(Schema.Record(Schema.String, Schema.String)),
@@ -38,7 +40,7 @@ export class InvalidError extends Schema.TaggedError<InvalidError>()("ServiceCon
   }
 }
 
-const keys = ["disabled", "remote", "hostname", "port", "password", "cors", "env"] as const
+const keys = ["disabled", "remote", "hostname", "port", "workloopPort", "password", "cors", "env"] as const
 type Key = (typeof keys)[number]
 
 const decodeInfo = Schema.decodeUnknownResult(Schema.fromJsonString(Info))
@@ -286,6 +288,10 @@ export const get = Effect.fn("cli.service-config.get")(function* (key?: string, 
       const port = (yield* read()).port
       return port === undefined ? "" : String(port)
     }
+    case "workloopPort": {
+      const port = (yield* read()).workloopPort
+      return port === undefined ? "" : String(port)
+    }
     case "password": {
       return yield* password()
     }
@@ -333,6 +339,14 @@ export const set = Effect.fn("cli.service-config.set")(function* (key: string, v
       if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("Port must be between 1 and 65535")
       yield* Service.stop(yield* options())
       yield* write({ ...(yield* read()), port })
+      return
+    }
+    case "workloopPort": {
+      const port = Number(value)
+      if (!Number.isInteger(port) || port < 1 || port > 65_535)
+        throw new Error("Workloop port must be between 1 and 65535")
+      yield* Service.stop(yield* options())
+      yield* write({ ...(yield* read()), workloopPort: port })
       return
     }
     case "password": {
@@ -386,6 +400,12 @@ export const unset = Effect.fn("cli.service-config.unset")(function* (key: strin
     case "port": {
       yield* Service.stop(yield* options())
       const { port: _port, ...next } = yield* read()
+      yield* write(next)
+      return
+    }
+    case "workloopPort": {
+      yield* Service.stop(yield* options())
+      const { workloopPort: _workloopPort, ...next } = yield* read()
       yield* write(next)
       return
     }

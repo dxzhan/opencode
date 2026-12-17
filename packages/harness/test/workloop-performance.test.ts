@@ -60,9 +60,9 @@ describe("workloop performance invariants", () => {
         createdAt: index,
       })
       return new Proxy(task, {
-        get(target, prop, receiver) {
+        get(target, prop) {
           if (prop === "code") codeReads += 1
-          return Reflect.get(target, prop, receiver)
+          return (target as unknown as Record<PropertyKey, unknown>)[prop]
         },
       })
     })
@@ -100,9 +100,9 @@ describe("workloop performance invariants", () => {
     let dependencyReads = 0
     const observed = tasks.map((task) =>
       new Proxy(task, {
-        get(target, prop, receiver) {
+        get(target, prop) {
           if (prop === "dependsOn") dependencyReads += 1
-          return Reflect.get(target, prop, receiver)
+          return (target as unknown as Record<PropertyKey, unknown>)[prop]
         },
       }),
     )

@@ -519,6 +519,55 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         }),
       ],
     }),
+    Spec.make("workloop", {
+      description: "Manage the workloop web console service",
+      commands: [
+        Spec.make("status", {
+          description: "Show workloop service health, URL, PID and main-server state",
+          params: {
+            json: Flag.Boolean("json").pipe(
+              Flag.withDescription("Print machine-readable JSON"),
+              Flag.withDefault(false),
+            ),
+          },
+        }),
+        Spec.make("open", {
+          description: "Open the workloop web console in the default browser",
+          params: {
+            print: Flag.Boolean("print").pipe(
+              Flag.withDescription("Print the URL without opening a browser"),
+              Flag.withDefault(false),
+            ),
+          },
+        }),
+      ],
+    }),
+    Spec.make("workloop-service", {
+      description: "Run the workloop web console service process (managed by opencode service)",
+      params: {
+        hostname: Flag.String("hostname").pipe(
+          Flag.withDescription("Bind hostname (loopback only)"),
+          Flag.optional,
+        ),
+        port: Flag.Int("port").pipe(
+          Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 65_535 }))),
+          Flag.withDescription("Bind port (default 49375)"),
+          Flag.optional,
+        ),
+        stateDir: Flag.String("state-dir").pipe(
+          Flag.withDescription("State directory for workloop-service.json"),
+          Flag.optional,
+        ),
+        dataDir: Flag.String("data-dir").pipe(
+          Flag.withDescription("OpenCode global data directory"),
+          Flag.optional,
+        ),
+        parentPid: Flag.Int("parent-pid").pipe(
+          Flag.withDescription("Parent opencode service PID (child exits when parent disappears)"),
+          Flag.optional,
+        ),
+      },
+    }),
     Spec.make("service", {
       description: "Manage the background server",
       commands: [

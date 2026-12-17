@@ -85,6 +85,14 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
    - `harness` 工具：`doctor`（只读检查/计划）、`sync`（安全新增/未改默认升级/生成冲突，`dryRun` 可选）、`status`（manifest/pending/tombstone 摘要）、`resolve`（`path`+`decision=accept-default|keep-user`）、`restore`（恢复 tombstone）；worker 会话仅允许 `status`/`doctor`（`E_WORKER_PERMISSION`），sync/resolve/restore 属主会话/人工权限。
    - 验收测试 `test/ai-sync.test.ts` 覆盖：新部署无 `~/.ai` 初始化与旧脚本排除/内嵌 fallback、无 manifest 安全接管、未改自动升级备份、用户冲突保留+pending+resolve 两决策、tombstone/restore、manifest 损坏重建、活动锁超时、只读显式失败/doctor 标记、flag 语义。
 
+13. **Workloop Web 管理台服务（`src/service/`）**
+   - 独立子进程 `opencode workloop-service`（默认 `127.0.0.1:49375`，可 `service set workloopPort`/`OPENCODE_WORKLOOP_PORT` 覆盖），由 `opencode serve --service` 内 supervisor 随 `opencode service` 启动/停止/重试（1s→30s 退避、parent PID 监护、状态 `<state>/workloop-service.json` 0600 原子写），主 server 离线时管理台降级只读；`OPENCODE_WORKLOOP_DISABLED=1` 可关闭。
+   - 用户入口：`opencode workloop status [--json]`、`opencode workloop open [--print]`；TUI 按 `o` 打开（读状态文件+探测 `/api/health`，不可用显式提示）。
+   - 内嵌中文单页管理台（无前端构建）：DAG SVG 交互总览/搜索/过滤/缩放拖拽、任务详情与证据日志查看、新建/基础编辑/retry/cancel、自主循环 pause/resume/reset、事件/审计/趋势图、审批 approve/deny、通知 ack/ack all、评估报告目录读取与骨架触发（未启用明确 501）、`loop-project.toml`/`pipeline.toml` 原始编辑+校验+hash 冲突+自动备份+审计。
+   - 安全：仅 loopback；本机免登录但写请求强制 CSRF token（`X-WL-CSRF`）+ Origin 校验；危险动作二次确认+`harness_service_audit` 审计；日志只读 evidence 声明路径；不写项目目录、不碰官方 DB。
+   - harness.db v3 自有表：`harness_service_event`/`harness_service_audit`/`harness_service_metric`（迁移+保留清理；默认 30d/180d/14d）。
+   - TUI 精简：侧边栏/prompt 状态栏仅保留摘要计数与当前任务/阻塞；`/workloop` 只保留极简 DAG/列表与 `o` Web 入口，详细日志/证据/写操作全部在 Web。
+
 ## 旧 SuperAgent 能力迁移盘点
 
 | 旧能力 | 原生状态 | 说明 |

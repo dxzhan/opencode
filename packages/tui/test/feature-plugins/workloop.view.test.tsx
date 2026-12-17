@@ -121,7 +121,7 @@ test("workloop view shows an actionable empty state", async () => {
   }
 })
 
-test("workloop view highlights the running task with session, elapsed and current evidence", async () => {
+test("workloop view stays minimal and leaves evidence/actions to the web console", async () => {
   const snapshot: WorkloopSnapshot = {
     directory: "/project",
     generatedAt: 5_000,
@@ -195,16 +195,18 @@ test("workloop view highlights the running task with session, elapsed and curren
     await app.renderOnce()
     const frame = app.captureCharFrame()
     expect(frame).toContain("R1 Running task")
-    expect(frame).toContain("ses_worker")
-    expect(frame).toContain("Current evidence")
-    expect(frame).toContain("/data/runs/R1/dev-attempt-1.log")
-    expect(frame).toContain("Finish the running work")
+    expect(frame).toContain("executing · running")
+    expect(frame).toContain("o web")
+    expect(frame).not.toContain("Current evidence")
+    expect(frame).not.toContain("/data/runs/R1/dev-attempt-1.log")
+    expect(frame).not.toContain("Finish the running work")
+    expect(frame).not.toContain("Task detail")
   } finally {
     app.renderer.destroy()
   }
 })
 
-test("workloop view surfaces blocked env/autonomy/notifications/approvals and supports interactive controls", async () => {
+test("workloop view surfaces blocked/autonomy summary counts and exposes no detailed write controls", async () => {
   const wall = Date.now()
   const snapshot: WorkloopSnapshot = {
     directory: "/project",
@@ -301,41 +303,22 @@ test("workloop view surfaces blocked env/autonomy/notifications/approvals and su
     await flush(app)
     const frame = app.captureCharFrame()
     expect(frame).toContain("suspended")
-    expect(frame).toContain("Autonomy suspended: 连续 3 拍无候选")
     expect(frame).toContain("tick #12")
-    expect(frame).toContain("Pending approvals")
-    expect(frame).toContain("git_push")
-    expect(frame).toContain("Unread notifications")
-    expect(frame).toContain("Workloop task blocked: B1")
-    expect(frame).toContain("auto retry in")
-    expect(frame).toContain("environment blocked: execution failed: OpenCode Go is active")
-    expect(frame).toContain("infra failures 3")
-
-    // t retry：调用 control retry 并提示成功；不会对 running/done 误触发（这里只验证可重试的 blocked）。
-    harness.commands.find((command) => command.bind === "t")?.run()
-    await flush(app)
-    expect(harness.calls.control[0]).toEqual({ action: "retry", code: "B1" })
-    expect(harness.calls.toasts.at(-1)).toMatchObject({ message: "retry ok", variant: "success" })
-
-    // p 在 suspended 状态下执行 resume_autonomy。
-    harness.commands.find((command) => command.bind === "p")?.run()
-    await flush(app)
-    expect(harness.calls.control[1]).toEqual({ action: "resume_autonomy" })
-
-    // a 确认全部未读通知。
-    harness.commands.find((command) => command.bind === "a")?.run()
-    await flush(app)
-    expect(harness.calls.ack[0]).toEqual({ all: true })
-
-    // y 审批唯一 pending approval（mock confirm=true，单条无需 select）。
-    harness.commands.find((command) => command.bind === "y")?.run()
-    await flush(app)
-    expect(harness.calls.decideApproval[0]).toEqual({ id: "a1", decision: "approve" })
-
-    // x 取消前先 confirm，然后调用 control cancel。
-    harness.commands.find((command) => command.bind === "x")?.run()
-    await flush(app)
-    expect(harness.calls.control[2]).toEqual({ action: "cancel", code: "B1" })
+    expect(frame).toContain("suspended: 连续 3 拍无候选")
+    expect(frame).toContain("unread 1")
+    expect(frame).toContain("approvals 1")
+    expect(frame).toContain("blocked (environment) · execution failed: OpenCode Go is active")
+    expect(frame).toContain("retry in")
+    expect(frame).not.toContain("Pending approvals")
+    expect(frame).not.toContain("Unread notifications")
+    expect(frame).not.toContain("infra failures 3")
+    expect(frame).not.toContain("environment blocked:")
+    // TUI 极简面板只保留导航/刷新/视图/打开 Web 键，不再承载写操作控制。
+    const binds = harness.commands.map((command) => command.bind).sort()
+    expect(binds).toEqual(["escape", "o", "r", "v"])
+    expect(harness.calls.control).toEqual([])
+    expect(harness.calls.ack).toEqual([])
+    expect(harness.calls.decideApproval).toEqual([])
   } finally {
     app.renderer.destroy()
   }
@@ -404,7 +387,7 @@ test("workloop sidebar and footer status show live visibility and stay hidden wh
     expect(frame).toContain("R1 Running task")
     expect(frame).toContain("✗ B1 [environment] env unavailable")
     expect(frame).toContain("running 1 · blocked 1 · pending 1 · done 0")
-    expect(frame).toContain("✗ wl R1 2s · 1 blocked")
+    expect(frame).toContain("✗ wl R1 p90 · attempt 1/2 · active · 2s · 1 blocked")
   } finally {
     app.renderer.destroy()
   }
@@ -560,9 +543,10 @@ test("workloop DAG view groups tasks by dependency layer and shows executing/blo
     expect(frame).toContain("blocked (task) · dev:fail exit 1")
     expect(frame).toContain("WAIT Waiting join")
     expect(frame).toContain("not started · waiting on RUN, BLOCK")
-    expect(frame).toContain("DAG · layer 1/2")
-    expect(frame).toContain("Depends on: BASE [done]")
-    expect(frame).toContain("Unlocks: WAIT [pending]")
+    expect(frame).toContain("o web")
+    expect(frame).not.toContain("DAG · layer 1/2")
+    expect(frame).not.toContain("Depends on: BASE [done]")
+    expect(frame).not.toContain("Unlocks: WAIT [pending]")
 
     // v 在 DAG 与平铺列表间切换。
     harness.commands.find((command) => command.bind === "v")?.run()

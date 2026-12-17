@@ -19,6 +19,7 @@ import { ServiceRegistration } from "./services/service-registration"
 import { RemoteTunnel } from "./services/remote-tunnel"
 import { WebUi } from "./services/web-ui"
 import { databasePath } from "./database-path"
+import { startWorkloopServiceSupervisor } from "./services/workloop-service-supervisor"
 
 export type Mode = "default" | "service" | "stdio"
 
@@ -204,6 +205,14 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
         }),
       )
       if (server === undefined) return
+      // 独立 workloop Web 管理台子进程：仅随 managed service 启动/停止/重启，失败自动退避重启且不阻断主 server。
+      if (options.mode === "service") {
+        yield* startWorkloopServiceSupervisor({
+          dataDirectory: global.data,
+          stateDirectory: global.state,
+          parentPid: process.pid,
+        })
+      }
       if (registrationFile !== undefined && config.remote !== undefined && NetAddress.isInetAddress(server.address)) {
         const bound = NetAddress.formatIp(server.address.address)
         // A wildcard bind also listens on loopback, which is all the tunnel needs to reach.

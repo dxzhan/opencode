@@ -28,7 +28,7 @@ import { Effect, Schema } from "effect"
  *   * reconcile/scan 使用 JSON 解析，坏 JSON 值会被跳过（不猜测修复），audit 时需关注解码统计。
  */
 // harness.db 自有 schema 版本：每次结构性变更必须递增，并在 migrate() 中提供从旧版本迁移的前置备份与校验。
-export const HARNESS_DB_SCHEMA_VERSION = 2
+export const HARNESS_DB_SCHEMA_VERSION = 3
 export const DEFAULT_BACKUP_INTERVAL_MS = 6 * 60 * 60 * 1000
 export const DEFAULT_BACKUP_KEEP_COUNT = 14
 export const DEFAULT_BACKUP_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
@@ -39,6 +39,13 @@ export const DEFAULT_COMPLETED_TASK_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 export const DEFAULT_READ_NOTIFICATION_RETENTION_MS = 14 * 24 * 60 * 60 * 1000
 export const DEFAULT_NOTIFICATION_RETENTION_MS = 90 * 24 * 60 * 60 * 1000
 export const DEFAULT_APPROVAL_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
+// workloop service 自有观测表保留策略（不触碰官方数据库；独立 harness.db 内的表与迁移）。
+export const DEFAULT_SERVICE_EVENT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
+export const DEFAULT_SERVICE_AUDIT_RETENTION_MS = 180 * 24 * 60 * 60 * 1000
+export const DEFAULT_SERVICE_METRIC_RETENTION_MS = 14 * 24 * 60 * 60 * 1000
+export const DEFAULT_SERVICE_EVENT_KEEP_COUNT = 50_000
+export const DEFAULT_SERVICE_AUDIT_KEEP_COUNT = 10_000
+export const DEFAULT_SERVICE_METRIC_KEEP_COUNT = 200_000
 
 export function harnessDbPath(dataDirectory: string): string {
   return join(resolve(dataDirectory), "harness", "harness.db")
@@ -159,11 +166,119 @@ export interface HarnessLeases {
   readonly inspect: (name: string) => HarnessLeaseRecord | undefined
 }
 
+export type ServiceEventLevel = "info" | "warning" | "error"
+
+export interface ServiceEventInput {
+  readonly projectDirectory: string
+  readonly kind: string
+  readonly message: string
+  readonly level?: ServiceEventLevel
+  readonly taskCode?: string
+  readonly data?: unknown
+  readonly at?: number
+}
+
+export interface ServiceEvent {
+  readonly id: number
+  readonly projectDirectory: string
+  readonly at: number
+  readonly kind: string
+  readonly level: ServiceEventLevel
+  readonly taskCode?: string
+  readonly message: string
+  readonly data?: unknown
+}
+
+export interface ServiceAuditInput {
+  readonly actor: string
+  readonly action: string
+  readonly result: string
+  readonly projectDirectory?: string
+  readonly target?: string
+  readonly detail?: unknown
+  readonly at?: number
+}
+
+export interface ServiceAudit {
+  readonly id: number
+  readonly projectDirectory?: string
+  readonly at: number
+  readonly actor: string
+  readonly action: string
+  readonly target?: string
+  readonly result: string
+  readonly detail?: unknown
+}
+
+export interface ServiceMetricInput {
+  readonly projectDirectory: string
+  readonly name: string
+  readonly value: number
+  readonly detail?: unknown
+  readonly at?: number
+}
+
+export interface ServiceMetric {
+  readonly id: number
+  readonly projectDirectory: string
+  readonly at: number
+  readonly name: string
+  readonly value: number
+  readonly detail?: unknown
+}
+
+export interface ServicePruneOptions {
+  readonly now?: number
+  readonly eventRetentionMs?: number
+  readonly auditRetentionMs?: number
+  readonly metricRetentionMs?: number
+  readonly eventKeepCount?: number
+  readonly auditKeepCount?: number
+  readonly metricKeepCount?: number
+}
+
+export interface ServicePruneResult {
+  readonly events: number
+  readonly audits: number
+  readonly metrics: number
+  readonly total: number
+}
+
+/**
+ * workloop service 观测/审计/采样存储接口（独立 harness.db 自有表，不改官方数据库）。
+ * 供独立 workloop-service 子进程通过同一 harness.db 连接读写；所有 JSON 列解码失败视为缺失，不猜测修复。
+ */
+export interface HarnessServiceStore {
+  readonly appendEvent: (input: ServiceEventInput) => ServiceEvent
+  readonly listEvents: (options?: {
+    readonly projectDirectory?: string
+    readonly since?: number
+    readonly limit?: number
+    readonly kind?: string
+  }) => ServiceEvent[]
+  readonly appendAudit: (input: ServiceAuditInput) => ServiceAudit
+  readonly listAudit: (options?: {
+    readonly projectDirectory?: string
+    readonly since?: number
+    readonly limit?: number
+    readonly action?: string
+  }) => ServiceAudit[]
+  readonly appendMetric: (input: ServiceMetricInput) => ServiceMetric
+  readonly listMetrics: (options: {
+    readonly projectDirectory: string
+    readonly name?: string
+    readonly since?: number
+    readonly limit?: number
+  }) => ServiceMetric[]
+  readonly pruneServiceData: (options?: ServicePruneOptions) => ServicePruneResult
+}
+
 export interface HarnessDb {
   readonly path: string
   readonly backupDirectory: string
   readonly storage: StorageDomain
   readonly leases: HarnessLeases
+  readonly service: HarnessServiceStore
   readonly version: number
   readonly close: () => void
   readonly backup: (now?: number) => HarnessBackupResult
@@ -291,6 +406,50 @@ function migrate(db: DatabaseSync): void {
           acquired_at INTEGER NOT NULL,
           expires_at INTEGER NOT NULL
         )
+      `)
+    }
+    if (current < 3) {
+      // v3 新增 workloop service 自有观测/审计/采样表（事件流、写操作审计、心跳与状态趋势）。
+      // 只操作独立 harness.db，绝不新增/修改官方 opencode.db 表。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS harness_service_event (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_directory TEXT NOT NULL,
+          at INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          level TEXT NOT NULL,
+          task_code TEXT,
+          message TEXT NOT NULL,
+          data_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_harness_service_event_project_at
+          ON harness_service_event (project_directory, at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_harness_service_event_at
+          ON harness_service_event (at DESC, id DESC);
+        CREATE TABLE IF NOT EXISTS harness_service_audit (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_directory TEXT,
+          at INTEGER NOT NULL,
+          actor TEXT NOT NULL,
+          action TEXT NOT NULL,
+          target TEXT,
+          result TEXT NOT NULL,
+          detail_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_harness_service_audit_at
+          ON harness_service_audit (at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_harness_service_audit_project_at
+          ON harness_service_audit (project_directory, at DESC, id DESC);
+        CREATE TABLE IF NOT EXISTS harness_service_metric (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_directory TEXT NOT NULL,
+          at INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          value REAL NOT NULL,
+          detail_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_harness_service_metric_project_name_at
+          ON harness_service_metric (project_directory, name, at DESC, id DESC);
       `)
     }
     db.exec(`PRAGMA user_version = ${HARNESS_DB_SCHEMA_VERSION}`)
@@ -922,6 +1081,221 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
       ),
   }
 
+  const parseStoredJson = (value: unknown): unknown => {
+    if (typeof value !== "string" || value === "") return undefined
+    try {
+      return JSON.parse(value) as unknown
+    } catch {
+      return undefined
+    }
+  }
+
+  const changesOf = (result: unknown): number => {
+    if (typeof result !== "object" || result === null || !("changes" in result)) return 0
+    const changes = (result as { changes?: unknown }).changes
+    return typeof changes === "number" ? changes : Number(changes ?? 0)
+  }
+
+  const service: HarnessServiceStore = {
+    appendEvent: (input) =>
+      withRecovery((current) => {
+        const at = input.at ?? Date.now()
+        const level = input.level ?? "info"
+        const dataJson = input.data === undefined ? null : JSON.stringify(input.data)
+        const result = current.db
+          .prepare(
+            "INSERT INTO harness_service_event (project_directory, at, kind, level, task_code, message, data_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(input.projectDirectory, at, input.kind, level, input.taskCode ?? null, input.message, dataJson)
+        return {
+          id: Number(result.lastInsertRowid),
+          projectDirectory: input.projectDirectory,
+          at,
+          kind: input.kind,
+          level,
+          ...(input.taskCode === undefined ? {} : { taskCode: input.taskCode }),
+          message: input.message,
+          ...(input.data === undefined ? {} : { data: input.data }),
+        }
+      }),
+    listEvents: (options = {}) =>
+      withRecovery((current) => {
+        const clauses: string[] = []
+        const params: Array<string | number> = []
+        if (options.projectDirectory !== undefined) {
+          clauses.push("project_directory = ?")
+          params.push(options.projectDirectory)
+        }
+        if (options.since !== undefined) {
+          clauses.push("at >= ?")
+          params.push(options.since)
+        }
+        if (options.kind !== undefined) {
+          clauses.push("kind = ?")
+          params.push(options.kind)
+        }
+        const limit = Math.max(1, Math.min(1_000, Math.floor(options.limit ?? 200)))
+        const sql = `SELECT id, project_directory, at, kind, level, task_code, message, data_json FROM harness_service_event${
+          clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : ""
+        } ORDER BY at DESC, id DESC LIMIT ?`
+        const rows = current.db.prepare(sql).all(...params, limit) as ReadonlyArray<Record<string, unknown>>
+        return rows.map((row) => ({
+          id: Number(row.id),
+          projectDirectory: String(row.project_directory),
+          at: Number(row.at),
+          kind: String(row.kind),
+          level: (row.level === "warning" || row.level === "error" ? row.level : "info") as ServiceEventLevel,
+          ...(row.task_code === null || row.task_code === undefined ? {} : { taskCode: String(row.task_code) }),
+          message: String(row.message),
+          ...(row.data_json === null || row.data_json === undefined
+            ? {}
+            : { data: parseStoredJson(row.data_json) }),
+        }))
+      }),
+    appendAudit: (input) =>
+      withRecovery((current) => {
+        const at = input.at ?? Date.now()
+        const detailJson = input.detail === undefined ? null : JSON.stringify(input.detail)
+        const result = current.db
+          .prepare(
+            "INSERT INTO harness_service_audit (project_directory, at, actor, action, target, result, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            input.projectDirectory ?? null,
+            at,
+            input.actor,
+            input.action,
+            input.target ?? null,
+            input.result,
+            detailJson,
+          )
+        return {
+          id: Number(result.lastInsertRowid),
+          ...(input.projectDirectory === undefined ? {} : { projectDirectory: input.projectDirectory }),
+          at,
+          actor: input.actor,
+          action: input.action,
+          ...(input.target === undefined ? {} : { target: input.target }),
+          result: input.result,
+          ...(input.detail === undefined ? {} : { detail: input.detail }),
+        }
+      }),
+    listAudit: (options = {}) =>
+      withRecovery((current) => {
+        const clauses: string[] = []
+        const params: Array<string | number> = []
+        if (options.projectDirectory !== undefined) {
+          clauses.push("(project_directory = ? OR project_directory IS NULL)")
+          params.push(options.projectDirectory)
+        }
+        if (options.since !== undefined) {
+          clauses.push("at >= ?")
+          params.push(options.since)
+        }
+        if (options.action !== undefined) {
+          clauses.push("action = ?")
+          params.push(options.action)
+        }
+        const limit = Math.max(1, Math.min(1_000, Math.floor(options.limit ?? 200)))
+        const sql = `SELECT id, project_directory, at, actor, action, target, result, detail_json FROM harness_service_audit${
+          clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : ""
+        } ORDER BY at DESC, id DESC LIMIT ?`
+        const rows = current.db.prepare(sql).all(...params, limit) as ReadonlyArray<Record<string, unknown>>
+        return rows.map((row) => ({
+          id: Number(row.id),
+          ...(row.project_directory === null || row.project_directory === undefined
+            ? {}
+            : { projectDirectory: String(row.project_directory) }),
+          at: Number(row.at),
+          actor: String(row.actor),
+          action: String(row.action),
+          ...(row.target === null || row.target === undefined ? {} : { target: String(row.target) }),
+          result: String(row.result),
+          ...(row.detail_json === null || row.detail_json === undefined
+            ? {}
+            : { detail: parseStoredJson(row.detail_json) }),
+        }))
+      }),
+    appendMetric: (input) =>
+      withRecovery((current) => {
+        const at = input.at ?? Date.now()
+        const detailJson = input.detail === undefined ? null : JSON.stringify(input.detail)
+        const result = current.db
+          .prepare(
+            "INSERT INTO harness_service_metric (project_directory, at, name, value, detail_json) VALUES (?, ?, ?, ?, ?)",
+          )
+          .run(input.projectDirectory, at, input.name, input.value, detailJson)
+        return {
+          id: Number(result.lastInsertRowid),
+          projectDirectory: input.projectDirectory,
+          at,
+          name: input.name,
+          value: input.value,
+          ...(input.detail === undefined ? {} : { detail: input.detail }),
+        }
+      }),
+    listMetrics: (options) =>
+      withRecovery((current) => {
+        const clauses = ["project_directory = ?"]
+        const params: Array<string | number> = [options.projectDirectory]
+        if (options.name !== undefined) {
+          clauses.push("name = ?")
+          params.push(options.name)
+        }
+        if (options.since !== undefined) {
+          clauses.push("at >= ?")
+          params.push(options.since)
+        }
+        const limit = Math.max(1, Math.min(5_000, Math.floor(options.limit ?? 1_000)))
+        const rows = current.db
+          .prepare(
+            `SELECT id, project_directory, at, name, value, detail_json FROM harness_service_metric WHERE ${clauses.join(
+              " AND ",
+            )} ORDER BY at DESC, id DESC LIMIT ?`,
+          )
+          .all(...params, limit) as ReadonlyArray<Record<string, unknown>>
+        return rows
+          .map((row) => ({
+            id: Number(row.id),
+            projectDirectory: String(row.project_directory),
+            at: Number(row.at),
+            name: String(row.name),
+            value: Number(row.value),
+            ...(row.detail_json === null || row.detail_json === undefined
+              ? {}
+              : { detail: parseStoredJson(row.detail_json) }),
+          }))
+          .reverse()
+      }),
+    pruneServiceData: (options = {}) =>
+      withRecovery((current) => {
+        const now = options.now ?? Date.now()
+        const eventCutoff = now - (options.eventRetentionMs ?? DEFAULT_SERVICE_EVENT_RETENTION_MS)
+        const auditCutoff = now - (options.auditRetentionMs ?? DEFAULT_SERVICE_AUDIT_RETENTION_MS)
+        const metricCutoff = now - (options.metricRetentionMs ?? DEFAULT_SERVICE_METRIC_RETENTION_MS)
+        const eventKeep = Math.max(1, Math.floor(options.eventKeepCount ?? DEFAULT_SERVICE_EVENT_KEEP_COUNT))
+        const auditKeep = Math.max(1, Math.floor(options.auditKeepCount ?? DEFAULT_SERVICE_AUDIT_KEEP_COUNT))
+        const metricKeep = Math.max(1, Math.floor(options.metricKeepCount ?? DEFAULT_SERVICE_METRIC_KEEP_COUNT))
+        const pruneTable = (table: string, cutoff: number, keep: number): number => {
+          let removed = changesOf(
+            current.db.prepare(`DELETE FROM ${table} WHERE at < ?`).run(cutoff),
+          )
+          removed += changesOf(
+            current.db
+              .prepare(
+                `DELETE FROM ${table} WHERE id IN (SELECT id FROM ${table} ORDER BY id DESC LIMIT -1 OFFSET ?)`,
+              )
+              .run(keep),
+          )
+          return removed
+        }
+        const events = pruneTable("harness_service_event", eventCutoff, eventKeep)
+        const audits = pruneTable("harness_service_audit", auditCutoff, auditKeep)
+        const metrics = pruneTable("harness_service_metric", metricCutoff, metricKeep)
+        return { events, audits, metrics, total: events + audits + metrics }
+      }),
+  }
+
   const initialCleanup = cleanup()
   if (initialCleanup.total > 0) {
     record({
@@ -937,6 +1311,7 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
     backupDirectory,
     storage,
     leases,
+    service,
     version: HARNESS_DB_SCHEMA_VERSION,
     close: () => {
       if (closed) return
