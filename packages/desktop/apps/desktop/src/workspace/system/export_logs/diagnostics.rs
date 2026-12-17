@@ -3,7 +3,8 @@
 //! Captures lightweight, owned, `Send + 'static` JSON snapshots on the UI thread in `< 1 ms`
 //! without touching disk or starting background samplers. Worker-thread finalization adds
 //! disk-backed fallback metadata (`browser.json` installed version, `crash.json` `last-exit.bin`
-//! fallback) and runs every JSON document through [`super::redact::Redactor::redact_json`].
+//! fallback, `updater.json` persisted store state) and runs every JSON document through
+//! [`super::redact::Redactor::redact_json`].
 
 use std::path::Path;
 
@@ -22,9 +23,11 @@ use super::crash::build_crash_json;
 use super::perf_export::pacing_str;
 use super::perf_v1::build_perf_pair;
 use super::redact::Redactor;
+use super::updater::build_updater_json;
 use crate::App;
 use crate::launch::last_exit::{self, Previous};
 use crate::plugin_host::{Life, Tier};
+use crate::updater::DiagnosticSnapshot;
 
 const MAX_PLUGIN_CONSOLE_ERRORS: usize = 200;
 
@@ -38,6 +41,7 @@ pub(super) struct DiagnosticBundle {
     pub(super) servers: Value,
     pub(super) browser: Value,
     pub(super) previous_exit: Option<Previous>,
+    pub(super) updater: DiagnosticSnapshot,
 }
 
 /// Captures all structured diagnostic snapshots synchronously on the UI thread (zero disk I/O).
@@ -52,6 +56,7 @@ pub(super) fn capture(app: &App, iso: &str) -> DiagnosticBundle {
         servers: build_servers_json(app),
         browser: build_browser_json(app),
         previous_exit: last_exit::peek_previous(),
+        updater: crate::updater::diagnostic_snapshot(app),
     }
 }
 
@@ -71,8 +76,9 @@ pub(super) fn finalize(
         );
     }
     let crash = build_crash_json(bundle.previous_exit, iso, data_dir, logs_dir);
+    let updater = build_updater_json(&bundle.updater, iso);
 
-    let mut docs: [(&'static str, Value); 8] = [
+    let mut docs: [(&'static str, Value); 9] = [
         ("perf.json", bundle.perf),
         ("perf/rune-perf-v1.json", bundle.perf_v1),
         ("system.json", bundle.system),
@@ -81,6 +87,7 @@ pub(super) fn finalize(
         ("servers.json", bundle.servers),
         ("browser.json", bundle.browser),
         ("crash.json", crash),
+        ("updater.json", updater),
     ];
     let mut out = Vec::with_capacity(docs.len());
     for (name, val) in &mut docs {
@@ -274,27 +281,18 @@ fn build_settings_json(st: &Settings) -> Value {
     s.insert("smoothTimelineV2".into(), st.smooth_timeline().into());
     s.insert("styledMenus".into(), st.styled_menus().into());
     s.insert("timelineTiles".into(), st.timeline_tiles().into());
-    s.insert("tabLayout".into(), st.tab_layout.name().into());
     s.insert("effectiveTabLayout".into(), st.effective_tab_layout().name().into());
-    s.insert("navigation".into(), st.navigation.name().into());
-    s.insert("tabGrouping".into(), st.tab_grouping.name().into());
     s.insert("sharedSidePanel".into(), st.shared_side_panel.into());
-    s.insert("sidebarOrganize".into(), st.sidebar_organize.name().into());
     s.insert("mobileDiffWrap".into(), st.mobile_diff_wrap.into());
     s.insert("mobileTitlebarPosition".into(), st.mobile_titlebar.name().into());
-    s.insert("tabGroups".into(), st.tab_groups().into());
-    s.insert("sidebarSections".into(), st.sidebar_sections().into());
     s.insert("snoozeTabs".into(), st.snooze_tabs().into());
     s.insert(
         "newNavigation".into(),
         json!({
-            "enabled": st.new_navigation.enabled,
             "mode": st.new_navigation.mode.name(),
             "tabPosition": st.new_navigation.tab_position.name(),
             "groupBy": st.new_navigation.group_by.name(),
             "rowDetails": st.new_navigation.row_details.name(),
-            "show": st.new_navigation.show.name(),
-            "showDays": st.new_navigation.show_days,
             "subagents": st.new_navigation.subagents,
             "archived": st.new_navigation.archived,
             "runningAtBottom": st.new_navigation.running_at_bottom,
@@ -304,8 +302,6 @@ fn build_settings_json(st: &Settings) -> Value {
     s.insert("showAgentPicker".into(), st.show_agent.into());
     s.insert("foldUserMessages".into(), st.fold_user.into());
     s.insert("followUpBehavior".into(), st.follow_up.name().into());
-    s.insert("questionSubmitKey".into(), st.question_submit.name().into());
-    s.insert("questionComposer".into(), st.question_composer().into());
     s.insert("newCodeModeTimeline".into(), st.new_code_mode_timeline().into());
     s.insert("transcriptMedia".into(), st.transcript_media().into());
     s.insert("modelPresets".into(), st.model_presets().into());

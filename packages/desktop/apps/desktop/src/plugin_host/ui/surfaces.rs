@@ -77,7 +77,7 @@ pub(super) fn render_opt_lazy(
         (
             crate::settings::rows_wrap(),
             crate::settings::compact(),
-            crate::settings::search::reveal_stamp(app),
+            crate::settings::reveal_stamp_app(app),
         )
     });
     let panel_scale = (surface.starts_with("panel:") || surface.starts_with("file:"))
@@ -114,6 +114,8 @@ pub(super) fn render_opt_lazy(
         let embed_guard = crate::plugin_host::native::embeds::begin_surface_render();
         let dnd_guard = super::dnd::begin_surface_render(surface);
         let _split_guard = super::split_pane::begin_surface_render();
+        #[cfg(not(target_arch = "wasm32"))]
+        let _browser_surface_guard = crate::surfaces::browser::view::begin_surface_render();
         let perf_spans = crate::shell::perf::active_span_handle(app);
         let perf_label = perf_spans.as_ref().map(|_| crate::shell::perf::spans::bundled_plugin_label(plugin.tier, &plugin.manifest.id));
         let (res, rec) = crate::shell::perf::spans::record_opt(
@@ -177,6 +179,7 @@ pub(super) fn render_opt_lazy(
         } else { reads.insert(surface.to_owned(), read); }
         drop(reads);
         services::timeline::invalidate_reader_cache();
+        services::composer_state::refresh_composer_text_observers(app);
         plugins.renders.set(plugins.renders.get() + 1);
     } else if !matches!(outcome, Miss::Errored) { plugins.hits.set(plugins.hits.get() + 1); }
     // Nested renders (a file viewer inside `ui.codeView`) propagate reads to the enclosing surface.
@@ -522,7 +525,7 @@ fn page_actions(app: &App, p: &Pal, i: usize, spec: &opencode_plugin_spec::Setti
 }
 
 fn page_body(app: &App, p: &Pal, i: usize, spec: &opencode_plugin_spec::SettingsPageSpec, f: &JsFn) -> El {
-    let target = crate::settings::search::revealed_target(app).map(str::to_owned);
+    let target = crate::settings::revealed_target_app(app).map(str::to_owned);
     with_join2("page:", &spec.id, |surf| {
         render(app, p, i, surf, f, map([("target", target.map_or(Data::Nil, Data::String))]))
     })
@@ -555,8 +558,8 @@ pub fn settings_pages(app: &App, p: &Pal, page: &str) -> Vec<El> {
     let layout = (crate::settings::rows_wrap(), crate::settings::compact());
     let pal_key = (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp());
     let locale = opencode_i18n::locale().id();
-    let target = crate::settings::search::revealed_target(app);
-    let reveal = crate::settings::search::reveal_stamp(app);
+    let target = crate::settings::revealed_target_app(app);
+    let reveal = crate::settings::reveal_stamp_app(app);
     found
         .into_iter()
         .filter_map(|(i, key, spec, f)| {

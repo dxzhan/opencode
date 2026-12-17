@@ -474,11 +474,7 @@ impl App {
             self.worktree_updated(project);
         }
         if ty == "plugin.updated" {
-            crate::settings::pages::extensions::on_plugin_updated(self);
-            crate::settings::pages::project_extensions::on_updated(
-                self,
-                data["eventLocation"]["directory"].as_str(),
-            );
+            crate::settings::on_invalidate(self, crate::settings::SettingsInvalidation::PluginUpdated(data["eventLocation"]["directory"].as_str()));
         }
         #[cfg(not(target_arch = "wasm32"))]
         match ty {
@@ -576,11 +572,7 @@ impl App {
                     .slots
                     .get_mut(&crate::question::QUESTION)
                     .forget(rid);
-                self.kernel
-                    .slots
-                    .get_mut(&crate::permission::PERMISSION_SENT)
-                    .0
-                    .remove(rid);
+                self.remove_permission_sent(rid);
                 false
             }
             _ => false,
