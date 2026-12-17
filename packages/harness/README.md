@@ -12,6 +12,7 @@ OpenCode 原生内置的 harness 能力包。独立组织，尽量只通过一�
 
 2. **原生记忆系统整合**
    - 与 OpenCode 已有个人工作区 `HomeMemoryPlugin` 对齐：`<global.data>/files/memory/projects/<project>/`（`<project>` 为项目目录名的安全化名称）；旧 `.ai/` 抽取副本位于其中的 `harness/` 子目录。
+   - **路径决策（2026-12-17 确认，长期有效）**：沿用 OpenCode 官方个人工作区 `<global.data>/files/memory/projects/<project>/harness/` 作为项目相关内容的**唯一真源**；不启用 `~/.ai/project/`，不做向 `~/.ai/project` 的迁移或双写。harness memory/autonomy/pipeline/workloop service 配置读写全部同源走该路径；旧项目 `<project>/.ai/` 仅保留只读兼容回退。
    - 启动时把项目旧的 `.ai/` 文档**复制抽取**到全局项目记忆目录（跳过 `state/`/`.git/`/`node_modules/`，不覆盖已有全局版本，不删除项目原文件）；相同内容记为 `unchanged`，内容不同记为 `conflict` 且保留全局版本，不在重复抽取时重复复制。
    - 抽取过程在 `<global.data>/files/memory/projects/<project>/harness/.import.json` 写入可核验 manifest：含 `schemaVersion`、项目/源/目标路径、本次 `copied`/`skipped`/`unchanged`/`conflicts`，以及每个文件的 `entries[]`（相对 `path`、`sourceSha256`、`targetSha256`、`sha256`、`size`、`status`），可用 SHA-256 复核全局副本与源文件。
    - `memory` 工具支持 `read/write/list/search/delete/path`：读写均落在全局项目记忆目录，不写入项目目录；读取/列表/搜索保持 global 优先、旧项目 `.ai/` 只读回退（来源标记 `global`/`legacy`，`list`/`search` 跳过内部 manifest 与运行时 `state/`）。`write`/`delete` 拒绝路径逃逸，并禁止覆盖或删除抽取的 `.import.json`；`delete` 只删除全局副本，不触碰项目旧 `.ai/`。`path` 返回当前项目的全局记忆目录。
