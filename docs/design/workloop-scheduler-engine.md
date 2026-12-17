@@ -6,6 +6,7 @@
 - 最高纪律（一）：**能力固化优先于模型自律**。凡是能机械判定的约束，必须落到代码、事务、hook、门禁与测试，不依赖模型遵循 prompt。
 - 最高纪律（二）：**存量影响评估与平滑演进优先**。所有功能推进必须先列出受影响存量对象（DB/KV/任务/审批/配置/API/TUI/插件/旧脚本/用户 `~/.ai`/OpenSpec change 等）、兼容/迁移/回滚/灰度/观测/停机窗口与验证测试；缺影响矩阵或兼容/回滚方案的设计/阶段不得进入实现或验收；升级必须 feature flag 控制、自动备份后迁移、旧路径只读可回退，至少保留一个发布周期并显式废弃计划；禁止静默破坏存量或覆盖用户数据。
 - 最高纪律（三）：**自动处理优先、最小打扰**。除非确有必要（人机闸门审批、用户修改文件的升级冲突、needs_input/需人工决策、失败/阻塞/不可逆/资源耗尽/安全拒绝），用户应无感：同步补齐、未改默认自动升级、备份/清理/裁剪、迁移、重试/恢复/续作/重派、标准档位降级、读入内嵌默认回退、doctor 安全补齐等全部由应用自动完成并留审计/事件，不弹交互、不阻塞启动、不发无行动价值通知；禁止每拍刷屏/重复提醒/启动交互问答；用户主动查看时通过 TUI/`status`/`doctor` 可完整审计。
+- 最高纪律（四）：**步步为营、有序稳健推进**。任务划分与实施必须按可独立交付的垂直切片推进：每一步只做当前 DAG 节点，完成并通过本步可运行交付、自动验证、客观评价、回滚/兼容测试后才进入下一步；每步必须交付可运行、可验证、可评价的内容，禁止大爆炸式多能力混合提交、半成品、占位 stub/死代码、只写表不跑通、只写接口无实现或以"下一步再接"为名留下不可运行状态。
 
 ## 0. 评审修订摘要（本轮采纳的共识）
 
@@ -469,6 +470,25 @@ verifying --crash/lease expire/cancel--> failed/cancelled 或 stalled 后重试�
   - 用户无感知时数据仍完整：TUI 状态指示/`scheduler status`/`harness status/doctor` 可随时查看真实状态、pending 冲突、迁移报告、备份与事件；不把“无打扰”做成“黑盒/静默失败”。
 - **验收**：模拟日常同步/迁移/重试/清理/正常恢复/标准 effort 降级全程 0 用户 prompt、0 attention 通知、启动不阻塞；只有注入 approval/needs_input/真实冲突/失败耗尽/健康事故才产生 attention；相同异常重复 tick 通知数不增长；所有自动动作有事件/报告可审计；失败或只读降级绝不静默吞错（写入 warning/error 状态与 doctor 可见）。
 
+## 10.8 步步为营的切片与交付规范（最高纪律四的执行规范）
+
+- **最小交付单元 = 一个可独立验收的 DAG 任务切片**：
+  - 一个任务只解决一个可命名能力/迁移，过大必须拆成多个子任务（依赖列表显式声明），每个子任务自身满足本节全部出口条件；禁止一个任务里混入多个未完成能力。
+  - 主流程只按 DAG ready 顺序推进（默认项目串行）；当前任务未通过出口门禁不得开始后继；并行仅允许独立且各自可运行验证的分支。
+  - 实施前写清执行四元组：`deliverable`（交付物/用户可见行为）、`verify_commands`（可执行命令+期望退出码）、`evaluation`（客观评价指标/对比/证据）、`rollback`（feature flag 关/备份/回滚命令/旧路径兼容）；缺少任一项不得开始/标 done。
+- **每一步都必须可运行**：
+  - 不得停留在 schema-only/interface-only/stub：每个切片要落地到真实可运行入口（插件工具/CLI/`harness doctor`/调度循环/迁移命令/测试 harness），feature flag 关闭时旧行为不变且可运行；开启时新行为可运行（至少 `doctor`/smoke/test 可触发并产出真实结果）。
+  - 需要用到的接口与 fake driver/contract test 在同一 slice 内完成，不把未接线代码留到后续；暂未暴露给用户的能力至少有内部可运行测试入口和可观测状态，不伪装成生产可用。
+- **每一步都必须可验证**：
+  - 阶段门禁命令（如 `cd packages/harness && bun test && bun run typecheck:tsc`，以及该 slice 新增的 doctor/smoke/迁移测试）全部退出码 0；
+  - 同时包含反向样本（故意违规/损坏/并发/故障注入必须被拒或显式失败）、旧数据/旧行为回归、feature flag 关/开两条路径、rollback/migration 测试；
+  - 不用"跑通了/模型自述完成"替代证据；流水线 `dev/test/doc` 证据、命令输出、日志路径与实际断言必须可复现。
+- **每一步都必须可评价**：
+  - 实施前定义可量化/可复现的评价判据（功能断言、性能/延迟/内存前后对比、迁移计数、通知/打扰计数、可观测 SLA、用户可见行为变化等），完成后产出评价结果（测试输出/benchmark/doctor report/指标基线），不达标回退或不进下一步；
+  - 每个 slice 更新文档/changelog/废弃窗口（doc-freshness 登记门禁），并记录本步存量影响/兼容/迁移/回滚/灰度/遗留风险（最高纪律二）；新增后续事项登记为独立 pending/task，不藏在主路径。
+- **每步发布与回退**：每步可独立提交/部署/回滚（feature flag 默认遵循仓库规则关闭 release，本地/测试可开）；部署前校验备份/迁移/旧路径只读兼容；回滚命令/测试在同一 slice 交付并演练通过；不允许"只能前进不能退回"的步骤。
+- **交付证据包**：每个任务完成时产出可审计证据（命令+退出码+日志/报告路径+指标+diff摘要+flag/回滚验证+存量影响矩阵），存入 workloop evidence/评审记录；缺证据即视为未完成，不得进入下一 DAG 节点。
+
 ## 11. 非目标与剩余风险
 
 - 不做多主机分布式 SQLite/网络文件系统队列；首版单机本地 `harness.db`（与独立库定位一致）。
@@ -529,6 +549,12 @@ verifying --crash/lease expire/cancel--> failed/cancelled 或 stalled 后重试�
 - 仅封闭 attention 集触发打扰；同一事件多拍重复 tick 不重复通知（去重窗口/状态不变不重发）；进度摘要默认只写被动 feed/TUI，除非用户显式开启 push。
 - 失败/不可判定/只读/冲突不静默：生成明确状态/错误码/doctor 报告/pending；不覆盖用户文件；降级仍运行但可查。
 
+### 12.9 步步为营交付门禁验收
+
+- 每个 DAG 任务完成后必须提供：可运行入口演示/命令（flag 关/开各一次）、自动测试+反向样本+旧回归+回滚/迁移测试全部通过、客观评价结果（指标/报告）、文档/废弃计划更新、存量影响矩阵、feature flag/回滚演练记录。
+- 缺少任一项（含 `verify_commands`/`evaluation`/`rollback`/`deliverable` 任一为空，或存在未接线 stub/placeholder/未运行分支）→ 该步不得标 done，后继任务不得开始；门禁由任务 brief/evidence schema 与流水线检查机械判定。
+- 多能力任务若无法在一个小切片内同时满足可运行/可验证/可评价/可回滚 → 必须拆分为子任务并更新 DAG 依赖。
+
 ### 12.5 测试组合裁剪与阶段门禁
 
 - 完整状态迁移矩阵 + 控制动作×活跃状态成对组合（pairwise 工具生成/固定 seed 矩阵）；排序/老化/公平属性测试（注入时钟+固定种子）；OpenSpec 变更类型/模式矩阵（change mode vs task mode、feature/refactor/contract/bug/ops/unknown）；Driver=fake（所有内核/恢复测试）与 SessionDriver（E2E 少量）分离。
@@ -559,4 +585,24 @@ verifying --crash/lease expire/cancel--> failed/cancelled 或 stalled 后重试�
 14. **WL-SCHED-API-TUI**：RPC/projection schema 演进、TUI workloop-data/视图、`scheduler`/`workloop`/`harness` 工具契约测试、默认资产/合同同步/文档登记。
 15. **WL-SCHED-E2E**：隔离 HOME + mock provider 全链路（双 Location 跨项目、派发/验证/审批/needs_input/取消/崩溃重入/迁移/回滚导出/配额/公平性/OpenSpec apply/planning/checkpoint outbox/归档/档位/可观测 SLO/~/.ai 初始化与升级冲突/tombstone/只读回退），每阶段证据与反向样本汇总。
 
-依赖：OPENSPEC-INIT 独立前置；AI-INTERNALIZE → AI-SYNC → SCHEMA → RUNTIME-ISOLATION → CORE → DRIVER/VERIFIER/APPROVAL（按 DAG 顺序）→ OPENSPEC → OPENSPEC-APPLY/EFFORT → CONTROL → OBSERVABILITY → API-TUI → E2E；每阶段独立可部署/回滚，feature flag 控制新引擎启用并禁止旧 tick 同时运行。
+依赖：OPENSPEC-INIT 独立前置；AI-INTERNALIZE → AI-SYNC → SCHEMA → RUNTIME-ISOLATION → CORE → DRIVER/VERIFIER/APPROVAL（按 DAG 顺序）→ OPENSPEC → OPENSPEC-APPLY/EFFORT → CONTROL → OBSERVABILITY → API-TUI → E2E；**每个阶段即为一个可独立验收的垂直切片，过大的阶段必须再拆成多个可运行子任务**；每阶段独立提交/可部署/可回滚，feature flag 控制新引擎启用并禁止旧 tick 同时运行。
+
+### 14.1 每步交付/验证/评价/回滚基线（实施时写进 workloop 任务 brief）
+
+| 任务 | 可运行交付 | 必跑验证（门禁） | 评价判据 | 回退/开关 |
+|---|---|---|---|---|
+| AI-INTERNALIZE 子切片 | 原生 TS 模块/工具/fallback 运行入口；旧脚本不被调用 | 新模块单测+调用拦截/静态扫描+旧行为回归+对应全量 typecheck | 功能清单通过率 100%，旧脚本调用计数=0，核心路径无 `~/.ai` 仍可读默认 | 旧脚本/旧路径只读保留；flag 关回旧实现 |
+| AI-SYNC 子切片 | `harness doctor/sync/status/resolve/restore` + manifest/backup 运行 | 新/老/只读部署+三向/冲突/tombstone/并发锁/崩溃恢复 fixture；幂等 0 写断言 | 自动安全变更 0 prompt/0 attention；冲突 0 覆盖；doctor 报告可复现 | 备份目录回滚+manifest 还原；sync 失败回退只读内嵌默认 |
+| SCHEMA | v3 表/约束/repository/迁移与导出命令可运行 | v1/v2→v3 fixture、迁移中断重入、跳过报告、导出后 v2 reader、回滚/备份演练 | 迁移计数/证据零丢失断言；旧 key 不被误删；命令退出码 0 | `v3→v2` 导出器+premigrate 备份恢复；flag 关旧引擎 |
+| RUNTIME-ISOLATION | 异步 pipeline Verifier 子进程入口+心跳脉冲 | 长阻塞注入：调度 tick/lease/取消延迟不退化；子进程超时/杀进程组测试 | tick/心跳延迟在阈值内；无 spawnSync 阻塞路径 | flag 关回同步旧 Verifier（测试环境）；失败杀进程组 |
+| CORE | Leader/Dispatcher/队列/配额/状态机/事件可运行（fake driver） | 状态全矩阵、Task 真值表、多进程 claim/SIGKILL/fence/wakeup、老化/公平/配额/头阻塞 | 唯一 owner、恢复时限、队列排序向量、配额不变量断言 | flag 关旧 tick；leader lease 接管；状态表迁移备份回退 |
+| DRIVER | SessionDriver 接口+实例登记/探测/续作/取消/metadata token | fake+真 session 冒烟、孤儿会话对账、fence 写拒、worker guard 反向样本 | fake/真实冒烟全绿，session 创建计数=1，旧 worker 写拒 | 旧 session 中断/隔离；driver 切换配置回退 |
+| VERIFIER | 异步 pipeline Verifier/unknown/证据校验可运行 | fake driver 成功声明不 succeeded、fail/unknown 上限、哈希/路径篡改拒绝 | 成功只来自 Verifier pass；unknown 不假通过；证据校验 100% | flag 关旧结算；失败重排新 Job |
+| APPROVAL | 审批/held 配额/waiting_approval→resuming/needs_input/answer 可运行 | 并发 decide/expire/cancel 恰好一终态、批准同会话计数、超限失败、旧审批兼容 | 审批延迟上界、held 配额不变量、session 复用断言 | 拒绝/过期 fail+interrupt；审批表 KV 旧读兼容 |
+| OPENSPEC | 原生适配+CLI oracle/outbox/CAS/planning/归档 gate 可运行 | CLI fixtures/版本、validate/archive 失败、outbox 崩溃窗口/CAS/行号漂移、scope、闭包 gate | 无偷勾/无覆盖，契约测试通过，archive_failed 不 done | journal 重放/备份回滚；CLI 不可用 fail-closed；flag 关旧路径 |
+| OPENSPEC-APPLY | `scheduler openspec_apply/status/archive` + skill 改入队运行 | 默认异步+wait、幂等复用、spec 变化重排、guard(写/shell/subagent/重启/takeover) 反向样本 | apply 返回真实句柄、主会话修改被拒计数、takeover 可用 | task cancel/takeover 解锁；旧手动 apply 流程兼容只读 |
+| EFFORT | profiles + variant 解析工具/落盘/重派重解析运行 | Model.Info fixtures(有/无档位)、偏好链/strict、requested/resolved 观测 | 档位解析向量全匹配；不支持不伪装；解析结果可审计 | 回退 default/no variant；strict 改 false 热回退 |
+| CONTROL | pause/resume/drain/project/job/task/takeover 工具动作运行 | 权限矩阵 actor 反向样本、并发控制/状态迁移、术语/事件审计 | 拒绝越权=100%、控制事件可查、pause/drain 语义断言 | flag 关回旧控制；job/task retry 新 Job 回退 |
+| OBSERVABILITY | status/wait/attention/digest/TUI 投影+状态指示可运行 | 时钟注入摘要 59.9/60s、变化才发/空闲 0 条、SLO 故障注入、不注入上下文断言 | 0 prompt/仅 attention 集、通知去重上限、SLA 达标 | flag 关回旧面板/通知；只读投影不影响状态机 |
+| API-TUI | RPC/tool/TUI 更新可运行 | 投影 schema/版本/旧客户端兼容/工具契约测试、TUI 视图测试 | 所有新视图/工具返回真实字段、旧字段兼容 | RPC schema 兼容只读回退；TUI 旧视图保留 |
+| E2E | 隔离 HOME+mock provider 全链路可运行脚本 | 全部场景+反向样本+迁移/回滚/~/.ai/双 Location/SLO 断言 | 场景全 PASS、指标基线打卡、无黑盒/无假完成 | 独立环境执行+teardown 自清理；报告留档可重放 |
