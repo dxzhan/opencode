@@ -57,16 +57,18 @@ export function classifyFailure(input: FailureClassificationInput): FailureKind 
   return "task"
 }
 
-/** 环境失败未达 blocked 上限前的指数退避。 */
+/** 环境失败未达 blocked 上限前的指数退避（非有限 retryAfterMs 忽略，避免污染 nextAutoAt）。 */
 export function infrastructureBackoffMs(infraFailures: number, retryAfterMs?: number): number {
-  const base = Math.max(0, retryAfterMs ?? 0)
-  const exp = Math.min(DEFAULT_INFRA_BACKOFF_CAP_MS, DEFAULT_INFRA_BACKOFF_MS * 2 ** Math.max(0, infraFailures - 1))
+  const base = retryAfterMs !== undefined && Number.isFinite(retryAfterMs) ? Math.max(0, retryAfterMs) : 0
+  const failures = Number.isNaN(infraFailures) ? 1 : Math.max(1, infraFailures)
+  const exp = Math.min(DEFAULT_INFRA_BACKOFF_CAP_MS, DEFAULT_INFRA_BACKOFF_MS * 2 ** Math.max(0, failures - 1))
   return Math.max(base, exp)
 }
 
 /** environment blocked 后由 blocked monitor 自动重入的延迟（指数退避封顶，不永久死锁）。 */
 export function blockedEnvironmentRetryDelayMs(infraFailures: number): number {
-  const over = Math.max(0, infraFailures - DEFAULT_INFRA_MAX_FAILURES)
+  const failures = Number.isNaN(infraFailures) ? DEFAULT_INFRA_MAX_FAILURES : Math.max(DEFAULT_INFRA_MAX_FAILURES, infraFailures)
+  const over = Math.max(0, failures - DEFAULT_INFRA_MAX_FAILURES)
   return Math.min(DEFAULT_BLOCKED_ENV_MAX_RETRY_DELAY_MS, DEFAULT_BLOCKED_ENV_REBASE_MS * 2 ** over)
 }
 

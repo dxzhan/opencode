@@ -52,6 +52,7 @@ const AUTONOMY_KEYS = new Set([
   "check_interval_ms",
   "no_candidate_limit",
   "round_deadline_ms",
+  "max_parallel_tasks",
   "worker_agent",
   "worker_model",
   "human_stop",
@@ -92,6 +93,8 @@ export interface AutonomyConfig {
   readonly noCandidateLimit: number
   /** 单轮 worker 硬上限（毫秒）：认领/续作时写入 leaseExpiresAt，默认语义对齐 unattended-loop 的 45m。 */
   readonly roundDeadlineMs: number
+  /** 项目内并行预算：默认 1（项目串行）；>1 时仍由 ownership 冲突机械拒绝重叠写。 */
+  readonly maxParallelTasks: number
   readonly workerAgent?: string
   readonly workerModel?: string
   readonly humanStop: readonly string[]
@@ -276,6 +279,14 @@ export function parseAutonomyConfig(src: string): AutonomyConfig {
     checkIntervalMs: numberValue("check_interval_ms"),
     noCandidateLimit: numberValue("no_candidate_limit", 1),
     roundDeadlineMs: numberValue("round_deadline_ms", 1),
+    maxParallelTasks: (() => {
+      if (!values.has("max_parallel_tasks")) return 1
+      const value = numberValue("max_parallel_tasks", 1)
+      if (!Number.isInteger(value) || value > 16) {
+        throw new CodedError("E_AUTONOMY_CONFIG", "max_parallel_tasks 必须是 1..16 的整数", 2)
+      }
+      return value
+    })(),
     ...(workerAgent === undefined ? {} : { workerAgent: (workerAgent as string).trim() }),
     ...(workerModel === undefined ? {} : { workerModel: (workerModel as string).trim() }),
     humanStop,

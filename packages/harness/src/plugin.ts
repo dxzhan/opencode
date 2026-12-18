@@ -1,3 +1,4 @@
+import { mkdirSync } from "node:fs"
 import { ToolFailure } from "@opencode/ai/effect"
 import { define, type Context } from "@opencode/plugin/effect/plugin"
 import { Agent } from "@opencode/schema/agent"
@@ -13,7 +14,7 @@ import {
   restoreHarnessSyncedFile,
   syncHarnessHome,
 } from "./ai-sync.js"
-import { ensureHarnessHome, harnessHome, resolveHarnessRoots } from "./bootstrap.js"
+import { defaultHarnessFilesSync, ensureHarnessHome, harnessHome, resolveHarnessRoots } from "./bootstrap.js"
 import { claimProjectMemoryOwner } from "./project-paths.js"
 import { harnessFlagEnabled } from "./flags.js"
 import {
@@ -110,8 +111,31 @@ import {
   infrastructureBackoffMs,
   type FailureKind,
 } from "./workloop/retry.js"
-import { guardWorkloopToolCall, workerTaskForSession, type WorkerGuardTask } from "./workloop/guard.js"
+import {
+  guardConcurrentWorktreeWrite,
+  guardWorkloopToolCall,
+  toolCanWrite,
+  workerTaskForSession,
+  type WorkerGuardTask,
+} from "./workloop/guard.js"
 import { createWorkloopStore, selectReadyTasks, type WorkloopStore } from "./workloop/store.js"
+import {
+  ACTIVE_WORKTREE_STATUSES,
+  cleanupTaskWorktree,
+  createGitWorktree,
+  detectGitRepo,
+  isWorktreeRetainedForTask,
+  mergeTaskWorktree,
+  normalizeOwnership,
+  ownershipMatches,
+  resourceNamespaceFor,
+  resourceTmpRootFor,
+  taskBranchName,
+  taskWorktreePath,
+  worktreeDirtyPaths,
+  writeWorktreeProjection,
+  type WorktreeRecord,
+} from "./workloop/worktree.js"
 
 /**
  * 原生 harness 插件主入口（单点接入 OpenCode core，尽量不污染上游）。
@@ -152,6 +176,9 @@ const Input = Schema.Struct({
   dependsOn: Schema.optionalKey(Schema.Array(Schema.String)).annotate({ description: "Dependency task codes" }),
   agent: Schema.optionalKey(Schema.String),
   model: Schema.optionalKey(Schema.String).annotate({ description: '"providerID/modelID" or "providerID/modelID#variant"' }),
+  ownership: Schema.optionalKey(Schema.Array(Schema.String)).annotate({
+    description: "Worktree-relative paths/globs the worker may write; default all paths",
+  }),
   maxAttempts: Schema.optionalKey(Schema.Finite).annotate({
     description: "Maximum automatic attempts before blocking; default 2",
   }),
@@ -592,6 +619,140 @@ export const Plugin = define({
           Effect.logWarning("failed to record harness notification", { kind: input.kind, cause }),
         ),
       )
+
+    const isActiveWorktree = (record: WorktreeRecord): boolean => ACTIVE_WORKTREE_STATUSES.includes(record.status)
+
+    const activeWorktreeForTask = (task: Task): WorktreeRecord | undefined => {
+      if (task.worktreeID !== undefined) {
+        const byID = harnessDb.worktrees.get(task.worktreeID)
+        if (byID !== undefined && isActiveWorktree(byID)) return byID
+      }
+      return harnessDb.worktrees.list({ projectDirectory: directory, taskId: task.id, activeOnly: true })[0]
+    }
+
+    const refreshWorktreeProjection = () =>
+      Effect.sync(() => {
+        try {
+          const template = defaultHarnessFilesSync()["team/templates/worktree-state.md"]
+          if (template === undefined) throw new Error("missing default template team/templates/worktree-state.md")
+          writeWorktreeProjection({
+            dataDirectory: global.data,
+            projectDirectory: directory,
+            template,
+            records: harnessDb.worktrees.list({ projectDirectory: directory, limit: 200 }),
+            now: Date.now(),
+          })
+        } catch (cause) {
+          Effect.runSync(
+            Effect.logWarning("worktree projection write failed", {
+              cause: cause instanceof Error ? cause.message : String(cause),
+            }),
+          )
+        }
+      }).pipe(Effect.catchCause((cause) => Effect.logWarning("worktree projection failed", { cause })))
+
+    const worktreeEnvFor = (record: WorktreeRecord): Record<string, string> => {
+      const tmpRoot = resourceTmpRootFor(global.data, record.resourceNamespace)
+      mkdirSync(tmpRoot, { recursive: true })
+      return {
+        WORKLOOP_WORKTREE: record.path,
+        WORKLOOP_WORKTREE_BRANCH: record.branch ?? "",
+        WORKLOOP_RESOURCE_NAMESPACE: record.resourceNamespace,
+        WORKLOOP_OWNERSHIP: record.ownership.join(","),
+        TMPDIR: tmpRoot,
+        TMP: tmpRoot,
+        TEMP: tmpRoot,
+      }
+    }
+
+    /**
+     * 清理单个 worktree 记录：默认先 preserve 未提交改动为 ref+patch 再移除 worktree/branch，
+     * 更新 harness_worktree 状态并刷新 Markdown 投影；失败只记日志/记录，不伪装成功。
+     */
+    const cleanupWorktreeRecord = (
+      record: WorktreeRecord,
+      taskCode: string,
+      options: { readonly preserve?: boolean; readonly reason?: string } = {},
+    ) =>
+      Effect.gen(function* () {
+        const repo = detectGitRepo(directory)
+        const repoRoot = repo?.repoRoot ?? directory
+        const result = cleanupTaskWorktree({
+          dataDirectory: global.data,
+          repoRoot,
+          projectDirectory: directory,
+          record,
+          preserve: options.preserve ?? true,
+        })
+        const now = Date.now()
+        const updated = harnessDb.worktrees.update(record.id, {
+          status: result.removed
+            ? "cleaned"
+            : record.status === "creating" || record.status === "failed"
+              ? "failed"
+              : record.status,
+          ...(result.preservedRef === undefined ? {} : { preservedRef: result.preservedRef }),
+          ...(result.preservedPatch === undefined ? {} : { preservedPatch: result.preservedPatch }),
+          ...(result.error === undefined ? {} : { error: result.error }),
+          ...(result.removed ? { cleanedAt: now } : {}),
+          at: now,
+        })
+        if (result.error !== undefined) {
+          yield* Effect.logWarning("workloop worktree cleanup failed", {
+            code: taskCode,
+            worktree: record.path,
+            error: result.error,
+            reason: options.reason ?? "cleanup",
+          })
+        } else if (result.preservedRef !== undefined) {
+          yield* Effect.logInfo("workloop worktree changes preserved before cleanup", {
+            code: taskCode,
+            preservedRef: result.preservedRef,
+            preservedPatch: result.preservedPatch ?? null,
+          })
+        }
+        yield* refreshWorktreeProjection()
+        return { record, result, updated }
+      })
+
+    const cleanupWorktreeForTask = (
+      task: Task,
+      options: { readonly preserve?: boolean; readonly reason?: string } = {},
+    ) =>
+      Effect.gen(function* () {
+        const record = activeWorktreeForTask(task)
+        if (record === undefined) return undefined
+        return yield* cleanupWorktreeRecord(record, task.code, options)
+      })
+
+    /**
+     * 崩溃/重入回收：处理 DB 中未清理的 worktree 记录：
+     * - 只有 active 且同会话仍在 running 的记录保留给断点续作；
+     * - creating/merging/failed/merged 以及终态/待办/无 session 记录清理并保留未提交改动；
+     * - 返回被清理掉 worktree 的 running 任务，供 tick 显式失败/重排而非在已删除目录续作。
+     */
+    const reconcileWorktrees = (tasks: ReadonlyArray<Task>) =>
+      Effect.gen(function* () {
+        const records = harnessDb.worktrees
+          .list({ projectDirectory: directory, limit: 1_000 })
+          .filter((record) => isActiveWorktree(record) || record.status === "failed")
+        const interrupted: Array<{ readonly record: WorktreeRecord; readonly task: Task }> = []
+        for (const record of records) {
+          if (!loopLease.verify(Date.now())) break
+          const task = tasks.find((item) => item.id === record.taskId)
+          if (isWorktreeRetainedForTask(record, task)) continue
+          const preserve = record.status !== "merged"
+          const outcome = yield* cleanupWorktreeRecord(record, task?.code ?? record.taskCode, {
+            preserve,
+            reason: "reconcile",
+          })
+          if (outcome.result.removed && task !== undefined && task.status === "running") {
+            interrupted.push({ record, task })
+          }
+        }
+        return interrupted
+      })
+
     const expireApprovals = (now = Date.now()) =>
       approvalStore.expire(now).pipe(
         Effect.tap((expired) => (expired.length === 0 ? Effect.void : changed())),
@@ -677,6 +838,7 @@ export const Plugin = define({
                   checkCommand: config.checkCommand,
                   noCandidateLimit: config.noCandidateLimit,
                   roundDeadlineMs: config.roundDeadlineMs,
+                  maxParallelTasks: config.maxParallelTasks,
                   ...(config.workerAgent === undefined ? {} : { workerAgent: config.workerAgent }),
                   ...(config.workerModel === undefined ? {} : { workerModel: config.workerModel }),
                 },
@@ -713,7 +875,36 @@ export const Plugin = define({
           baseStore.list().pipe(
             Effect.map((tasks) => {
               const task = tasks.find((item) => item.code === input.code || item.id === input.code)
-              return task ? projectTaskDetail(task, Date.now()) : null
+              if (!task) return null
+              const record =
+                task.worktreeID === undefined
+                  ? harnessDb.worktrees.list({ projectDirectory: directory, taskId: task.id, limit: 1 })[0]
+                  : harnessDb.worktrees.get(task.worktreeID)
+              return projectTaskDetail(
+                task,
+                Date.now(),
+                record === undefined
+                  ? undefined
+                  : {
+                      id: record.id,
+                      taskCode: record.taskCode,
+                      role: record.role,
+                      mode: record.mode,
+                      path: record.path,
+                      ...(record.branch === undefined ? {} : { branch: record.branch }),
+                      baseCommit: record.baseCommit,
+                      ownership: [...record.ownership],
+                      status: record.status,
+                      resourceNamespace: record.resourceNamespace,
+                      ...(record.preservedRef === undefined ? {} : { preservedRef: record.preservedRef }),
+                      ...(record.preservedPatch === undefined ? {} : { preservedPatch: record.preservedPatch }),
+                      ...(record.mergeCommit === undefined ? {} : { mergeCommit: record.mergeCommit }),
+                      ...(record.error === undefined ? {} : { error: record.error }),
+                      createdAt: record.createdAt,
+                      updatedAt: record.updatedAt,
+                      ...(record.cleanedAt === undefined ? {} : { cleanedAt: record.cleanedAt }),
+                    },
+              )
             }),
             Effect.orDie,
           ),
@@ -725,6 +916,10 @@ export const Plugin = define({
                   if (input.action === "retry") {
                     if (input.code === undefined || input.code.trim() === "")
                       return { ok: false, message: "retry 需要 code" }
+                    const beforeRetry = yield* Effect.result(store.byCode(input.code))
+                    if (Result.isSuccess(beforeRetry)) {
+                      yield* cleanupWorktreeForTask(beforeRetry.success, { preserve: true, reason: "retry" })
+                    }
                     const attempted = yield* Effect.result(store.retry(input.code))
                     return Result.isSuccess(attempted)
                       ? { ok: true, message: `已重试任务 ${attempted.success.code}` }
@@ -746,6 +941,7 @@ export const Plugin = define({
                           Effect.asVoid,
                         )
                     }
+                    yield* cleanupWorktreeForTask(before.success, { preserve: true, reason: "cancel" })
                     const cancelled = yield* Effect.result(store.cancel(input.code))
                     return Result.isSuccess(cancelled)
                       ? { ok: true, message: `已取消任务 ${cancelled.success.code}` }
@@ -765,6 +961,7 @@ export const Plugin = define({
                         ...(input.dependsOn === undefined ? {} : { dependsOn: input.dependsOn }),
                         ...(input.agent === undefined ? {} : { agent: input.agent }),
                         ...(input.model === undefined ? {} : { model: input.model }),
+                        ...(input.ownership === undefined ? {} : { ownership: input.ownership }),
                         ...(input.maxAttempts === undefined ? {} : { maxAttempts: input.maxAttempts }),
                       }),
                     )
@@ -787,9 +984,10 @@ export const Plugin = define({
                     if (input.dependsOn !== undefined) patch.dependsOn = input.dependsOn
                     if (input.agent !== undefined) patch.agent = input.agent
                     if (input.model !== undefined) patch.model = input.model
+                    if (input.ownership !== undefined) patch.ownership = input.ownership
                     if (input.maxAttempts !== undefined) patch.maxAttempts = input.maxAttempts
                     if (Object.keys(patch).length === 0) {
-                      return { ok: false, message: "update_task 至少需要 title/brief/priority/dependsOn/agent/model/maxAttempts 之一" }
+                      return { ok: false, message: "update_task 至少需要 title/brief/priority/dependsOn/agent/model/ownership/maxAttempts 之一" }
                     }
                     const updated = yield* Effect.result(store.update(current.success, patch as never))
                     return Result.isSuccess(updated)
@@ -813,6 +1011,7 @@ export const Plugin = define({
                       let stoppedCount = 0
                       for (const task of tasks.filter((item) => item.status === "running")) {
                         const sid = task.sessionID
+                        yield* cleanupWorktreeForTask(task, { preserve: true, reason: "stopped" })
                         const requeued = yield* store
                           .requeueTask(task, { nextAutoAt: Date.now(), now: Date.now() })
                           .pipe(Effect.result)
@@ -1046,14 +1245,52 @@ export const Plugin = define({
           directWorker ??
           (runningWorkers.length > 0 ? yield* findWorkerAncestorTask(eventSessionID, runningWorkers) : undefined)
         if (workerTask !== undefined) {
+          const record =
+            workerTask.id === undefined
+              ? undefined
+              : harnessDb.worktrees.list({
+                  projectDirectory: directory,
+                  taskId: workerTask.id,
+                  activeOnly: true,
+                })[0]
+          const guardedTask: WorkerGuardTask =
+            record === undefined
+              ? workerTask
+              : {
+                  ...workerTask,
+                  worktree: {
+                    path: record.path,
+                    mode: record.mode,
+                    ownership: record.ownership,
+                    projectDirectory: directory,
+                  },
+                }
           const decision = guardWorkloopToolCall({
             tool: event.tool,
             input: event.input,
-            task: workerTask,
+            task: guardedTask,
           })
           if (!decision.allowed) {
             return yield* Effect.fail(
               new ToolFailure({ message: `${decision.code}: ${decision.reason}` }),
+            )
+          }
+        } else if (toolCanWrite(event.tool)) {
+          const active = harnessDb.worktrees.list({ projectDirectory: directory, activeOnly: true })
+          const conflict = guardConcurrentWorktreeWrite({
+            tool: event.tool,
+            input: event.input,
+            projectDirectory: directory,
+            active: active.map((record) => ({
+              taskCode: record.taskCode,
+              path: record.path,
+              mode: record.mode,
+              ownership: record.ownership,
+            })),
+          })
+          if (!conflict.allowed) {
+            return yield* Effect.fail(
+              new ToolFailure({ message: `${conflict.code}: ${conflict.reason}` }),
             )
           }
         }
@@ -1143,6 +1380,7 @@ export const Plugin = define({
                       ...(input.dependsOn === undefined ? {} : { dependsOn: input.dependsOn }),
                       ...(input.agent === undefined ? {} : { agent: input.agent }),
                       ...(input.model === undefined ? {} : { model: input.model }),
+                      ...(input.ownership === undefined ? {} : { ownership: input.ownership }),
                       ...(input.maxAttempts === undefined ? {} : { maxAttempts: input.maxAttempts }),
                     }),
                   )
@@ -1183,7 +1421,15 @@ export const Plugin = define({
                 }
                 case "retry": {
                   if (!input.code) return yield* Effect.fail(new ToolFailure({ message: "workloop retry 需要 code" }))
-                  const task = yield* run(store.retry(input.code))
+                  const task = yield* run(
+                    Effect.gen(function* () {
+                      const before = yield* Effect.result(store.byCode(input.code as string))
+                      if (Result.isSuccess(before)) {
+                        yield* cleanupWorktreeForTask(before.success, { preserve: true, reason: "retry" })
+                      }
+                      return yield* store.retry(input.code as string)
+                    }),
+                  )
                   return {
                     output: { action: input.action, task },
                     content: `workloop retried ${task.code}`,
@@ -1201,6 +1447,7 @@ export const Plugin = define({
                           .interrupt({ sessionID: before.sessionID as never, resume: false })
                           .pipe(Effect.catchCause(() => Effect.void))
                       }
+                      yield* cleanupWorktreeForTask(before, { preserve: true, reason: "cancel" })
                       const task = yield* store.cancel(code)
                       return { task }
                     }),
@@ -2018,6 +2265,9 @@ export const Plugin = define({
         yield* Effect.logWarning("skip failTask because workloop lease was fenced", { code: task.code })
         return task
       }
+      yield* cleanupWorktreeForTask(task, { preserve: true, reason: "fail" }).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("worktree cleanup during fail failed", { code: task.code, cause })),
+      )
       const now = input.now ?? Date.now()
       const safeReason = redactSecrets(reason)
       // 归因只看本次失败证据：历史失败证据不能把后续 prompt/session 的环境错误误判成任务内容失败。
@@ -2139,12 +2389,16 @@ export const Plugin = define({
      */
     const settle = (task: Task) =>
       Effect.gen(function* () {
+        const worktree = activeWorktreeForTask(task)
         const result = yield* Effect.promise(async () => {
           try {
             return {
               ok: true as const,
               value: await runTaskStagesAsync(task, {
                 projectRoot: directory,
+                ...(worktree === undefined
+                  ? {}
+                  : { workdir: worktree.path, env: worktreeEnvFor(worktree) }),
                 dataDirectory: global.data,
                 onProgress: () => pulseLoopProgress("settle"),
               }),
@@ -2160,6 +2414,59 @@ export const Plugin = define({
           return task
         }
         if (result.value.ok) {
+          if (worktree !== undefined) {
+            const repo = detectGitRepo(directory)
+            if (repo === undefined) {
+              return yield* failTask(task, "worktree merge failed: git repository unavailable")
+            }
+            // 合并前先持久化 merging：若进程在 git merge/主树半合并期间崩溃，
+            // 重入对账必须识别为中断态并先 merge --abort 再保留清理，而不是当作 active 续作。
+            const mergingRecord = harnessDb.worktrees.update(worktree.id, {
+              status: "merging",
+              at: Date.now(),
+            })
+            const merged = mergeTaskWorktree({
+              repoRoot: repo.repoRoot,
+              record: mergingRecord ?? { ...worktree, status: "merging" },
+            })
+            if (!merged.ok) {
+              const failedRecord = harnessDb.worktrees.update(worktree.id, {
+                error: merged.error ?? "merge failed",
+                at: Date.now(),
+              })
+              yield* cleanupWorktreeRecord(failedRecord ?? worktree, task.code, {
+                preserve: true,
+                reason: "merge_failed",
+              })
+              yield* refreshWorktreeProjection()
+              return yield* failTask(task, `worktree merge failed: ${merged.error ?? "unknown"}`)
+            }
+            const mergedRecord = harnessDb.worktrees.update(worktree.id, {
+              status: "merged",
+              ...(merged.mergeCommit === undefined ? {} : { mergeCommit: merged.mergeCommit }),
+              at: Date.now(),
+            })
+            const cleanup = cleanupTaskWorktree({
+              dataDirectory: global.data,
+              repoRoot: repo.repoRoot,
+              projectDirectory: directory,
+              record: mergedRecord ?? { ...worktree, status: "merged" },
+              preserve: false,
+            })
+            harnessDb.worktrees.update(worktree.id, {
+              status: cleanup.removed ? "cleaned" : "merged",
+              ...(cleanup.error === undefined ? {} : { error: cleanup.error }),
+              ...(cleanup.removed ? { cleanedAt: Date.now() } : {}),
+              at: Date.now(),
+            })
+            if (cleanup.error !== undefined) {
+              yield* Effect.logWarning("worktree cleanup after merge failed; reconcile will retry", {
+                code: task.code,
+                error: cleanup.error,
+              })
+            }
+            yield* refreshWorktreeProjection()
+          }
           const newEvidence = result.value.evidence
           const evidence = [...(task.evidence ?? []), ...newEvidence]
           const done = yield* store.update(task, {
@@ -2423,6 +2730,7 @@ export const Plugin = define({
         }
       })
       const roundDeadlineMs = autonomyConfig?.roundDeadlineMs ?? DEFAULT_WORKER_LEASE_MS
+      const maxParallelTasks = autonomyConfig?.maxParallelTasks ?? 1
       const control = yield* readControl()
 
       yield* lock.withPermit(
@@ -2454,7 +2762,16 @@ export const Plugin = define({
           } else if (loopState.corruptSignature !== undefined) {
             loopState.corruptSignature = undefined
           }
-          const tasks = reconciled.tasks
+          let tasks = reconciled.tasks
+          const interruptedWorktrees = yield* reconcileWorktrees(tasks)
+          for (const item of interruptedWorktrees) {
+            if (!loopLease.verify(Date.now())) return
+            yield* failTask(
+              item.task,
+              `worktree ${item.record.status} interrupted during crash/restart recovery; task must be retried in a fresh worktree`,
+            )
+          }
+          if (interruptedWorktrees.length > 0) tasks = yield* store.scan()
           const running = tasks.filter((task) => task.status === "running")
           if (control.effective === "stopped") {
             let requeuedCount = 0
@@ -2462,6 +2779,7 @@ export const Plugin = define({
             for (const task of running) {
               if (!loopLease.verify(Date.now())) return
               const sessionID = task.sessionID
+              yield* cleanupWorktreeForTask(task, { preserve: true, reason: "stopped" })
               const requeued = yield* store
                 .requeueTask(task, { nextAutoAt: Date.now(), now: Date.now() })
                 .pipe(Effect.result)
@@ -2805,7 +3123,10 @@ export const Plugin = define({
               })
             }
           }
-          if (active) return
+          // 默认 maxParallelTasks=1 保持项目串行；预算 >1 时允许在槽位内继续认领，
+          // 重叠 ownership 仍由 harness_worktree 原子 claim 机械拒绝。
+          if (running.length >= maxParallelTasks) return
+          if (active && maxParallelTasks <= 1) return
           // 认领前再次校验 fence：防止本实例刚假死恢复、租约已被新实例接管时继续领新任务。
           if (!loopLease.verify(Date.now())) return
           const task = yield* store.claimNext(Date.now(), roundDeadlineMs)
@@ -2827,10 +3148,106 @@ export const Plugin = define({
               Effect.catchCause(() => Effect.succeed([])),
             )
           const modelRef = resolveTaskModel(task.model, recent, { available: availableModels })
+          const repo = detectGitRepo(directory)
+          if (repo === undefined) {
+            yield* failTask(task, "worktree isolation unavailable: project directory is not a git repository")
+            return
+          }
+          let ownership: string[]
+          try {
+            ownership = normalizeOwnership(task.ownership)
+          } catch (error) {
+            yield* failTask(task, `worktree ownership invalid: ${errorText(error)}`)
+            return
+          }
+          const baseCommit = repo.head
+          const worktreeID = crypto.randomUUID()
+          const worktreePath = taskWorktreePath({
+            dataDirectory: global.data,
+            projectDirectory: directory,
+            taskCode: task.code,
+            taskId: task.id,
+          })
+          const branch = taskBranchName(task.code, task.id)
+          const resourceNamespace = resourceNamespaceFor(directory, task.code, task.id)
+          const claimedWorktree = harnessDb.worktrees.claim({
+            id: worktreeID,
+            projectDirectory: directory,
+            taskId: task.id,
+            taskCode: task.code,
+            role: "worker",
+            mode: "branch-write",
+            path: worktreePath,
+            branch,
+            baseCommit,
+            ownership,
+            status: "creating",
+            resourceNamespace,
+            at: Date.now(),
+          })
+          if (!claimedWorktree.ok) {
+            yield* failTask(
+              task,
+              `worktree conflict: ${claimedWorktree.conflict.taskCode} owns ${claimedWorktree.conflict.overlapping.join(", ")}`,
+            )
+            return
+          }
+          const dirtyOwned = worktreeDirtyPaths(repo.repoRoot).filter((rel) =>
+            ownershipMatches(ownership, rel),
+          )
+          if (dirtyOwned.length > 0) {
+            harnessDb.worktrees.update(worktreeID, {
+              status: "failed",
+              error: `main working tree dirty on owned paths: ${dirtyOwned.slice(0, 10).join(", ")}`,
+              at: Date.now(),
+            })
+            yield* refreshWorktreeProjection()
+            yield* failTask(
+              task,
+              `worktree conflict: main working tree has uncommitted owned paths: ${dirtyOwned.slice(0, 10).join(", ")}`,
+            )
+            return
+          }
+          const createdTree = createGitWorktree({
+            repoRoot: repo.repoRoot,
+            path: worktreePath,
+            baseCommit,
+            mode: "branch-write",
+            branch,
+          })
+          if (!createdTree.ok) {
+            const error = createdTree.error ?? "git worktree add failed"
+            const failedRecord = harnessDb.worktrees.update(worktreeID, {
+              status: "failed",
+              error,
+              at: Date.now(),
+            })
+            if (failedRecord !== undefined) {
+              yield* cleanupWorktreeRecord(failedRecord, task.code, { preserve: false, reason: "create_failed" })
+            }
+            yield* refreshWorktreeProjection()
+            yield* failTask(task, `worktree create failed: ${error}`)
+            return
+          }
+          const activeRecord = harnessDb.worktrees.update(worktreeID, { status: "active", at: Date.now() })
+          if (activeRecord === undefined) {
+            yield* cleanupWorktreeRecord(claimedWorktree.record, task.code, { preserve: false, reason: "record_missing" })
+            yield* failTask(task, "worktree record vanished after creation")
+            return
+          }
+          const taskWithWorktree = yield* store.update(task, { worktreeID, workerPhase: "dispatched" })
+          yield* refreshWorktreeProjection()
           const created = yield* ctx.session
             .create({
               title: `${task.code} ${task.title}`,
-              metadata: { source: WORKLOOP_SESSION_SOURCE, taskID: task.id },
+              metadata: {
+                source: WORKLOOP_SESSION_SOURCE,
+                taskID: task.id,
+                worktreeID,
+                worktreeMode: activeRecord.mode,
+                worktreePath: activeRecord.path,
+              },
+              location: { directory: activeRecord.path as never },
               ...(task.agent === undefined ? {} : { agent: Agent.ID.make(task.agent) }),
               ...(modelRef === undefined ? {} : { model: Model.Ref.parse(modelRef) }),
             })
@@ -2844,9 +3261,16 @@ export const Plugin = define({
               Effect.catchCause((cause) => Effect.succeed({ ok: false as const, cause: Cause.pretty(cause) })),
             )
           if (!created.ok) {
-            yield* failTask(task, `session create failed: ${created.cause}`)
+            yield* failTask(taskWithWorktree, `session create failed: ${created.cause}`)
             return
           }
+          const worktreeEnv = worktreeEnvFor(activeRecord)
+          const worktreeGuidance = [
+            `[隔离执行] 本任务运行在独立 git worktree：${activeRecord.path}（分支 ${activeRecord.branch ?? branch}，冻结 base ${activeRecord.baseCommit}）。`,
+            `仅可写 ownership 范围内的文件：${activeRecord.ownership.join(", ")}；越界或写主工作树会被工具前 guard 机械拒绝。`,
+            `测试资源命名空间：${activeRecord.resourceNamespace}（TMPDIR=${worktreeEnv.TMPDIR}；pipeline 阶段自动注入隔离环境变量）。`,
+            "不要自行合并到主分支或修改主工作树；完成判据由主流程 dev/test/doc 证据判定并统一合并/清理。",
+          ].join("\n")
           yield* Effect.logInfo("harness workloop task dispatched", {
             code: task.code,
             model: modelRef ?? null,
@@ -2861,8 +3285,8 @@ export const Plugin = define({
           if (lessonSelection.ids.length > 0) {
             harnessDb.lessons.markInjected(lessonSelection.ids, Date.now())
           }
-          const dispatchPrompt = mergeTaskBriefWithLessons(task.brief, lessonSelection.text)
-          const withSession = yield* store.update(task, {
+          const dispatchPrompt = `${mergeTaskBriefWithLessons(task.brief, lessonSelection.text)}\n\n${worktreeGuidance}`
+          const withSession = yield* store.update(taskWithWorktree, {
             sessionID: String(created.session.id),
             workerPhase: "running",
             monitorOwner: loopLease.owner,
@@ -3041,6 +3465,7 @@ export const Plugin = define({
               })
               return
             }
+            yield* cleanupWorktreeForTask(task, { preserve: true, reason: "interrupted" })
             yield* store.blockTask(task, "interrupted by the user")
             yield* notifyBestEffort({
               level: "warning",

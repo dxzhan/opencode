@@ -62,6 +62,34 @@ describe("workloop loop lease and fencing", () => {
     }
   })
 
+  test("非法租约时间窗口被拒绝且不写入/不破坏已有租约；非有限 verify 失败关闭", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-loop-lease-"))
+    const db = openHarnessDbAt(root)
+    try {
+      const controller = createLoopLeaseController({ leases: db.leases, directory: "/project", owner: "owner-a" })
+      for (const [now, ttl] of [
+        [1_000, 0],
+        [1_000, -5],
+        [1_000, Number.NaN],
+        [1_000, Number.POSITIVE_INFINITY],
+        [Number.NaN, 500],
+        [Number.MAX_VALUE, Number.MAX_VALUE],
+      ] as const) {
+        expect(() => controller.ensure(now, ttl)).toThrow(/E_LOOP_LEASE_INPUT/)
+      }
+      expect(db.leases.inspect(loopLeaseKey("/project"))).toBeUndefined()
+      expect(controller.ensure(1_000, 500)).toMatchObject({ acquired: true, lease: { expiresAt: 1_500 } })
+      expect(() => controller.renew(1_100, 0)).toThrow(/E_LOOP_LEASE_INPUT/)
+      expect(() => controller.renew(Number.POSITIVE_INFINITY, 500)).toThrow(/E_LOOP_LEASE_INPUT/)
+      expect(controller.verify(Number.NaN)).toBe(false)
+      expect(controller.verify(1_200)).toBe(true)
+      expect(db.leases.inspect(loopLeaseKey("/project"))).toMatchObject({ owner: "owner-a", expiresAt: 1_500 })
+    } finally {
+      db.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test("租约持久化在 harness.db，重开 DB 后仍由旧 owner 持有直到过期", async () => {
     const root = await mkdtemp(join(tmpdir(), "opencode-loop-lease-"))
     try {

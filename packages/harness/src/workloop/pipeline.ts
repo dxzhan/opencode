@@ -46,6 +46,10 @@ import { parsePipeline, type PipelineConfig, type StageConfig } from "./toml.js"
 
 export interface StageRunOptions {
   readonly projectRoot: string
+  /** 任务隔离 worktree 路径；设置后阶段命令与断言产物在该目录执行，配置/日志仍按 projectRoot 解析。 */
+  readonly workdir?: string
+  /** 阶段子进程附加环境变量（资源命名空间等），隔离测试端口/缓存/临时目录。 */
+  readonly env?: Readonly<Record<string, string>>
   /** OpenCode 全局数据目录；设置后配置优先读全局抽取副本，日志也只写全局 data，不污染项目目录。 */
   readonly dataDirectory?: string
   /**
@@ -166,7 +170,7 @@ function prepareTaskStages(task: Task, options: StageRunOptions) {
     throw new CodedError("E_PIPELINE_MISSING", `缺流水线配置：${pipelinePath(options.projectRoot, options.dataDirectory)}`, 2)
   }
   assertProjectAgnostic(pipeline)
-  const root = resolve(options.projectRoot)
+  const root = resolve(options.workdir ?? options.projectRoot)
   const logs = runDirectory(options.projectRoot, options.dataDirectory)
   const prior = task.evidence ?? []
   const passed = new Set(prior.filter((item) => item.verdict === "pass").map((item) => item.stage))
@@ -188,7 +192,7 @@ export function runTaskStages(task: Task, options: StageRunOptions, now = Date.n
   const { root, logs, stages } = prepareTaskStages(task, options)
   const evidence: StageEvidence[] = []
   for (const { stage, attempt } of stages) {
-    const done = runStageSync(stage, task, root, logs, attempt, now)
+    const done = runStageSync(stage, task, root, logs, attempt, now, options["env"])
     evidence.push(done)
     if (done.verdict !== "pass") {
       return {
@@ -230,7 +234,7 @@ export async function runTaskStagesAsync(
   const evidence: StageEvidence[] = []
   try {
     for (const { stage, attempt } of stages) {
-      const done = await runStageAsync(stage, task, root, logs, attempt, now)
+      const done = await runStageAsync(stage, task, root, logs, attempt, now, options["env"])
       evidence.push(done)
       if (done.verdict !== "pass") {
         return {
@@ -326,6 +330,7 @@ function runStageSync(
   logs: string,
   attempt: number,
   now: number,
+  extraEnv?: Readonly<Record<string, string>>,
 ): StageEvidence {
   const { runDir, logPath } = stagePaths(stage, task, logs, attempt)
   mkdirSync(runDir, { recursive: true })
@@ -333,7 +338,7 @@ function runStageSync(
     cwd: root,
     encoding: "utf8",
     timeout: stage.timeout_ms,
-    env: process.env,
+    env: { ...process.env, ...(extraEnv ?? {}) },
     maxBuffer: MAX_STAGE_OUTPUT_BYTES,
   })
   const log = formatStageLog({
@@ -353,11 +358,15 @@ function runStageSync(
  * 异步子进程：流式收集 stdout/stderr 且保持与 spawnSync 一致的输出顺序（stdout 后 stderr）与
  * 16MiB/流上限；超时/超限先 SIGTERM，1s 后 SIGKILL，2.5s 兜底 resolve，绝不无限挂住事件循环。
  */
-function spawnStageAsync(stage: StageConfig, root: string): Promise<StageProcessResult> {
+function spawnStageAsync(
+  stage: StageConfig,
+  root: string,
+  extraEnv?: Readonly<Record<string, string>>,
+): Promise<StageProcessResult> {
   return new Promise((resolveStage) => {
     const child = spawn(stage.cmd[0] ?? "", stage.cmd.slice(1), {
       cwd: root,
-      env: process["env"],
+      env: { ...process["env"], ...(extraEnv ?? {}) },
       stdio: ["ignore", "pipe", "pipe"],
       // 非 Windows 独立进程组：超时/超限时终止整棵子进程树，避免 sh 被杀后孙进程继续占管道/CPU。
       detached: process.platform !== "win32",
@@ -465,10 +474,11 @@ async function runStageAsync(
   logs: string,
   attempt: number,
   now: number,
+  extraEnv?: Readonly<Record<string, string>>,
 ): Promise<StageEvidence> {
   const { runDir, logPath } = stagePaths(stage, task, logs, attempt)
   await ensureRunDir(runDir)
-  const result = await spawnStageAsync(stage, root)
+  const result = await spawnStageAsync(stage, root, extraEnv)
   const log = formatStageLog(result)
   await writeFile(logPath, log, "utf8")
   return buildStageEvidence(stage, task, root, runDir, logPath, attempt, now, result.status ?? 127, log)

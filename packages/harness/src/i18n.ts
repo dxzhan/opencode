@@ -56,6 +56,7 @@ export function translate<K extends string>(
   params?: TranslationParams,
 ): string {
   const entry = dictionary[key]
+  if (entry === undefined) return String(key)
   const template = locale === "en" ? entry.en : entry.zh
   return interpolate(template, params)
 }

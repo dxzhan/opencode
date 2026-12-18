@@ -41,6 +41,8 @@ export function projectTaskSummary(task: Task, now = Date.now()): TaskSummary {
     status: task.status,
     priority: task.priority,
     dependsOn: [...task.dependsOn],
+    ...(task.ownership === undefined ? {} : { ownership: [...task.ownership] }),
+    ...(task.worktreeID === undefined ? {} : { worktreeID: task.worktreeID }),
     attempts: task.attempts,
     maxAttempts: task.maxAttempts,
     createdAt: task.createdAt,
@@ -69,7 +71,7 @@ export function projectTaskSummary(task: Task, now = Date.now()): TaskSummary {
   }
 }
 
-export function projectTaskDetail(task: Task, now = Date.now()): TaskDetail {
+export function projectTaskDetail(task: Task, now = Date.now(), worktree?: TaskDetail["worktree"]): TaskDetail {
   const elapsedMs = taskElapsedMs(task, now)
   return {
     id: task.id,
@@ -84,6 +86,9 @@ export function projectTaskDetail(task: Task, now = Date.now()): TaskDetail {
     dependsOn: [...task.dependsOn],
     ...(task.agent === undefined ? {} : { agent: task.agent }),
     ...(task.model === undefined ? {} : { model: task.model }),
+    ...(task.ownership === undefined ? {} : { ownership: [...task.ownership] }),
+    ...(task.worktreeID === undefined ? {} : { worktreeID: task.worktreeID }),
+    ...(worktree === undefined ? {} : { worktree }),
     attempts: task.attempts,
     maxAttempts: task.maxAttempts,
     ...(task.blockedReason === undefined ? {} : { blockedReason: task.blockedReason }),

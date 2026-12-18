@@ -1,5 +1,6 @@
 import {
   localeFromEnv,
+  resolveLocale,
   translate,
   type Dictionary,
   type Locale,
@@ -259,6 +260,9 @@ export const WORKLOOP_TUI_MESSAGES = {
     zh: "控制：生效={effective} · 全局={global} · 项目={project} · {reason}",
     en: "control: effective={effective} · global={global} · project={project} · {reason}",
   },
+  "control.enabled": { zh: "启用", en: "enabled" },
+  "control.paused": { zh: "已暂停", en: "paused" },
+  "control.stopped": { zh: "已停止", en: "stopped" },
   "events.keyHint": {
     zh: "h 暂停 / s 停止 / y 启用（项目）· shift+h/s/y（全局）· p/u/z 自主循环",
     en: "h pause / s stop / y enable (project) · shift+h/s/y (global) · p/u/z autonomy",
@@ -347,5 +351,5 @@ export function workloopTuiText(locale: Locale, key: WorkloopTuiKey, params?: Tr
 }
 
 export function currentWorkloopLocale(locale?: Locale): Locale {
-  return locale ?? localeFromEnv()
+  return locale === undefined ? localeFromEnv() : resolveLocale(locale)
 }

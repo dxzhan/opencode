@@ -44,6 +44,7 @@ function context(
     snapshots: 0,
     details: 0,
     toasts: [] as Array<{ title?: string; message: string; variant?: string }>,
+    confirms: [] as Array<{ title?: string; message?: string }>,
   }
   const commands: Array<{ bind?: string; enabled?: boolean | (() => boolean); run: () => unknown }> = []
   const rpc = {
@@ -90,7 +91,10 @@ function context(
         },
       },
       dialog: {
-        confirm: async () => options.confirmResult ?? true,
+        confirm: async (dialogOptions: { title?: string; message?: string }) => {
+          calls.confirms.push(dialogOptions)
+          return options.confirmResult ?? true
+        },
         select: async () => undefined,
         clear: () => {},
         show: () => {},
@@ -923,6 +927,338 @@ test("workloop events and config tabs surface observability, evaluations and con
     expect(configFrame).toContain("无效")
     expect(configFrame).toContain("missing cmd")
     expect(configFrame).toContain('status = "active"')
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("workloop view switches tabs, empty state and built-in guide to English when locale is en", async () => {
+  const harness = context(emptySnapshot)
+  const app = await testRender(
+    () => <WorkloopPage context={harness.context} onClose={() => {}} pollMs={0} locale="en" />,
+    { width: 140, height: 36 },
+  )
+  try {
+    await flush(app)
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("[1] Tasks")
+    expect(frame).toContain("[2] Live")
+    expect(frame).toContain("[3] Approvals")
+    expect(frame).toContain("[4] Events")
+    expect(frame).toContain("[5] Config")
+    expect(frame).toContain("Tasks (0) · DAG")
+    expect(frame).toContain("No workloop tasks in this project yet.")
+    expect(frame).toContain("Add work with the workloop tool (action: add)")
+    expect(frame).toContain("Task detail")
+    expect(frame).toContain("Select a task with j/k")
+    expect(frame).toContain("? guide")
+    expect(frame).toContain("esc back")
+    expect(frame).not.toContain("当前项目还没有 workloop 任务")
+    expect(frame).not.toContain("[1] 任务")
+
+    harness.commands.find((command) => command.bind?.includes("?"))?.run()
+    await flush(app)
+    const helpFrame = app.captureCharFrame()
+    expect(helpFrame).toContain("Workloop Guide")
+    expect(helpFrame).toContain("How Workloop Works")
+    expect(helpFrame).toContain("TUI Tabs & Features")
+    expect(helpFrame).not.toContain("Workloop 使用说明")
+    harness.commands.find((command) => command.bind === "escape")?.run()
+    await flush(app)
+    expect(app.captureCharFrame()).not.toContain("Workloop Guide")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("workloop view renders English task status, confirmation and approvals copy when locale is en", async () => {
+  const wall = Date.now()
+  const snapshot: WorkloopSnapshot = {
+    directory: "/project",
+    generatedAt: wall,
+    stats: { pending: 0, running: 0, done: 0, blocked: 1, cancelled: 0, skipped: 0 },
+    tasks: [
+      {
+        id: "b",
+        code: "B1",
+        title: "Blocked env task",
+        status: "blocked",
+        priority: 80,
+        dependsOn: [],
+        attempts: 2,
+        maxAttempts: 2,
+        createdAt: wall - 50_000,
+        updatedAt: wall - 1_000,
+        blockedKind: "task",
+        blockedReason: "dev:fail exit 1",
+      },
+    ],
+    autonomy: {
+      configured: true,
+      status: "suspended",
+      state: {
+        schemaVersion: 1,
+        noCandidateTicks: 3,
+        suspendedAt: wall - 10_000,
+        suspendedReason: "no candidates",
+      },
+      heartbeat: {
+        schemaVersion: 1,
+        at: wall - 1_000,
+        tick: 12,
+        ready: 0,
+        pending: 0,
+        running: 0,
+        done: 0,
+        blocked: 1,
+        cancelled: 0,
+        verdict: "tick",
+      },
+    },
+    notifications: [
+      {
+        id: "n1",
+        level: "error",
+        kind: "workloop.blocked",
+        title: "Workloop task blocked: B1",
+        body: "dev:fail",
+        createdAt: wall - 1_000,
+      },
+    ],
+    unreadNotifications: 1,
+    pendingApprovals: [
+      {
+        id: "a1",
+        kind: "git_push",
+        status: "pending",
+        defaultAction: "deny",
+        reason: "push origin dev",
+        taskCode: "B1",
+        requestedAt: wall - 5_000,
+        expiresAt: wall + 40_000,
+      },
+    ],
+  }
+  const detail: TaskDetail = {
+    id: "b",
+    code: "B1",
+    title: "Blocked env task",
+    brief: "Finish blocked work",
+    directory: "/project",
+    status: "blocked",
+    priority: 80,
+    dependsOn: [],
+    attempts: 2,
+    maxAttempts: 2,
+    createdAt: wall - 50_000,
+    updatedAt: wall - 1_000,
+    blockedKind: "task",
+    blockedReason: "dev:fail exit 1",
+    evidence: [],
+  }
+  const harness = context(snapshot, detail)
+  const app = await testRender(
+    () => <WorkloopPage context={harness.context} onClose={() => {}} pollMs={0} locale="en" />,
+    { width: 140, height: 44 },
+  )
+  try {
+    await flush(app)
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Tasks (1) · DAG")
+    expect(frame).toContain("L0 · roots (1)")
+    expect(frame).toContain("blocked (task): dev:fail exit 1")
+    expect(frame).toContain("Task detail")
+    expect(frame).toContain("status blocked")
+    expect(frame).toContain("Evidence (0)")
+    expect(frame).toContain("No pipeline evidence yet.")
+    expect(frame).toContain("[suspended]")
+    expect(frame).toContain("tick #12")
+    expect(frame).toContain("unread 1")
+    expect(frame).toContain("approvals 1")
+    expect(frame).toContain("blocked 1")
+
+    harness.commands.find((command) => command.bind === "t")?.run()
+    await flush(app)
+    expect(harness.calls.confirms.at(-1)).toEqual({
+      title: "Retry B1?",
+      message: "Resets attempts and re-queues this task.",
+    })
+    expect(harness.calls.toasts.at(-1)?.message).toContain("retry ok")
+
+    harness.commands.find((command) => command.bind === "3")?.run()
+    await flush(app)
+    const approvalsFrame = app.captureCharFrame()
+    expect(approvalsFrame).toContain("Approvals & notifications (2)")
+    expect(approvalsFrame).toContain("a approve")
+    expect(approvalsFrame).toContain("d deny")
+    expect(approvalsFrame).toContain("expires")
+    expect(approvalsFrame).toContain("unread")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("workloop view renders load errors in English when locale is en", async () => {
+  const harness = context(emptySnapshot, null, {}, {
+    rpc: {
+      snapshot: async () => {
+        throw new Error("service offline")
+      },
+    },
+  })
+  const app = await testRender(
+    () => <WorkloopPage context={harness.context} onClose={() => {}} pollMs={0} locale="en" />,
+    { width: 120, height: 30 },
+  )
+  try {
+    await flush(app)
+    await flush(app)
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Could not load workloop")
+    expect(frame).toContain("service offline")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("workloop sidebar and footer status render English summaries when locale is en", async () => {
+  const snapshot: WorkloopSnapshot = {
+    directory: "/project",
+    generatedAt: 50_000,
+    stats: { pending: 1, running: 1, done: 0, blocked: 1, cancelled: 0, skipped: 0 },
+    tasks: [
+      {
+        id: "r",
+        code: "R1",
+        title: "Running task",
+        status: "running",
+        priority: 90,
+        dependsOn: [],
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: 1_000,
+        updatedAt: 49_000,
+        startedAt: 48_000,
+        elapsedMs: 2_000,
+        workerPhase: "active",
+      },
+      {
+        id: "b",
+        code: "B1",
+        title: "Blocked task",
+        status: "blocked",
+        priority: 80,
+        dependsOn: [],
+        attempts: 2,
+        maxAttempts: 2,
+        createdAt: 1_000,
+        updatedAt: 49_000,
+        blockedKind: "environment",
+        blockedReason: "env unavailable",
+      },
+    ],
+    autonomy: {
+      configured: true,
+      status: "active",
+      state: { schemaVersion: 1, noCandidateTicks: 0 },
+    },
+    notifications: [],
+    unreadNotifications: 0,
+    pendingApprovals: [],
+  }
+  const harness = context(snapshot)
+  const feed = createWorkloopFeed(harness.context, { pollMs: 0 })
+  const app = await testRender(
+    () => (
+      <box flexDirection="column">
+        <WorkloopSidebar context={harness.context} feed={feed} locale="en" />
+        <WorkloopFooterStatus context={harness.context} feed={feed} locale="en" />
+      </box>
+    ),
+    { width: 110, height: 20 },
+  )
+  try {
+    await flush(app)
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("running 1 · blocked 1 · pending 1 · done 0")
+    expect(frame).toContain("● R1 Running task · p90 · attempt 1/2 · active · 2s")
+    expect(frame).toContain("1 blocked")
+    expect(frame).not.toContain("运行 1 · 阻塞 1")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("workloop events and config tabs render English copy when locale is en", async () => {
+  const wall = Date.now()
+  const snapshot: WorkloopSnapshot = {
+    directory: "/project",
+    generatedAt: wall,
+    stats: { pending: 0, running: 0, done: 0, blocked: 0, cancelled: 0, skipped: 0 },
+    tasks: [],
+    autonomy: { configured: true, status: "active", state: { schemaVersion: 1, noCandidateTicks: 0 } },
+  }
+  const harness = context(snapshot, null, {}, {
+    rpc: {
+      observability: async () => ({
+        generatedAt: wall,
+        events: [{ id: 1, at: wall, kind: "task.status", level: "info", message: "R1 running" }],
+        audits: [{ id: 2, at: wall, actor: "web", action: "control.retry", result: "ok", target: "R1" }],
+        metrics: [{ id: 3, at: wall, name: "running", value: 1 }],
+        evaluations: [{ name: "eval-1", generatedAt: wall, hasMarkdown: true, hasJson: true }],
+      }),
+      evaluation: async () => ({ ok: true, name: "eval-1", markdown: "# report markdown", json: null }),
+      config: async () => ({
+        loopProject: {
+          file: "loop-project",
+          exists: true,
+          sourcePath: "/data/files/memory/projects/project/harness/loop-project.toml",
+          targetPath: "/data/files/memory/projects/project/harness/loop-project.toml",
+          legacySource: false,
+          content: 'status = "active"',
+          sha256: "abc",
+          valid: true,
+          parsed: { status: "active" },
+        },
+        pipeline: {
+          file: "pipeline",
+          exists: true,
+          sourcePath: "/data/files/memory/projects/project/harness/superagent/pipeline.toml",
+          targetPath: "/data/files/memory/projects/project/harness/superagent/pipeline.toml",
+          legacySource: false,
+          content: "[stage.dev]",
+          sha256: "def",
+          valid: false,
+          validationError: "missing cmd",
+        },
+      }),
+    },
+  })
+  const app = await testRender(
+    () => <WorkloopPage context={harness.context} onClose={() => {}} pollMs={0} locale="en" />,
+    { width: 140, height: 42 },
+  )
+  try {
+    await flush(app)
+    harness.commands.find((command) => command.bind === "4")?.run()
+    await flush(app)
+    const eventsFrame = app.captureCharFrame()
+    expect(eventsFrame).toContain("Autonomy & events")
+    expect(eventsFrame).toContain("Events (1)")
+    expect(eventsFrame).toContain("Audits (1)")
+    expect(eventsFrame).toContain("Evaluations (1)")
+    expect(eventsFrame).toContain("eval-1")
+    expect(eventsFrame).not.toContain("事件 (1)")
+
+    harness.commands.find((command) => command.bind === "5")?.run()
+    await flush(app)
+    const configFrame = app.captureCharFrame()
+    expect(configFrame).toContain("Configuration (2)")
+    expect(configFrame).toContain("loop-project.toml")
+    expect(configFrame).toContain("pipeline.toml")
+    expect(configFrame).toContain("invalid")
+    expect(configFrame).toContain("source /data/files")
+    expect(configFrame).not.toContain("配置 (2)")
   } finally {
     app.renderer.destroy()
   }

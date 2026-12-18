@@ -59,6 +59,7 @@ const baseConfig = (overrides: Partial<AutonomyConfig> = {}): AutonomyConfig => 
   checkIntervalMs: 60_000,
   noCandidateLimit: 2,
   roundDeadlineMs: 45 * 60_000,
+  maxParallelTasks: 1,
   humanStop: ["destructive", "push", "contract", "money", "compliance"],
   ...overrides,
 })
@@ -126,6 +127,10 @@ describe("native autonomy anchor parsing", () => {
     expect(() => parseAutonomyConfig(configSource({ focus_cycle: "[]" }))).toThrow(/focus_cycle 不能为空/)
     expect(() => parseAutonomyConfig(configSource({ round_deadline_ms: "0" }))).toThrow(/round_deadline_ms/)
     expect(parseAutonomyConfig(configSource()).roundDeadlineMs).toBe(2_700_000)
+    expect(parseAutonomyConfig(configSource()).maxParallelTasks).toBe(1)
+    expect(parseAutonomyConfig(`${configSource()}\nmax_parallel_tasks = 3`).maxParallelTasks).toBe(3)
+    expect(() => parseAutonomyConfig(`${configSource()}\nmax_parallel_tasks = 0`)).toThrow(/max_parallel_tasks/)
+    expect(() => parseAutonomyConfig(`${configSource()}\nmax_parallel_tasks = 17`)).toThrow(/max_parallel_tasks/)
     expect(() => parseAutonomyConfig(configSource({ status: '"running"' }))).toThrow(/status 只能是/)
   })
 

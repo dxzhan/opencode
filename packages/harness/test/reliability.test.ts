@@ -157,6 +157,47 @@ backoff_s = 30
     expect(blocked.evidence?.map((item) => item.attempt)).toEqual([1, 2, 3])
   })
 
+  test("依赖目标缺失时 reconcile 机械标 skipped 并向下传播，不留下永久 pending；blockTask 快照缺失仍传播", async () => {
+    const { map, storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    const dep = await run(store.add({ code: "DEP", brief: "dep" }))
+    await run(store.add({ code: "CHILD", brief: "child", dependsOn: ["DEP"] }))
+    await run(store.add({ code: "GRAND", brief: "grand", dependsOn: ["CHILD"] }))
+    const depKey = `harness/workloop/${encodeURIComponent("/project")}/task/${dep.id}`
+    map.delete(depKey)
+
+    const reconciled = await run(store.reconcile(4_000))
+    expect(reconciled.skipped.map((task) => task.code).sort()).toEqual(["CHILD", "GRAND"])
+    expect(reconciled.tasks.find((task) => task.code === "CHILD")).toMatchObject({
+      status: "skipped",
+      blockedReason: "upstream_failed:DEP",
+      finishedAt: 4_000,
+    })
+    expect(reconciled.tasks.find((task) => task.code === "GRAND")?.blockedReason).toBe("upstream_failed:CHILD")
+    // 缺失依赖未恢复时手动 retry 也必须拒绝，不能先回 pending 再被下一拍 reconcile 撤销。
+    await expect(run(store.retry("CHILD"))).rejects.toThrow(/上游任务尚未恢复/)
+
+    const { storage: secondStorage } = memoryStorage()
+    const secondStore = createWorkloopStore(secondStorage, "/project")
+    const a = await run(secondStore.add({ code: "A", brief: "a" }))
+    await run(secondStore.add({ code: "B", brief: "b", dependsOn: ["A"] }))
+    let droppedAfterBlockedWrite = false
+    const flaky: StorageDomain = {
+      ...secondStorage,
+      set: (key, value) => {
+        if (!droppedAfterBlockedWrite && typeof value === "string" && value.includes('"status":"blocked"')) {
+          droppedAfterBlockedWrite = true
+          return secondStorage.set(key, value).pipe(Effect.tap(() => secondStorage.remove(key)))
+        }
+        return secondStorage.set(key, value)
+      },
+    }
+    const crashing = createWorkloopStore(flaky, "/project")
+    // 写 blocked 后任务本体因并发删除/损坏不在后续 scan 快照里，仍必须以本次终态传播下游 skipped。
+    await run(crashing.blockTask(a, "boom", { now: 5_000 }))
+    expect((await run(secondStore.byCode("B"))).status).toBe("skipped")
+  })
+
   test("损坏任务记录不会静默消失：reconcile 返回 invalidKeys 且保留其余任务", async () => {
     const { storage } = memoryStorage()
     const prefix = `harness/workloop/${encodeURIComponent("/project")}/task/`

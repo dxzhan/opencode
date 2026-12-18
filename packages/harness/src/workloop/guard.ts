@@ -16,10 +16,20 @@
  *   `autonomy reset` 属人类/主会话控制动作，避免 worker 解除 SAFE/暂停或绕过人工重排。
  * - 待完善点：接入任务级 allowed_paths / human_stop 结构化校验后，可把 guard 扩展为完整范围门禁。
  */
+export interface WorkerWorktreeScope {
+  readonly path: string
+  readonly mode: "branch-write" | "readonly-detached"
+  readonly ownership: ReadonlyArray<string>
+  readonly projectDirectory?: string
+}
+
 export interface WorkerGuardTask {
+  readonly id?: string
   readonly code: string
   readonly status: string
   readonly sessionID?: string
+  /** 任务级隔离 worktree 信息（来自 harness.db worktree 记录）；缺省时保持旧兼容行为。 */
+  readonly worktree?: WorkerWorktreeScope
 }
 
 export type WorkerGuardDecision =
@@ -48,6 +58,11 @@ const WRITE_TOOLS = new Set([
 
 const PATCH_TOOLS = new Set(["patch", "apply_patch", "multiedit"])
 const SHELL_TOOLS = new Set(["bash", "shell", "execute", "terminal", "run_command"])
+
+/** 工具是否可能写文件/执行 shell（主会话并发写冲突检查只对这些工具查询活动 worktree）。 */
+export function toolCanWrite(tool: string): boolean {
+  return WRITE_TOOLS.has(tool) || SHELL_TOOLS.has(tool)
+}
 
 /** 不允许 worker 自行改写的门禁/自主锚点配置文件（归一化后小写匹配）。 */
 const PROTECTED_CONFIG_FILES = new Set(["loop-project.toml", "pipeline.toml"])
@@ -83,6 +98,316 @@ function normalizePath(value: string): string {
     parts.push(part)
   }
   return parts.join("/")
+}
+
+function normalizeOwnershipPatterns(ownership: ReadonlyArray<string>): string[] {
+  const out = ownership
+    .map((item) => item.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, ""))
+    .filter((item) => item !== "")
+  return out.length === 0 ? ["**"] : out
+}
+
+function escapeGlobRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function matchOwnership(ownership: ReadonlyArray<string>, relPath: string): boolean {
+  const normalized = normalizePath(relPath)
+  for (const pattern of normalizeOwnershipPatterns(ownership)) {
+    if (pattern === "**") return true
+    if (pattern.endsWith("/**")) {
+      const prefix = pattern.slice(0, -3)
+      if (normalized === prefix || normalized.startsWith(`${prefix}/`)) return true
+    }
+    let regex = "^"
+    for (let index = 0; index < pattern.length; index += 1) {
+      const ch = pattern[index]!
+      if (ch === "*") {
+        if (pattern[index + 1] === "*") {
+          regex += ".*"
+          index += 1
+        } else {
+          regex += "[^/]*"
+        }
+        continue
+      }
+      if (ch === "?") {
+        regex += "[^/]"
+        continue
+      }
+      regex += escapeGlobRegex(ch)
+    }
+    regex += "$"
+    if (new RegExp(regex).test(normalized)) return true
+    if (!/[*?]/.test(pattern) && (normalized === pattern || normalized.startsWith(`${pattern}/`))) return true
+  }
+  return false
+}
+
+function relativeInside(root: string, candidate: string): string | undefined {
+  const rawRoot = root.replace(/\\/g, "/").replace(/\/+$/, "")
+  if (rawRoot === "") return undefined
+  let abs: string
+  if (candidate.startsWith("/")) {
+    const parts: string[] = []
+    for (const part of candidate.replace(/\\/g, "/").split("/")) {
+      if (part === "" || part === ".") continue
+      if (part === "..") {
+        parts.pop()
+        continue
+      }
+      parts.push(part)
+    }
+    abs = `/${parts.join("/")}`
+  } else {
+    const parts = rawRoot.split("/").filter(Boolean)
+    for (const part of candidate.replace(/\\/g, "/").split("/")) {
+      if (part === "" || part === ".") continue
+      if (part === "..") {
+        parts.pop()
+        continue
+      }
+      parts.push(part)
+    }
+    abs = `/${parts.join("/")}`
+  }
+  const rootParts = rawRoot.split("/").filter(Boolean)
+  const absParts = abs.split("/").filter(Boolean)
+  if (absParts.length < rootParts.length) return undefined
+  for (let index = 0; index < rootParts.length; index += 1) {
+    if (rootParts[index] !== absParts[index]) return undefined
+  }
+  return absParts.slice(rootParts.length).join("/")
+}
+
+const GIT_PUSH_TOKENS = ["git", "push"].join(" ")
+
+const MUTATING_SHELL_COMMANDS = new Set([
+  "rm",
+  "mv",
+  "cp",
+  "mkdir",
+  "rmdir",
+  "touch",
+  "chmod",
+  "chown",
+  "truncate",
+  "tee",
+  "dd",
+  "sed",
+  "perl",
+  "ln",
+  "install",
+])
+
+function shellMutatingOperation(text: string): string | undefined {
+  const hits: ReadonlyArray<readonly [RegExp, string]> = [
+    [/(^|[;&|]\s*)tee(\s|$)/, "tee"],
+    [/(^|[;&|]\s*)(rm|mv|cp|touch|mkdir|rmdir|chmod|chown|truncate|dd)(\s|$)/, "file mutation"],
+    [/(^|[;&|]\s*)(sed|perl)\s+[^\n]*\s-i/, "in-place edit"],
+    [/(^|[;&|]\s*)(bun|npm|pnpm|yarn)\s+(install|add|remove|i)(\s|$)/, "package mutation"],
+    [/(^|[;&|]\s*)git\s+(add|commit|checkout|reset|merge|rebase|clean|switch|cherry-pick)(\s|$)/, "git mutation"],
+    [/(^|[;&|]\s*)(bun|node|deno|python3?|ruby|php)\s+(-e|--eval|-c)(\s|$)/, "inline interpreter"],
+    [/(^|\s)>>?(\s*)(?!\/dev\/null\b)[^\s]+/, "shell redirection"],
+  ]
+  for (const [pattern, label] of hits) {
+    if (pattern.test(text)) return label
+  }
+  if (new RegExp(GIT_PUSH_TOKENS.replace(" ", "\\s+")).test(text)) return GIT_PUSH_TOKENS
+  return undefined
+}
+
+function shellPathTokens(text: string): string[] {
+  const out: string[] = []
+  const pattern = /(?:^|[\s"'`(])((?:\.\.?\/|\/)[^\s"'`;|&)]+|[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+)/g
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(text)) !== null) {
+    const value = match[1]!
+    if (value.startsWith("/dev/null") || value.startsWith("http://") || value.startsWith("https://")) continue
+    out.push(value)
+  }
+  return out
+}
+
+function isPathLikeToken(value: string): boolean {
+  return value.includes("/") || /^[A-Za-z0-9._-]+\.[A-Za-z0-9]+$/.test(value)
+}
+
+function stripShellQuotes(value: string): string {
+  if (value.length >= 2) {
+    const first = value[0]
+    const last = value[value.length - 1]
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) return value.slice(1, -1)
+  }
+  return value
+}
+
+/**
+ * 提取 shell 写入/重定向目标（含无斜杠的裸文件名，如 `touch README.md` / `echo x > foo.ts`）。
+ * shellPathTokens 只收带斜杠或 ./ ../ 的条目，会漏掉裸文件；这里对变更命令与重定向做补充。
+ */
+function shellMutationPathTokens(text: string): string[] {
+  const out: string[] = []
+  const add = (raw: string | undefined): void => {
+    if (raw === undefined) return
+    const value = stripShellQuotes(raw.trim())
+    if (value === "" || value === "-" || value.startsWith("-") || value.startsWith("+")) return
+    if (value === "/dev/null" || value.startsWith("http://") || value.startsWith("https://")) return
+    out.push(value)
+  }
+  for (const match of text.matchAll(/(?:^|[^>])>>?\s*("[^"]*"|'[^']*'|[^\s;|&()<>]+)/g)) add(match[1])
+  for (const segment of text.split(/[;|&]+/)) {
+    const rawValues = segment.match(/"(?:[^"\\]|\\.)*"|'[^']*'|[^\s()]+/g) ?? []
+    let index = 0
+    while (index < rawValues.length) {
+      const current = stripShellQuotes(rawValues[index]!)
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(current) || current === "sudo" || current === "command" || current === "exec" || current === "env") {
+        index += 1
+        continue
+      }
+      break
+    }
+    if (index >= rawValues.length) continue
+    const command = stripShellQuotes(rawValues[index]!).split("/").at(-1)?.toLowerCase() ?? ""
+    if (!MUTATING_SHELL_COMMANDS.has(command)) continue
+    for (const rawArg of rawValues.slice(index + 1)) {
+      const arg = stripShellQuotes(rawArg)
+      if (arg === "" || arg.startsWith("-") || arg.startsWith("+")) continue
+      if (command === "dd" && arg.includes("=")) {
+        add(arg.slice(arg.indexOf("=") + 1))
+        continue
+      }
+      add(arg)
+    }
+  }
+  return [...new Set(out)]
+}
+
+/** 主会话并发写冲突判定：主工作树写入若命中活动 worker worktree 的 ownership，则机械拒绝。 */
+export interface ActiveWorktreeClaim {
+  readonly taskCode: string
+  readonly path: string
+  readonly mode: "branch-write" | "readonly-detached"
+  readonly ownership: ReadonlyArray<string>
+}
+
+export function guardConcurrentWorktreeWrite(input: {
+  readonly tool: string
+  readonly input: unknown
+  readonly projectDirectory: string
+  readonly active: ReadonlyArray<ActiveWorktreeClaim>
+}): WorkerGuardDecision {
+  const writers = input.active.filter((item) => item.mode === "branch-write")
+  if (writers.length === 0) return ALLOWED
+  const conflict = (taskCode: string, relPath: string): WorkerGuardDecision => ({
+    allowed: false,
+    code: "E_WORKTREE_CONFLICT",
+    reason: `写路径 ${relPath} 与活动 worker 任务 ${taskCode} 的 ownership 冲突；并发写必须串行或等待其完成/清理`,
+  })
+  if (WRITE_TOOLS.has(input.tool)) {
+    for (const target of pathsFromInput(input.input, input.tool)) {
+      const rel = relativeInside(input.projectDirectory, target)
+      if (rel === undefined || rel === "") continue
+      for (const worktree of writers) {
+        if (matchOwnership(worktree.ownership, rel)) return conflict(worktree.taskCode, rel)
+      }
+    }
+    return ALLOWED
+  }
+  if (SHELL_TOOLS.has(input.tool)) {
+    const text = shellText(input.input)
+    const candidates = [...shellPathTokens(text).filter(isPathLikeToken), ...shellMutationPathTokens(text)]
+    for (const candidate of new Set(candidates)) {
+      const rel = relativeInside(input.projectDirectory, candidate)
+      if (rel === undefined || rel === "") continue
+      for (const worktree of writers) {
+        if (matchOwnership(worktree.ownership, rel)) return conflict(worktree.taskCode, rel)
+      }
+    }
+  }
+  return ALLOWED
+}
+
+function guardWorktreeToolCall(input: {
+  readonly tool: string
+  readonly input: unknown
+  readonly scope: WorkerWorktreeScope
+  readonly taskCode: string
+}): WorkerGuardDecision {
+  const deny = (code: string, reason: string): WorkerGuardDecision => ({ allowed: false, code, reason })
+  const readonly = input.scope.mode === "readonly-detached"
+  if (readonly) {
+    if (WRITE_TOOLS.has(input.tool)) {
+      return deny(
+        "E_WORKTREE_READONLY",
+        `readonly-detached worktree 禁止写操作：worker ${input.taskCode} tool=${input.tool}`,
+      )
+    }
+    if (input.tool === "memory") {
+      const payload = input.input !== null && typeof input.input === "object" ? (input.input as Record<string, unknown>) : {}
+      if (payload.action === "write" || payload.action === "delete") {
+        return deny("E_WORKTREE_READONLY", `readonly worktree 禁止写 memory：worker ${input.taskCode}`)
+      }
+    }
+    if (SHELL_TOOLS.has(input.tool)) {
+      const mutation = shellMutatingOperation(shellText(input.input))
+      if (mutation !== undefined) {
+        return deny("E_WORKTREE_READONLY", `readonly worktree 禁止 shell 变更操作（${mutation}）：worker ${input.taskCode}`)
+      }
+    }
+    return ALLOWED
+  }
+  if (WRITE_TOOLS.has(input.tool)) {
+    for (const target of pathsFromInput(input.input, input.tool)) {
+      const rel = relativeInside(input.scope.path, target)
+      if (rel === undefined) {
+        return deny(
+          "E_WORKTREE_PATH_ESCAPE",
+          `worker ${input.taskCode} 写入越界（不在任务 worktree ${input.scope.path} 内）：${target}`,
+        )
+      }
+      if (rel === "" || !matchOwnership(input.scope.ownership, rel)) {
+        return deny(
+          "E_WORKTREE_OWNERSHIP",
+          `worker ${input.taskCode} 写入超出 ownership 范围（${input.scope.ownership.join(", ")}）：${rel || target}`,
+        )
+      }
+    }
+  }
+  if (SHELL_TOOLS.has(input.tool)) {
+    const text = shellText(input.input)
+    const mutation = shellMutatingOperation(text)
+    if (
+      mutation === "git mutation" ||
+      mutation === GIT_PUSH_TOKENS ||
+      mutation === "package mutation" ||
+      mutation === "inline interpreter"
+    ) {
+      return deny(
+        "E_WORKTREE_PERMISSION",
+        `worker ${input.taskCode} 不得执行 ${mutation}；合并/集成只允许 lead 主流程完成`,
+      )
+    }
+    for (const entry of new Set([...shellPathTokens(text), ...shellMutationPathTokens(text)])) {
+      const rel = relativeInside(input.scope.path, entry)
+      if (rel === undefined) {
+        if (entry.startsWith("../") || entry.startsWith("/")) {
+          return deny(
+            "E_WORKTREE_PATH_ESCAPE",
+            `worker ${input.taskCode} shell 路径越出任务 worktree：${entry}`,
+          )
+        }
+        continue
+      }
+      if (rel !== "" && !matchOwnership(input.scope.ownership, rel)) {
+        return deny(
+          "E_WORKTREE_OWNERSHIP",
+          `worker ${input.taskCode} shell 路径超出 ownership 范围：${rel}`,
+        )
+      }
+    }
+  }
+  return ALLOWED
 }
 
 function isProtectedConfigPath(value: string): boolean {
@@ -273,6 +598,17 @@ export function guardWorkloopToolCall(input: {
         reason: `workloop worker ${input.task.code} cannot modify protected harness config ${hit}`,
       }
     }
+  }
+
+  // 规则 5：任务级 worktree 隔离范围（worker 仅写 ownership；readonly detached 禁止任何写入）。
+  if (input.task.worktree !== undefined) {
+    const decision = guardWorktreeToolCall({
+      tool: input.tool,
+      input: input.input,
+      scope: input.task.worktree,
+      taskCode: input.task.code,
+    })
+    if (!decision.allowed) return decision
   }
 
   return ALLOWED

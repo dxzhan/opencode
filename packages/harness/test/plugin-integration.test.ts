@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
-import { mkdir, mkdtemp, rm } from "node:fs/promises"
+import { spawnSync } from "node:child_process"
+import { existsSync } from "node:fs"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Global } from "@opencode/util/global"
@@ -7,6 +9,7 @@ import type { Context as PluginContext } from "@opencode/plugin/effect/plugin"
 import { Effect, Result, Schema, Stream } from "effect"
 import { openHarnessDbAt } from "../src/db.js"
 import { Plugin } from "../src/plugin.js"
+import { projectHarnessRoot } from "../src/project-paths.js"
 import { autonomyStateKey } from "../src/workloop/autonomy.js"
 import { Definition, WorkloopSnapshot } from "../src/workloop/api.js"
 import { loopLeaseKey } from "../src/workloop/loop-lease.js"
@@ -716,4 +719,140 @@ describe("native harness plugin integration", () => {
       await rm(root, { recursive: true, force: true })
     }
   }, 15_000)
+
+  test("tick binds worker session to an isolated task worktree and cancel cleans it", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-harness-worktree-plugin-"))
+    const home = join(root, "home")
+    const data = join(root, "data")
+    const state = join(root, "state")
+    const project = join(root, "project")
+    const gitThrow = (args: string[]) => {
+      const result = spawnSync("git", args, { cwd: project, encoding: "utf8" })
+      if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`)
+      return result.stdout.trim()
+    }
+    const capture: Capture = {
+      tools: new Map(),
+      toolHooks: new Map(),
+      rpcEvents: [],
+      permissionCalls: [],
+    }
+    try {
+      await mkdir(join(home, ".ai"), { recursive: true })
+      await mkdir(project, { recursive: true })
+      gitThrow(["init"])
+      gitThrow(["symbolic-ref", "HEAD", "refs/heads/main"])
+      gitThrow(["config", "user.name", "test"])
+      gitThrow(["config", "user.email", "test@example.com"])
+      await writeFile(join(project, "README.md"), "base\n", "utf8")
+      gitThrow(["add", "-A"])
+      gitThrow(["commit", "-m", "base"])
+      const seed = openHarnessDbAt(data)
+      try {
+        const store = createWorkloopStore(seed.storage, project)
+        await Effect.runPromise(store.add({ code: "WTASK", brief: "worktree task", ownership: ["src/**"] }))
+        await Effect.runPromise(store.add({ code: "WTASK2", brief: "second task", ownership: ["docs/**"] }))
+      } finally {
+        seed.close()
+      }
+      const globalService = Global.Service.of({
+        home,
+        data,
+        cache: join(root, "cache"),
+        config: join(root, "config"),
+        state,
+        tmp: join(root, "tmp"),
+        bin: join(root, "bin"),
+        log: join(root, "log"),
+        repos: join(root, "repos"),
+      })
+      const createdInputs: Array<Record<string, unknown>> = []
+      const base = makeContext(project, capture)
+      const baseSession = (base as unknown as { session: Record<string, unknown> }).session
+      const context = {
+        ...base,
+        session: {
+          ...baseSession,
+          create: (input: Record<string, unknown>) =>
+            Effect.sync(() => {
+              createdInputs.push(input)
+              const location = input.location as { directory?: string } | undefined
+              return {
+                id: "ses_worktree",
+                title: String(input.title ?? ""),
+                location: { directory: location?.directory ?? project },
+                time: {},
+              }
+            }),
+          prompt: () => Effect.void,
+          interrupt: () => Effect.succeed({ interrupted: true }),
+        },
+      } as unknown as PluginContext
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* Effect.forkScoped(Plugin.effect(context))
+            yield* waitFor(() => capture.rpcHandlers !== undefined)
+            yield* waitFor(() => {
+              const probe = openHarnessDbAt(data)
+              try {
+                const task = Effect.runSync(createWorkloopStore(probe.storage, project).byCode("WTASK"))
+                return task.status === "running" && task.worktreeID !== undefined && createdInputs.length > 0
+              } finally {
+                probe.close()
+              }
+            }, 9_000)
+            const location = createdInputs[0]!.location as { directory?: string }
+            const worktreePath = location.directory
+            expect(worktreePath).toBeString()
+            expect(worktreePath!.startsWith(join(data, "harness", "workloop", "worktrees"))).toBe(true)
+            expect(existsSync(join(worktreePath!, "README.md"))).toBe(true)
+            expect(existsSync(join(project, "src"))).toBe(false)
+            const probe = openHarnessDbAt(data)
+            let worktreeId = ""
+            try {
+              const task = Effect.runSync(createWorkloopStore(probe.storage, project).byCode("WTASK"))
+              worktreeId = task.worktreeID!
+              const record = probe.worktrees.get(worktreeId)
+              expect(record).toMatchObject({ mode: "branch-write", status: "active", taskCode: "WTASK" })
+              expect(record?.baseCommit).toBeString()
+              expect(record?.ownership).toEqual(["src/**"])
+              // 默认项目串行：第一个 worker 尚运行时，第二个未命中 ownership 冲突的任务也不得被并发认领。
+              expect(Effect.runSync(createWorkloopStore(probe.storage, project).byCode("WTASK2")).status).toBe(
+                "pending",
+              )
+              expect(createdInputs).toHaveLength(1)
+            } finally {
+              probe.close()
+            }
+            const projection = join(projectHarnessRoot(data, project), "workloop", "worktrees.md")
+            expect(existsSync(projection)).toBe(true)
+            expect(yield* Effect.promise(() => readFile(projection, "utf8"))).toContain("WTASK")
+            const cancelled = yield* capture.rpcHandlers!.control!({ action: "cancel", code: "WTASK" })
+            expect(cancelled).toMatchObject({ ok: true })
+            yield* waitFor(() => {
+              const after = openHarnessDbAt(data)
+              try {
+                return after.worktrees.get(worktreeId)?.status === "cleaned" && !existsSync(worktreePath!)
+              } finally {
+                after.close()
+              }
+            }, 9_000)
+            const after = openHarnessDbAt(data)
+            try {
+              expect(Effect.runSync(createWorkloopStore(after.storage, project).byCode("WTASK")).status).toBe(
+                "cancelled",
+              )
+              expect(after.worktrees.get(worktreeId)).toMatchObject({ status: "cleaned" })
+            } finally {
+              after.close()
+            }
+          }),
+        ).pipe(Effect.provideService(Global.Service, globalService)),
+      )
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 20_000)
 })

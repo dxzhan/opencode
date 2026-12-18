@@ -51,9 +51,17 @@ describe("failure classification and blocked environment retry", () => {
     expect(infrastructureBackoffMs(2)).toBe(30_000)
     expect(infrastructureBackoffMs(2, 10_000)).toBe(30_000)
     expect(infrastructureBackoffMs(99)).toBe(30 * 60_000)
+    // 非法 retryAfterMs/计数不得产出 NaN/Infinity 污染 nextAutoAt/blockedRetryAt。
+    expect(infrastructureBackoffMs(1, Number.POSITIVE_INFINITY)).toBe(15_000)
+    expect(infrastructureBackoffMs(1, Number.NaN)).toBe(15_000)
+    expect(infrastructureBackoffMs(1, -100)).toBe(15_000)
+    expect(infrastructureBackoffMs(Number.NaN)).toBe(15_000)
+    expect(infrastructureBackoffMs(Number.POSITIVE_INFINITY)).toBe(30 * 60_000)
     expect(blockedEnvironmentRetryDelayMs(DEFAULT_INFRA_MAX_FAILURES)).toBe(5 * 60_000)
     expect(blockedEnvironmentRetryDelayMs(DEFAULT_INFRA_MAX_FAILURES + 1)).toBe(10 * 60_000)
     expect(blockedEnvironmentRetryDelayMs(99)).toBe(6 * 60 * 60_000)
+    expect(blockedEnvironmentRetryDelayMs(Number.NaN)).toBe(5 * 60_000)
+    expect(blockedEnvironmentRetryDelayMs(Number.NEGATIVE_INFINITY)).toBe(5 * 60_000)
   })
 })
 

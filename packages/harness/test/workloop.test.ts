@@ -356,6 +356,16 @@ describe("native workloop task store", () => {
         }),
       ),
     ).rejects.toThrow(/evidence\/acceptance\/impact\/fingerprint/)
+    await expect(
+      run(
+        store.add({
+          code: "W2B",
+          brief: "w",
+          origin: "workloop:self:correctness",
+          candidate: null as never,
+        }),
+      ),
+    ).rejects.toThrow(/candidate 四要素/)
     const w3 = await run(
       store.add({
         code: "W3",
@@ -371,9 +381,95 @@ describe("native workloop task store", () => {
 
     const a = await run(store.add({ code: "A", brief: "a" }))
     await run(store.add({ code: "B", brief: "b", dependsOn: ["A"] }))
+    // dependsOn 运行时反向样本：非数组/非字符串不能按字符展开或落盘半成品。
+    await expect(run(store.add({ code: "BAD1", brief: "bad", dependsOn: "A" as never }))).rejects.toThrow(
+      /E_WORKLOOP_INPUT/,
+    )
+    await expect(run(store.add({ code: "BAD2", brief: "bad", dependsOn: ["A", 2] as never }))).rejects.toThrow(
+      /E_WORKLOOP_INPUT/,
+    )
+    expect((await run(store.list())).some((task) => task.code.startsWith("BAD"))).toBe(false)
     await expect(run(store.update(a, { dependsOn: ["A"] }))).rejects.toThrow(/E_WORKLOOP_DAG/)
     await expect(run(store.update(a, { dependsOn: ["B"] }))).rejects.toThrow(/E_WORKLOOP_DAG/)
     await expect(run(store.update(a, { dependsOn: ["missing"] }))).rejects.toThrow(/依赖不存在/)
+    await expect(run(store.update(a, { attempts: -1 }))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    await expect(run(store.update(a, { recoveryAttempts: 1.5 }))).rejects.toThrow(/E_WORKLOOP_INPUT/)
+    expect((await run(store.byCode("A"))).attempts).toBe(0)
+  })
+
+  test("终态任务不能重复取消，上游未恢复时重试被拒绝而不产生自动撤销的 pending", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    const root = await run(store.add({ code: "ROOT", brief: "root" }))
+    await run(store.add({ code: "CHILD", brief: "child", dependsOn: ["ROOT"] }))
+    await run(store.add({ code: "GRAND", brief: "grand", dependsOn: ["CHILD"] }))
+    await run(store.blockTask(root, "boom", { now: 1_000 }))
+    expect((await run(store.byCode("CHILD"))).status).toBe("skipped")
+    expect((await run(store.byCode("GRAND"))).status).toBe("skipped")
+
+    const childBefore = await run(store.byCode("CHILD"))
+    await expect(run(store.retry("CHILD"))).rejects.toThrow(/上游任务尚未恢复/)
+    expect(await run(store.byCode("CHILD"))).toMatchObject({
+      status: "skipped",
+      revision: childBefore.revision,
+      blockedReason: "upstream_failed:ROOT",
+    })
+
+    // 上游回到 pending（尚未失败）后允许重试，后继等待上游完成而不是被 reconcile 立刻撤销。
+    await run(store.retry("ROOT"))
+    const retriedChild = await run(store.retry("CHILD"))
+    expect(retriedChild.status).toBe("pending")
+    expect((await run(store.reconcile(1_100))).skipped).toEqual([])
+    expect((await run(store.byCode("CHILD"))).status).toBe("pending")
+
+    // 终态（已取消/已跳过）不可再次取消，反向样本不得改写 revision/finishedAt。
+    const cancelled = await run(store.cancel("ROOT"))
+    await expect(run(store.cancel("ROOT"))).rejects.toThrow(/终态任务不能取消（当前 cancelled）/)
+    expect(await run(store.byCode("ROOT"))).toMatchObject({
+      status: "cancelled",
+      revision: cancelled.revision,
+      finishedAt: cancelled.finishedAt,
+    })
+    expect((await run(store.byCode("CHILD"))).status).toBe("skipped")
+    await expect(run(store.cancel("CHILD"))).rejects.toThrow(/终态任务不能取消（当前 skipped）/)
+  })
+
+  test("manual retry 清掉上一轮 transient 监控字段，但保留 recovery 审计计数", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    await run(store.add({ code: "TR", brief: "transient", maxAttempts: 3 }))
+    const claimed = await run(store.claimNext(1_000, 500))
+    const stalled = await run(
+      store.update(claimed!, {
+        sessionID: "ses_old",
+        monitorOwner: "owner-old",
+        workerPhase: "stalled",
+        stalledSince: 1_100,
+        lastProbeAt: 1_200,
+        probeFailures: 2,
+        lastProgressAt: 1_100,
+        lastProgressKey: "2:assistant:10",
+        recoveryAttempts: 1,
+        lastRecoveryAction: "resume",
+        lastRecoveryAt: 1_200,
+      }),
+    )
+    const blocked = await run(store.blockTask(stalled, "worker stalled", { now: 1_300 }))
+    const retried = await run(store.retry(blocked.code))
+    expect(retried).toMatchObject({
+      status: "pending",
+      attempts: 0,
+      recoveryAttempts: 1,
+      lastRecoveryAction: "resume",
+    })
+    expect(retried.sessionID).toBeUndefined()
+    expect(retried.workerPhase).toBeUndefined()
+    expect(retried.monitorOwner).toBeUndefined()
+    expect(retried.stalledSince).toBeUndefined()
+    expect(retried.lastProbeAt).toBeUndefined()
+    expect(retried.probeFailures).toBeUndefined()
+    expect(retried.lastProgressAt).toBeUndefined()
+    expect(retried.lastProgressKey).toBeUndefined()
   })
 
   test("manual retry resets failed evidence while keeping passed stages skipped", async () => {

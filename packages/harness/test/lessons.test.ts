@@ -142,7 +142,7 @@ describe("task retrospective lessons", () => {
     await mkdir(project, { recursive: true })
     const db = openHarnessDbAt(data)
     try {
-      expect(db.version).toBe(4)
+      expect(db.version).toBe(5)
       const failed = task({
         code: "T9",
         title: "Fix dev stage",

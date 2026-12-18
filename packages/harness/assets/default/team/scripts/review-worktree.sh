@@ -25,29 +25,76 @@ safe_name() {
   esac
 }
 
+# 支持嵌套相对路径（如 docs/reviews/evidence/round-1）：逐段校验，拒绝绝对路径、
+# 反斜杠、空段、点段与 ..，避免旧的 safe_name 把合法嵌套 round-dir 全部误拒。
+safe_rel_path() {
+  local value="${1:-}"
+  value="${value%/}"
+  [ -n "$value" ] || return 1
+  case "$value" in
+    /*|*\\*) return 1 ;;
+  esac
+  local old_ifs="$IFS"
+  IFS='/'
+  local part saw=0
+  for part in $value; do
+    [ -n "$part" ] || { IFS="$old_ifs"; return 1; }
+    safe_name "$part" || { IFS="$old_ifs"; return 1; }
+    saw=1
+  done
+  IFS="$old_ifs"
+  [ "$saw" -eq 1 ]
+}
+
+resolve_round_dir() {
+  local round_dir="$1" repo_root="$2" round_abs
+  if [ "${round_dir#/}" = "$round_dir" ]; then
+    round_abs=$(realpath -m "$repo_root/$round_dir")
+  else
+    round_abs=$(realpath -m "$round_dir")
+  fi
+  case "$round_abs/" in
+    "$repo_root"/*) ;;
+    *) echo "round-dir must stay inside repository: $round_dir" >&2; return 1 ;;
+  esac
+  printf '%s\n' "$round_abs"
+}
+
 cmd="${1:-}"
 case "$cmd" in
   create)
     [ "$#" -ge 3 ] || usage
     round_dir="${2%/}"; role="$3"; base="${4:-HEAD}"
-    safe_name "$round_dir" || { echo "invalid round-dir" >&2; exit 1; }
+    safe_rel_path "$round_dir" || { echo "invalid round-dir" >&2; exit 1; }
     safe_name "$role" || { echo "invalid role" >&2; exit 1; }
     repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "not inside a git repository" >&2; exit 1; }
     base_sha=$(git -C "$repo_root" rev-parse "${base}^{commit}") || { echo "invalid base commit: $base" >&2; exit 1; }
-    round_abs=$(realpath -m "$round_dir")
+    round_abs=$(resolve_round_dir "$round_dir" "$repo_root") || exit 1
     target="$round_abs/worktrees/$role"
+    case "$target" in
+      "$repo_root"/*/worktrees/*) ;;
+      *) echo "worktree target escaped repository round-dir: $target" >&2; exit 1 ;;
+    esac
     [ ! -e "$target" ] || { echo "worktree already exists: $target" >&2; exit 1; }
     mkdir -p "$(dirname "$target")"
-    git -C "$repo_root" worktree add --detach "$target" "$base_sha" >/dev/null
-    printf 'worktree=%s\nbase=%s\nrole=%s\n' "$target" "$base_sha" "$role"
+    # 创建失败不留半成品：清理未注册的残留目录并 prune。
+    if ! git -C "$repo_root" worktree add --detach "$target" "$base_sha" >/dev/null; then
+      git -C "$repo_root" worktree remove --force "$target" >/dev/null 2>&1 || true
+      [ ! -e "$target" ] || rm -r "$target" 2>/dev/null || true
+      git -C "$repo_root" worktree prune >/dev/null 2>&1 || true
+      echo "failed to create worktree: $target" >&2
+      exit 1
+    fi
+    printf 'worktree=%s\nbase=%s\nrole=%s\nmode=readonly-detached\n' "$target" "$base_sha" "$role"
     ;;
   remove)
     [ "$#" -eq 3 ] || usage
     round_dir="${2%/}"; role="$3"
-    safe_name "$round_dir" || { echo "invalid round-dir" >&2; exit 1; }
+    safe_rel_path "$round_dir" || { echo "invalid round-dir" >&2; exit 1; }
     safe_name "$role" || { echo "invalid role" >&2; exit 1; }
     repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "not inside a git repository" >&2; exit 1; }
-    target=$(realpath -m "$round_dir/worktrees/$role")
+    round_abs=$(resolve_round_dir "$round_dir" "$repo_root") || exit 1
+    target=$(realpath -m "$round_abs/worktrees/$role")
     known=$(git -C "$repo_root" worktree list --porcelain | awk '/^worktree /{print $2}')
     printf '%s\n' "$known" | grep -Fxq "$target" || { echo "not a registered worktree: $target" >&2; exit 1; }
     git -C "$repo_root" worktree remove "$target"

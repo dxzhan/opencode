@@ -1,34 +1,42 @@
-import { localeFromEnv } from "../i18n.js"
+import { localeFromEnv, resolveLocale, type Locale } from "../i18n.js"
 import { workloopGuide, workloopGuideCloseHint, workloopGuideTitle } from "../workloop/guide.js"
+import { WORKLOOP_WEB_MESSAGES, workloopWebText, type WorkloopWebKey } from "./html-i18n.js"
 
 /**
  * workloop Web 管理台内嵌静态页面（无第三方依赖、无前端构建步骤，随独立 service 二进制分发）。
  *
  * 审计要点：
+ * - 所有面向用户文案走 html-i18n.ts 的键值字典；默认 zh-CN，可经环境变量、
+ *   URL ?lang=/?locale= 或 localStorage(opencode.workloop.locale) 切换 en，非法值回退 zh-CN；
  * - 所有动态内容通过 esc()/textContent 转义，避免任务标题/brief/日志/配置注入 HTML/JS；
  * - 写操作统一走 writeRequest()，带 meta csrf token（X-WL-CSRF）与二次确认；
  *   主 server 离线时顶栏显示降级只读并禁用写按钮；
  * - DAG 采用轻量 SVG 拓扑图（分层布局 + 依赖边 + 状态颜色 + 缩放/拖拽 + 搜索/过滤）；
  * - 所有内联 JS 用 ES5+ 字符串拼接，避免模板字面量被外层 TypeScript 模板插值干扰。
  */
-export function renderWorkloopHtml(input: { csrfToken: string; version: string }): string {
+export function renderWorkloopHtml(input: { csrfToken: string; version: string; locale?: Locale }): string {
   const csrf = input.csrfToken.replace(/[^A-Za-z0-9_-]/g, "")
   const version = input.version.replace(/[^A-Za-z0-9.+_-]/g, "")
-  const locale = localeFromEnv()
-  const helpLabel = locale === "en" ? "Help" : "使用说明"
+  const locale = input.locale === undefined ? localeFromEnv() : resolveLocale(input.locale)
+  const t = (key: WorkloopWebKey, params?: Readonly<Record<string, string | number>>) =>
+    workloopWebText(locale, key, params)
+  const guideFor = (target: Locale) => ({
+    title: workloopGuideTitle(target),
+    close: workloopGuideCloseHint(target),
+    sections: workloopGuide(target),
+  })
   const guideJson = JSON.stringify({
-    title: workloopGuideTitle(locale),
-    close: workloopGuideCloseHint(locale),
-    closeLabel: locale === "en" ? "Close" : "关闭",
-    sections: workloopGuide(locale),
+    "zh-CN": guideFor("zh-CN"),
+    en: guideFor("en"),
   }).replace(/</g, "\\u003c")
+  const messagesJson = JSON.stringify(WORKLOOP_WEB_MESSAGES).replace(/</g, "\\u003c")
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="${locale}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="wl-csrf" content="${csrf}">
-<title>OpenCode Workloop 管理台</title>
+<title data-i18n="title">${t("title")}</title>
 <style>
 :root { color-scheme: dark; --bg:#0f1216; --panel:#171c22; --panel2:#1f2730; --border:#2c3743; --text:#e6edf3; --muted:#93a4b5; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --err:#f85149; --running:#d29922; }
 * { box-sizing: border-box; }
@@ -109,27 +117,28 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
 </head>
 <body>
 <header>
-  <h1>Workloop 管理台</h1>
-  <label class="small muted">项目 <select id="project-select"></select></label>
-  <span id="server-badge" class="badge">连接中…</span>
-  <span id="control-badge" class="badge">workloop: …</span>
+  <h1 data-i18n="header.title">${t("header.title")}</h1>
+  <label class="small muted"><span data-i18n="header.project">${t("header.project")}</span> <select id="project-select"></select></label>
+  <span id="server-badge" class="badge" data-i18n="header.connecting">${t("header.connecting")}</span>
+  <span id="control-badge" class="badge" data-i18n="header.controlWaiting">${t("header.controlWaiting")}</span>
   <span class="badge">v${version}</span>
-  <button id="btn-refresh">刷新</button>
-  <button id="btn-new-task" class="primary">新建任务</button>
-  <button id="btn-help">${helpLabel}</button>
+  <button id="btn-refresh" data-i18n="header.refresh">${t("header.refresh")}</button>
+  <button id="btn-new-task" class="primary" data-i18n="header.newTask">${t("header.newTask")}</button>
+  <label class="small muted"><span data-i18n="header.language">${t("header.language")}</span> <select id="locale-select"><option value="zh-CN">中文</option><option value="en">English</option></select></label>
+  <button id="btn-help" data-i18n="header.help">${t("header.help")}</button>
 </header>
 <nav class="tabs" id="tabs">
-  <button data-tab="dag" class="active">DAG 总览</button>
-  <button data-tab="sessions">实时会话</button>
-  <button data-tab="autonomy">自主循环</button>
-  <button data-tab="events">事件与心跳</button>
-  <button data-tab="approvals">审批与通知</button>
-  <button data-tab="evaluations">评估报告</button>
-  <button data-tab="config">配置</button>
+  <button data-tab="dag" class="active" data-i18n="tabs.dag">${t("tabs.dag")}</button>
+  <button data-tab="sessions" data-i18n="tabs.sessions">${t("tabs.sessions")}</button>
+  <button data-tab="autonomy" data-i18n="tabs.autonomy">${t("tabs.autonomy")}</button>
+  <button data-tab="events" data-i18n="tabs.events">${t("tabs.events")}</button>
+  <button data-tab="approvals" data-i18n="tabs.approvals">${t("tabs.approvals")}</button>
+  <button data-tab="evaluations" data-i18n="tabs.evaluations">${t("tabs.evaluations")}</button>
+  <button data-tab="config" data-i18n="tabs.config">${t("tabs.config")}</button>
 </nav>
 <main>
   <div id="readonly-banner" class="banner" style="display:none"></div>
-  <div id="main-area">加载中…</div>
+  <div id="main-area" data-i18n="main.loading">${t("main.loading")}</div>
 </main>
 <div id="dialog" class="dialog"><div class="dialog-card" id="dialog-card"></div></div>
 <div id="toast" class="toast"></div>
@@ -146,7 +155,57 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     autoScroll: true, pausedScroll: false, expanded: {}, live: {}, liveOrder: []
   };
   var $ = function (id) { return document.getElementById(id); };
+  var LOCALE_KEY = "opencode.workloop.locale";
+  var SERVER_LOCALE = ${JSON.stringify(locale)};
+  var MESSAGES = ${messagesJson};
   var GUIDE = ${guideJson};
+  function normalizeLocale(value) {
+    if (typeof value !== "string") return undefined;
+    var normalized = value.trim().toLowerCase().replace(/_/g, "-");
+    if (!normalized) return undefined;
+    if (normalized === "zh" || normalized.indexOf("zh-") === 0) return "zh-CN";
+    if (normalized === "en" || normalized.indexOf("en-") === 0) return "en";
+    return undefined;
+  }
+  function resolveLocale(value) {
+    return normalizeLocale(value) || "zh-CN";
+  }
+  function detectLocale() {
+    var query = "";
+    try {
+      var params = new URLSearchParams(window.location.search);
+      query = params.get("lang") || params.get("locale") || "";
+    } catch (e) {}
+    if (query) {
+      var fromQuery = resolveLocale(query);
+      try { localStorage.setItem(LOCALE_KEY, fromQuery); } catch (e) {}
+      return fromQuery;
+    }
+    try {
+      var stored = localStorage.getItem(LOCALE_KEY);
+      if (stored) return resolveLocale(stored);
+    } catch (e) {}
+    return resolveLocale(SERVER_LOCALE);
+  }
+  var LOCALE = detectLocale();
+  function t(key, params) {
+    var entry = MESSAGES[key];
+    var template = entry ? (LOCALE === "en" ? entry.en : entry.zh) : key;
+    if (!params) return template;
+    return template.replace(/\\{(\\w+)\\}/g, function (match, name) {
+      var value = params[name];
+      return value === undefined || value === null ? match : String(value);
+    });
+  }
+  function applyStaticLabels() {
+    document.documentElement.lang = LOCALE;
+    document.title = t("title");
+    Array.prototype.forEach.call(document.querySelectorAll("[data-i18n]"), function (el) {
+      el.textContent = t(el.getAttribute("data-i18n"));
+    });
+    var select = $("locale-select");
+    if (select) select.value = LOCALE;
+  }
   function esc(v) {
     return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) {
       return c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : c === '"' ? "&quot;" : "&#39;";
@@ -155,7 +214,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
   function fmtTime(ms) {
     if (!ms) return "—";
     var d = new Date(ms);
-    return d.toLocaleString("zh-CN", { hour12: false });
+    return d.toLocaleString(LOCALE, { hour12: false });
   }
   function fmtElapsed(ms) {
     if (ms == null || !isFinite(ms)) return "—";
@@ -168,7 +227,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
   function fmtAgo(ms) {
     if (!ms) return "—";
     var diff = Date.now() - ms;
-    return diff >= 0 ? fmtElapsed(diff) + " 前" : "in " + fmtElapsed(-diff);
+    return diff >= 0 ? t("time.ago", { span: fmtElapsed(diff) }) : t("time.in", { span: fmtElapsed(-diff) });
   }
   function toast(message, kind) {
     var el = document.createElement("div");
@@ -180,7 +239,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
   }
   function api(path) {
     return fetch(path, { headers: { accept: "application/json" } }).then(function (r) {
-      return r.json().catch(function () { return { ok: false, message: "响应解析失败" }; }).then(function (json) {
+      return r.json().catch(function () { return { ok: false, message: t("common.parseFailed") }; }).then(function (json) {
         if (!r.ok && json && json.ok === undefined) json.ok = false;
         return json;
       });
@@ -188,7 +247,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
   }
   function writeRequest(path, method, body, confirmText) {
     if (state.health && state.health.mainServer && state.health.mainServer.online === false) {
-      toast("主 opencode 服务离线，管理台当前只读", "err");
+      toast(t("common.readonlyOffline"), "err");
       return Promise.resolve(null);
     }
     if (confirmText && !window.confirm(confirmText)) return Promise.resolve(null);
@@ -197,45 +256,68 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
       headers: { "content-type": "application/json", "x-wl-csrf": CSRF },
       body: JSON.stringify(body)
     }).then(function (r) {
-      return r.json().catch(function () { return { ok: false, message: "响应解析失败" }; }).then(function (json) {
+      return r.json().catch(function () { return { ok: false, message: t("common.parseFailed") }; }).then(function (json) {
         if (!json.ok) {
-          toast(json.message || "操作失败", "err");
-          alert(json.message || "操作失败");
+          toast(json.message || t("common.operationFailed"), "err");
+          alert(json.message || t("common.operationFailed"));
           return json;
         }
-        toast(json.message || "操作成功");
+        toast(json.message || t("common.operationSucceeded"));
         return reloadAll(true).then(function () { return json; });
       });
-    }).catch(function (e) { alert("请求失败: " + e); return null; });
+    }).catch(function (e) { alert(t("common.requestFailed", { error: e })); return null; });
   }
   function statusClass(status) {
     return "st-" + (status || "pending");
   }
   function statusLabel(status) {
-    return { running: "执行中", blocked: "阻塞", pending: "未开始", done: "完成", skipped: "已跳过", cancelled: "已取消" }[status] || status;
+    var key = "status." + status;
+    return MESSAGES[key] ? t(key) : status;
+  }
+  function controlModeLabel(mode) {
+    if (mode === "enabled") return t("control.running");
+    if (mode === "paused") return t("control.paused");
+    if (mode === "stopped") return t("control.stopped");
+    return mode || "—";
+  }
+  function approvalStatusLabel(status) {
+    if (status === "pending") return t("approvals.status.pending");
+    if (status === "approved") return t("approvals.status.approved");
+    if (status === "denied") return t("approvals.status.denied");
+    return status || "—";
+  }
+  function autonomyStatusLabel(status) {
+    if (status === "active") return t("autonomy.status.active");
+    if (status === "safe_mode") return t("autonomy.status.safeMode");
+    if (status === "paused") return t("autonomy.status.paused");
+    if (status === "suspended") return t("autonomy.status.suspended");
+    if (status === "draft") return t("autonomy.status.draft");
+    if (status === "config_error") return t("autonomy.configError");
+    if (status === "not_configured") return t("autonomy.notConfigured");
+    return status || "—";
   }
   function setReadonlyBanner() {
     var banner = $("readonly-banner");
     var online = state.health && state.health.mainServer && state.health.mainServer.online;
     if (online === false) {
       banner.style.display = "block";
-      banner.textContent = "主 opencode 服务离线（" + ((state.health.mainServer && state.health.mainServer.reason) || "unknown") + "）：当前为降级只读，写操作已禁用。";
+      banner.textContent = t("banner.offline", { reason: (state.health.mainServer && state.health.mainServer.reason) || t("common.unknown") });
     } else {
       banner.style.display = "none";
     }
     var badge = $("server-badge");
     badge.className = "badge " + (online ? "ok" : "warn");
-    badge.textContent = online ? "主服务在线" : "主服务离线 · 只读";
+    badge.textContent = online ? t("badge.online") : t("badge.offline");
     var controlBadge = $("control-badge");
     if (controlBadge) {
       var ctrl = state.snapshot && state.snapshot.autonomy && state.snapshot.autonomy.control;
       if (ctrl) {
-        var modeLabel = { enabled: "运行中", paused: "已暂停", stopped: "已停止" }[ctrl.effective] || ctrl.effective;
+        var modeLabel = controlModeLabel(ctrl.effective);
         controlBadge.className = "badge " + (ctrl.effective === "stopped" ? "err" : ctrl.effective === "paused" ? "warn" : "ok");
-        controlBadge.textContent = "workloop: " + modeLabel + (ctrl.effective !== "enabled" ? "（" + ctrl.reason + "）" : "");
+        controlBadge.textContent = t("header.control", { mode: modeLabel }) + (ctrl.effective !== "enabled" ? t("control.suffix", { reason: ctrl.reason }) : "");
       } else {
         controlBadge.className = "badge";
-        controlBadge.textContent = "workloop: —";
+        controlBadge.textContent = t("header.control", { mode: "—" });
       }
     }
     var disable = online === false;
@@ -249,7 +331,13 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
       state.projects.forEach(function (p) {
         var opt = document.createElement("option");
         opt.value = p.directory;
-        opt.textContent = p.name + " · running " + p.running + " / blocked " + p.blocked + " / pending " + p.pending + " (" + p.directory + ")";
+        opt.textContent = t("projects.option", {
+          name: p.name,
+          running: p.running,
+          blocked: p.blocked,
+          pending: p.pending,
+          directory: p.directory
+        });
         select.appendChild(opt);
       });
       if (!state.directory && state.projects.length) state.directory = state.projects[0].directory;
@@ -343,7 +431,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
       var key = liveKey(event);
       if (!state.live[key]) {
         state.live[key] = {
-          kind: type.indexOf("reasoning") >= 0 ? "推理流" : type.indexOf("tool.input") >= 0 ? ("工具输入流 " + (event.toolID || "")) : type.indexOf("compaction") >= 0 ? "压缩流" : "输出流",
+          kind: type.indexOf("reasoning") >= 0 ? t("live.reasoning") : type.indexOf("tool.input") >= 0 ? t("live.toolInput", { id: event.toolID || "" }) : type.indexOf("compaction") >= 0 ? t("live.compaction") : t("live.output"),
           sessionID: event.sessionID, messageID: event.assistantMessageID || event.messageID, text: ""
         };
         state.liveOrder.push(key);
@@ -375,7 +463,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
       var k = liveKey(event);
       if (!state.live[k]) {
         state.live[k] = {
-          kind: type.indexOf("reasoning") >= 0 ? "推理流" : type.indexOf("tool.input") >= 0 ? ("工具输入流 " + (event.name || event.toolID || "")) : "输出流",
+          kind: type.indexOf("reasoning") >= 0 ? t("live.reasoning") : type.indexOf("tool.input") >= 0 ? t("live.toolInputName", { name: event.name || event.toolID || "" }) : t("live.output"),
           sessionID: event.sessionID, messageID: event.assistantMessageID || event.messageID, text: ""
         };
         state.liveOrder.push(k);
@@ -389,7 +477,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     var keys = state.liveOrder;
     if (!keys.length) { box.style.display = "none"; box.innerHTML = ""; return; }
     box.style.display = "block";
-    box.innerHTML = '<div class="small muted">实时流（增量，完成后合并进时间线）</div>' + keys.map(function (k) {
+    box.innerHTML = '<div class="small muted">' + esc(t("live.header")) + '</div>' + keys.map(function (k) {
       var item = state.live[k];
       return '<div><span class="small muted">' + esc(item.kind) + '</span><pre>' + esc(item.text) + '</pre></div>';
     }).join("");
@@ -440,39 +528,39 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     var mainArea = $("main-area");
     if (!mainArea) return;
     if (!state.health || !state.health.mainServer || state.health.mainServer.online === false) {
-      mainArea.innerHTML = '<div class="card"><h2>实时会话</h2><div class="banner" style="display:block">主 opencode 服务离线或尚未探测完成，无法读取会话与实时输出；恢复在线后会自动重新连接。</div></div>';
+      mainArea.innerHTML = '<div class="card"><h2>' + esc(t("tabs.sessions")) + '</h2><div class="banner" style="display:block">' + esc(t("sessions.offline")) + '</div></div>';
       return;
     }
     if (!state.sessions.length) {
-      mainArea.innerHTML = '<div class="card"><h2>实时会话</h2><div class="muted small">尚未发现 workloop worker 或最近活跃根会话。</div></div>';
+      mainArea.innerHTML = '<div class="card"><h2>' + esc(t("tabs.sessions")) + '</h2><div class="muted small">' + esc(t("sessions.empty")) + '</div></div>';
       return;
     }
     var workers = state.sessions.filter(function (s) { return s.kind === "worker"; });
     var roots = state.sessions.filter(function (s) { return s.kind !== "worker"; });
     function opt(s) {
       var label = (s.kind === "worker" ? "[worker] " : "[root] ") + (s.active ? "● " : "○ ") + (s.title || s.id) +
-        (s.taskCode ? " · " + s.taskCode + " " + (s.taskStatus || "") : "") + " · " + s.id.slice(-8);
+        (s.taskCode ? " · " + s.taskCode + " " + (s.taskStatus ? statusLabel(s.taskStatus) : "") : "") + " · " + s.id.slice(-8);
       return '<option value="' + esc(s.id) + '"' + (s.id === state.sessionID ? " selected" : "") + '>' + esc(label) + '</option>';
     }
-    var selectHtml = '<option value="">选择会话…</option>' +
-      '<optgroup label="Workloop workers">' + workers.map(opt).join("") + '</optgroup>' +
-      '<optgroup label="最近活跃根会话">' + roots.map(opt).join("") + '</optgroup>';
-    var meta = state.session ? ('<span class="badge ' + (state.session.active ? "warn" : "") + '">' + esc(state.session.active ? "运行中" : "空闲") + '</span> ' +
+    var selectHtml = '<option value="">' + esc(t("sessions.selectPlaceholder")) + '</option>' +
+      '<optgroup label="' + esc(t("sessions.workers")) + '">' + workers.map(opt).join("") + '</optgroup>' +
+      '<optgroup label="' + esc(t("sessions.roots")) + '">' + roots.map(opt).join("") + '</optgroup>';
+    var meta = state.session ? ('<span class="badge ' + (state.session.active ? "warn" : "") + '">' + esc(state.session.active ? t("sessions.running") : t("sessions.idle")) + '</span> ' +
       '<span class="small muted">' + esc((state.session.agent || "—") + " · " + (state.session.model || "—")) + '</span>') : "";
     var msgs = state.timeline.messages || [];
-    var listHtml = msgs.map(renderTimelineMessage).join("") || '<div class="muted small">该会话暂无消息。</div>';
+    var listHtml = msgs.map(renderTimelineMessage).join("") || '<div class="muted small">' + esc(t("sessions.noMessages")) + '</div>';
     var liveHtml = '<div id="live-box" class="live-box" style="' + (state.liveOrder.length ? "display:block" : "display:none") + '">' +
       state.liveOrder.map(function (k) { var item = state.live[k]; return '<div><span class="small muted">' + esc(item.kind) + '</span><pre>' + esc(item.text) + '</pre></div>'; }).join("") + '</div>';
-    var pausedHtml = state.pausedScroll ? '<div class="paused-banner">自动滚动已暂停（可手动滚动查看历史）；点击“继续自动滚动”恢复。</div>' : "";
+    var pausedHtml = state.pausedScroll ? '<div class="paused-banner">' + esc(t("sessions.paused")) + '</div>' : "";
     mainArea.innerHTML = '<div class="card"><div class="session-toolbar">' +
-      '<label class="small muted">会话 <select id="session-select">' + selectHtml + '</select></label>' + meta +
-      '<button id="session-refresh">刷新</button>' +
-      '<label class="small"><input type="checkbox" id="auto-scroll"' + (state.autoScroll ? " checked" : "") + '> 自动滚动</label>' +
-      '<button id="pause-scroll">' + (state.pausedScroll ? "继续自动滚动" : "暂停滚动") + '</button>' +
-      '<span class="small muted">' + msgs.length + ' 条消息' + (state.timeline.hasMore ? ' · 可加载更早' : '') + '</span>' +
+      '<label class="small muted">' + esc(t("sessions.label")) + ' <select id="session-select">' + selectHtml + '</select></label>' + meta +
+      '<button id="session-refresh">' + esc(t("sessions.refresh")) + '</button>' +
+      '<label class="small"><input type="checkbox" id="auto-scroll"' + (state.autoScroll ? " checked" : "") + '> ' + esc(t("sessions.autoScroll")) + '</label>' +
+      '<button id="pause-scroll">' + esc(state.pausedScroll ? t("sessions.resumeScroll") : t("sessions.pauseScroll")) + '</button>' +
+      '<span class="small muted">' + esc(t("sessions.messageCount", { count: msgs.length })) + (state.timeline.hasMore ? esc(t("sessions.olderAvailable")) : '') + '</span>' +
       '</div>' + pausedHtml +
       '<div id="timeline-wrap" class="timeline-wrap">' +
-      (state.timeline.hasMore ? '<div class="toolbar"><button id="load-older" data-write>' + (state.timeline.loading ? "加载中…" : "加载更早消息") + '</button></div>' : "") +
+      (state.timeline.hasMore ? '<div class="toolbar"><button id="load-older" data-write>' + esc(state.timeline.loading ? t("sessions.loading") : t("sessions.loadOlder")) + '</button></div>' : "") +
       listHtml + liveHtml + '</div></div>';
     bindSessions();
     scrollTimelineToBottom();
@@ -483,31 +571,31 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     var longText = text.length > 700;
     var cls = longText ? ("collapsed" + (expanded ? " expanded" : "")) : "";
     return '<div class="small muted">' + esc(title) + '</div><pre class="' + cls + '" data-expand-key="' + esc(key) + '">' + esc(text) + '</pre>' +
-      (longText ? '<div class="msg-actions"><button data-toggle-expand="' + esc(key) + '">' + (expanded ? "收起" : "展开完整文本") + '</button></div>' : "");
+      (longText ? '<div class="msg-actions"><button data-toggle-expand="' + esc(key) + '">' + esc(expanded ? t("timeline.collapse") : t("timeline.expand")) + '</button></div>' : "");
   }
   function renderTimelineMessage(m) {
     var cls = m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : m.role === "tool" ? "tool" : "system";
-    var label = m.role === "user" ? "用户" : m.role === "assistant" ? "助手" : m.role === "tool" ? "工具" : "系统";
+    var label = m.role === "user" ? t("timeline.roleUser") : m.role === "assistant" ? t("timeline.roleAssistant") : m.role === "tool" ? t("timeline.roleTool") : t("timeline.roleSystem");
     var head = '<div class="msg-head"><b>' + esc(label) + '</b><span class="tag">' + esc(m.type || m.rawType || "") + '</span>' +
       (m.agent ? '<span>' + esc(m.agent) + '</span>' : "") + (m.model ? '<span>' + esc(m.model) + '</span>' : "") +
       (m.at ? '<span>' + esc(fmtTime(m.at)) + '</span>' : "") + (m.status ? '<span class="tag">' + esc(m.status) + '</span>' : "") +
-      (m.truncated ? '<span class="tag">已截断</span>' : "") + '</div>';
+      (m.truncated ? '<span class="tag">' + esc(t("common.truncated")) + '</span>' : "") + '</div>';
     var body = "";
-    if (m.text) body += renderCollapsible(m.text, "text", m.id + ":text", "文本");
-    if (m.reasoning) body += '<div class="reasoning">' + renderCollapsible(m.reasoning, "reasoning", m.id + ":reasoning", "推理") + '</div>';
+    if (m.text) body += renderCollapsible(m.text, "text", m.id + ":text", t("timeline.text"));
+    if (m.reasoning) body += '<div class="reasoning">' + renderCollapsible(m.reasoning, "reasoning", m.id + ":reasoning", t("timeline.reasoning")) + '</div>';
     if (m.error) body += '<pre class="msg-error">' + esc(m.error) + '</pre>';
     if (m.tools && m.tools.length) {
-      body += m.tools.map(function (t) {
+      body += m.tools.map(function (tool) {
         var detail = "";
-        if (t.input) detail += '<div class="small muted">输入</div><pre>' + esc(t.input) + '</pre>';
-        if (t.output) detail += '<div class="small muted">输出</div><pre>' + esc(t.output) + '</pre>';
-        if (t.error) detail += '<div class="small muted">错误</div><pre class="msg-error">' + esc(t.error) + '</pre>';
-        if (!detail) detail = '<div class="small muted">暂无详情</div>';
-        return '<details class="tool-call"><summary>' + esc(t.summary) + (t.truncated ? ' <span class="tag">已截断</span>' : '') + '</summary>' +
+        if (tool.input) detail += '<div class="small muted">' + esc(t("timeline.input")) + '</div><pre>' + esc(tool.input) + '</pre>';
+        if (tool.output) detail += '<div class="small muted">' + esc(t("timeline.output")) + '</div><pre>' + esc(tool.output) + '</pre>';
+        if (tool.error) detail += '<div class="small muted">' + esc(t("timeline.error")) + '</div><pre class="msg-error">' + esc(tool.error) + '</pre>';
+        if (!detail) detail = '<div class="small muted">' + esc(t("timeline.noDetails")) + '</div>';
+        return '<details class="tool-call"><summary>' + esc(tool.summary) + (tool.truncated ? ' <span class="tag">' + esc(t("common.truncated")) + '</span>' : '') + '</summary>' +
           '<div class="tool-body">' + detail + '</div></details>';
       }).join("");
     }
-    var actions = '<div class="msg-actions"><button data-raw-message="' + esc(m.id) + '">本机查看原文（需确认）</button></div>';
+    var actions = '<div class="msg-actions"><button data-raw-message="' + esc(m.id) + '">' + esc(t("timeline.viewRaw")) + '</button></div>';
     return '<div class="msg ' + cls + '">' + head + body + actions + '</div>';
   }
   function bindSessions() {
@@ -541,19 +629,19 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     });
   }
   function openRawMessage(messageID) {
-    if (!window.confirm("确认在本机查看该消息的未脱敏原文吗？原文可能包含敏感信息，仅限本机查看。")) return;
+    if (!window.confirm(t("raw.confirm"))) return;
     fetch("/api/session/raw", {
       method: "POST",
       headers: { "content-type": "application/json", "x-wl-csrf": CSRF },
       body: JSON.stringify({ directory: state.directory, sessionID: state.sessionID, messageID: messageID })
     }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, json: j }; }); }).then(function (res) {
-      if (!res.ok || !res.json || !res.json.ok) { toast((res.json && res.json.message) || "读取原文失败", "err"); return; }
-      openDialog('<h3>本机原文查看 · ' + esc(messageID) + '</h3>' +
-        '<div class="banner" style="display:block">' + esc(res.json.notice || "未脱敏原文，仅本机查看") + '</div>' +
+      if (!res.ok || !res.json || !res.json.ok) { toast((res.json && res.json.message) || t("raw.failed"), "err"); return; }
+      openDialog('<h3>' + esc(t("raw.title", { id: messageID })) + '</h3>' +
+        '<div class="banner" style="display:block">' + esc(res.json.notice || t("raw.notice")) + '</div>' +
         '<pre class="log" style="max-height:60vh">' + esc(JSON.stringify(res.json.message, null, 2)) + '</pre>' +
-        '<div class="row"><button id="raw-close">关闭</button></div>');
+        '<div class="row"><button id="raw-close">' + esc(t("common.close")) + '</button></div>');
       var close = $("raw-close"); if (close) close.onclick = closeDialog;
-    }).catch(function (e) { toast("读取原文失败: " + e, "err"); });
+    }).catch(function (e) { toast(t("raw.failedWithError", { error: e }), "err"); });
   }
   function loadDetail(code) {
     if (!state.directory || !code) { state.detail = null; return Promise.resolve(); }
@@ -671,15 +759,15 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
       });
     });
     var nodes = "";
-    shown.forEach(function (t) {
-      var pos = positions[t.code]; if (!pos) return;
-      var color = t.status === "running" ? "#f2cc60" : t.status === "blocked" ? "#f85149" : t.status === "done" ? "#3fb950" : t.status === "skipped" ? "#8b949e" : t.status === "cancelled" ? "#6b7480" : "#8b9aad";
-      var needs = (t.dependsOn || []).length ? ("needs " + t.dependsOn.join(",")) : "root";
-      var sel = state.selected === t.code ? " selected" : "";
-      nodes += '<g class="node' + sel + '" data-code="' + esc(t.code) + '" transform="translate(' + pos.x + ',' + pos.y + ')">' +
+    shown.forEach(function (task) {
+      var pos = positions[task.code]; if (!pos) return;
+      var color = task.status === "running" ? "#f2cc60" : task.status === "blocked" ? "#f85149" : task.status === "done" ? "#3fb950" : task.status === "skipped" ? "#8b949e" : task.status === "cancelled" ? "#6b7480" : "#8b9aad";
+      var needs = (task.dependsOn || []).length ? t("dag.needs", { codes: task.dependsOn.join(",") }) : t("dag.root");
+      var sel = state.selected === task.code ? " selected" : "";
+      nodes += '<g class="node' + sel + '" data-code="' + esc(task.code) + '" transform="translate(' + pos.x + ',' + pos.y + ')">' +
         '<rect width="' + nodeW + '" height="' + nodeH + '" rx="7" stroke="' + color + '"/>' +
-        '<text x="10" y="19">' + esc(t.code) + " · " + esc(String(t.title || "").slice(0, 22)) + '</text>' +
-        '<text class="sub" x="10" y="36">' + esc(statusLabel(t.status)) + " · p" + esc(t.priority) + " · " + esc(needs.slice(0, 26)) + '</text>' +
+        '<text x="10" y="19">' + esc(task.code) + " · " + esc(String(task.title || "").slice(0, 22)) + '</text>' +
+        '<text class="sub" x="10" y="36">' + esc(statusLabel(task.status)) + " · " + esc(t("detail.priority")) + " " + esc(task.priority) + " · " + esc(needs.slice(0, 26)) + '</text>' +
         '</g>';
     });
     var running = tasks.filter(function (t) { return t.status === "running"; });
@@ -687,26 +775,26 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     var notStarted = tasks.filter(function (t) { return t.status === "pending"; });
     var listGroup = function (title, list, cls) {
       if (!list.length) return "";
-      return '<div class="card"><h3 class="' + cls + '">' + title + ' (' + list.length + ')</h3><div class="stack">' +
-        list.map(function (t) {
-          var waiting = (t.dependsOn || []).filter(function (d) { var p = byCode[d]; return !p || p.status !== "done"; });
-          var note = t.status === "pending" ? (waiting.length ? "等待 " + waiting.join(", ") : "ready") : (t.blockedReason || t.workerPhase || "");
-          return '<div class="list-row" style="cursor:pointer" data-code="' + esc(t.code) + '"><span><b>' + esc(t.code) + '</b> ' + esc(t.title) + '</span><span class="small muted">' + esc(note.slice(0, 46)) + '</span></div>';
+      return '<div class="card"><h3 class="' + cls + '">' + esc(title) + ' (' + list.length + ')</h3><div class="stack">' +
+        list.map(function (task) {
+          var waiting = (task.dependsOn || []).filter(function (d) { var p = byCode[d]; return !p || p.status !== "done"; });
+          var note = task.status === "pending" ? (waiting.length ? t("dag.waiting", { codes: waiting.join(", ") }) : t("dag.ready")) : (task.blockedReason || task.workerPhase || "");
+          return '<div class="list-row" style="cursor:pointer" data-code="' + esc(task.code) + '"><span><b>' + esc(task.code) + '</b> ' + esc(task.title) + '</span><span class="small muted">' + esc(note.slice(0, 46)) + '</span></div>';
         }).join("") + '</div></div>';
     };
     var html = '<div class="grid"><div>' +
       '<div class="card"><div class="toolbar">' +
-      '<input id="dag-search" placeholder="搜索 code/标题/依赖" value="' + esc(state.search) + '">' +
-      '<select id="dag-filter"><option value="all">全部状态</option>' +
-      ["running", "blocked", "pending", "done", "skipped", "cancelled"].map(function (s) { return '<option value="' + s + '"' + (state.statusFilter === s ? " selected" : "") + '>' + statusLabel(s) + '</option>'; }).join("") +
-      '</select><button id="zoom-in">+</button><button id="zoom-out">-</button><button id="zoom-reset">重置视图</button>' +
-      '<span class="muted small">' + tasks.length + ' 个任务 · ' + layerKeys.length + ' 层</span></div>' +
-      '<div class="dag-legend"><span class="st-running">● 执行中 ' + running.length + '</span><span class="st-blocked">✗ 阻塞 ' + blocked.length + '</span><span class="st-pending">○ 未开始 ' + notStarted.length + '</span><span class="st-done">✓ 完成 ' + tasks.filter(function (t) { return t.status === "done"; }).length + '</span>' + (model.cycles.length ? '<span class="st-blocked">⚠ 环: ' + esc(model.cycles.join(",")) + '</span>' : "") + '</div>' +
-      '<div class="dag-wrap" id="dag-wrap"><div class="dag-controls"><button data-write id="btn-new-task-2" class="primary">+ 新任务</button></div>' +
+      '<input id="dag-search" placeholder="' + esc(t("dag.searchPlaceholder")) + '" value="' + esc(state.search) + '">' +
+      '<select id="dag-filter"><option value="all">' + esc(t("dag.allStatuses")) + '</option>' +
+      ["running", "blocked", "pending", "done", "skipped", "cancelled"].map(function (s) { return '<option value="' + s + '"' + (state.statusFilter === s ? " selected" : "") + '>' + esc(statusLabel(s)) + '</option>'; }).join("") +
+      '</select><button id="zoom-in">+</button><button id="zoom-out">-</button><button id="zoom-reset">' + esc(t("dag.resetView")) + '</button>' +
+      '<span class="muted small">' + esc(t("dag.summary", { tasks: tasks.length, layers: layerKeys.length })) + '</span></div>' +
+      '<div class="dag-legend"><span class="st-running">' + esc(t("dag.legend.running", { count: running.length })) + '</span><span class="st-blocked">' + esc(t("dag.legend.blocked", { count: blocked.length })) + '</span><span class="st-pending">' + esc(t("dag.legend.pending", { count: notStarted.length })) + '</span><span class="st-done">' + esc(t("dag.legend.done", { count: tasks.filter(function (item) { return item.status === "done"; }).length })) + '</span>' + (model.cycles.length ? '<span class="st-blocked">' + esc(t("dag.cycles", { codes: model.cycles.join(",") })) + '</span>' : "") + '</div>' +
+      '<div class="dag-wrap" id="dag-wrap"><div class="dag-controls"><button data-write id="btn-new-task-2" class="primary">' + esc(t("dag.newTask")) + '</button></div>' +
       '<svg id="dag-svg" viewBox="0 0 ' + svgW + ' ' + svgH + '"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#3b4a5b"/></marker></defs><g id="dag-viewport" transform="translate(' + state.panX + "," + state.panY + ") scale(" + state.zoom + ')">' + edges + nodes + '</g></svg></div>' +
       '</div>' +
-      '<div class="split">' + listGroup("执行中", running, "st-running") + listGroup("阻塞", blocked, "st-blocked") + '</div>' +
-      listGroup("未开始", notStarted, "st-pending") +
+      '<div class="split">' + listGroup(t("dag.list.running"), running, "st-running") + listGroup(t("dag.list.blocked"), blocked, "st-blocked") + '</div>' +
+      listGroup(t("dag.list.pending"), notStarted, "st-pending") +
       '</div><div id="detail-pane">' + renderDetailPane() + '</div></div>';
     $("main-area").innerHTML = html;
     $("dag-search").addEventListener("input", function (e) { state.search = e.target.value; renderDag(); });
@@ -743,39 +831,39 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
   }
   function renderDetailPane() {
     var d = state.detail;
-    if (!d) return '<div class="card"><h3>任务详情</h3><div class="muted small">在 DAG 图中点击节点或列表项查看任务详情、证据与日志。</div></div>';
+    if (!d) return '<div class="card"><h3>' + esc(t("detail.title")) + '</h3><div class="muted small">' + esc(t("detail.empty")) + '</div></div>';
     var online = !state.health || !state.health.mainServer || state.health.mainServer.online !== false;
     var evidence = (d.evidence || []).map(function (ev) {
-      return '<div class="list-row"><span><b>' + esc(ev.stage) + '</b> #' + esc(ev.attempt) + ' · ' + esc(ev.verdict) + ' · exit ' + esc(ev.exitCode) + '<br><span class="small muted">' + esc(ev.logPath) + '</span></span><span><button data-log="' + esc(ev.stage) + '" data-attempt="' + esc(ev.attempt) + '">查看日志</button></span></div>';
-    }).join("") || '<div class="muted small">暂无流水线证据</div>';
+      return '<div class="list-row"><span><b>' + esc(t("detail.evidenceLine", { stage: ev.stage, attempt: ev.attempt, verdict: ev.verdict, exitCode: ev.exitCode })) + '</b><br><span class="small muted">' + esc(ev.logPath) + '</span></span><span><button data-log="' + esc(ev.stage) + '" data-attempt="' + esc(ev.attempt) + '">' + esc(t("detail.viewLog")) + '</button></span></div>';
+    }).join("") || '<div class="muted small">' + esc(t("detail.noEvidence")) + '</div>';
     var actions = "";
     if (online) {
-      if (["blocked", "cancelled", "skipped"].indexOf(d.status) >= 0) actions += '<button data-write data-action="retry" data-code="' + esc(d.code) + '">重试</button>';
-      if (d.status !== "done" && d.status !== "cancelled") actions += '<button data-write class="danger" data-action="cancel" data-code="' + esc(d.code) + '">取消（需确认）</button>';
-      if (d.status === "pending" || d.status === "blocked") actions += '<button data-write data-action="edit" data-code="' + esc(d.code) + '">编辑</button>';
+      if (["blocked", "cancelled", "skipped"].indexOf(d.status) >= 0) actions += '<button data-write data-action="retry" data-code="' + esc(d.code) + '">' + esc(t("common.retry")) + '</button>';
+      if (d.status !== "done" && d.status !== "cancelled") actions += '<button data-write class="danger" data-action="cancel" data-code="' + esc(d.code) + '">' + esc(t("detail.cancelConfirm")) + '</button>';
+      if (d.status === "pending" || d.status === "blocked") actions += '<button data-write data-action="edit" data-code="' + esc(d.code) + '">' + esc(t("common.edit")) + '</button>';
     }
     return '<div class="card"><div class="row" style="justify-content:space-between"><h3>' + esc(d.code) + " · " + esc(d.title) + '</h3><span class="badge">' + esc(statusLabel(d.status)) + '</span></div>' +
       '<div class="toolbar">' + actions + '</div>' +
-      '<div class="kv"><div class="k">brief</div><div class="mono">' + esc(d.brief) + '</div>' +
-      '<div class="k">dependsOn</div><div>' + esc((d.dependsOn || []).join(", ") || "无") + '</div>' +
-      '<div class="k">priority</div><div>' + esc(d.priority) + '</div>' +
-      '<div class="k">attempts</div><div>' + esc(d.attempts + "/" + d.maxAttempts) + '</div>' +
-      '<div class="k">agent / model</div><div>' + esc((d.agent || "—") + " / " + (d.model || "继承会话")) + '</div>' +
-      '<div class="k">session</div><div>' + esc(d.sessionID || "—") + '</div>' +
-      '<div class="k">origin</div><div>' + esc(d.origin || "—") + '</div>' +
-      (d.blockedKind ? '<div class="k">blocked kind</div><div>' + esc(d.blockedKind) + '</div>' : "") +
-      (d.blockedReason ? '<div class="k">blocked reason</div><div class="st-blocked">' + esc(d.blockedReason) + '</div>' : "") +
-      (d.blockedRetryAt ? '<div class="k">auto retry</div><div>' + esc(fmtTime(d.blockedRetryAt)) + '</div>' : "") +
-      (d.lastProgressAt ? '<div class="k">last progress</div><div>' + esc(fmtAgo(d.lastProgressAt)) + '</div>' : "") +
-      '</div><h3 style="margin-top:10px">证据与日志</h3><div class="stack">' + evidence + '</div>' +
+      '<div class="kv"><div class="k">' + esc(t("detail.brief")) + '</div><div class="mono">' + esc(d.brief) + '</div>' +
+      '<div class="k">' + esc(t("detail.dependsOn")) + '</div><div>' + esc((d.dependsOn || []).join(", ") || t("common.none")) + '</div>' +
+      '<div class="k">' + esc(t("detail.priority")) + '</div><div>' + esc(d.priority) + '</div>' +
+      '<div class="k">' + esc(t("detail.attempts")) + '</div><div>' + esc(d.attempts + "/" + d.maxAttempts) + '</div>' +
+      '<div class="k">' + esc(t("detail.agentModel")) + '</div><div>' + esc((d.agent || "—") + " / " + (d.model || t("detail.inheritSession"))) + '</div>' +
+      '<div class="k">' + esc(t("detail.session")) + '</div><div>' + esc(d.sessionID || "—") + '</div>' +
+      '<div class="k">' + esc(t("detail.origin")) + '</div><div>' + esc(d.origin || "—") + '</div>' +
+      (d.blockedKind ? '<div class="k">' + esc(t("detail.blockedKind")) + '</div><div>' + esc(d.blockedKind) + '</div>' : "") +
+      (d.blockedReason ? '<div class="k">' + esc(t("detail.blockedReason")) + '</div><div class="st-blocked">' + esc(d.blockedReason) + '</div>' : "") +
+      (d.blockedRetryAt ? '<div class="k">' + esc(t("detail.autoRetry")) + '</div><div>' + esc(fmtTime(d.blockedRetryAt)) + '</div>' : "") +
+      (d.lastProgressAt ? '<div class="k">' + esc(t("detail.lastProgress")) + '</div><div>' + esc(fmtAgo(d.lastProgressAt)) + '</div>' : "") +
+      '</div><h3 style="margin-top:10px">' + esc(t("detail.evidence")) + '</h3><div class="stack">' + evidence + '</div>' +
       '<div id="task-log-box" style="margin-top:8px"></div></div>';
   }
   function bindDetailActions() {
     Array.prototype.forEach.call(document.querySelectorAll("[data-action]"), function (btn) {
       btn.addEventListener("click", function () {
         var action = btn.getAttribute("data-action"); var code = btn.getAttribute("data-code");
-        if (action === "retry") writeRequest("/api/control", "POST", { directory: state.directory, action: "retry", code: code }, "确认重试任务 " + code + " ?");
-        if (action === "cancel") writeRequest("/api/control", "POST", { directory: state.directory, action: "cancel", code: code }, "确认取消任务 " + code + " ? 运行中将中断 worker 会话。");
+        if (action === "retry") writeRequest("/api/control", "POST", { directory: state.directory, action: "retry", code: code }, t("confirm.retryTask", { code: code }));
+        if (action === "cancel") writeRequest("/api/control", "POST", { directory: state.directory, action: "cancel", code: code }, t("confirm.cancelTask", { code: code }));
         if (action === "edit") openEditTaskDialog(code);
       });
     });
@@ -785,7 +873,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
         api("/api/log?directory=" + encodeURIComponent(state.directory) + "&code=" + encodeURIComponent(state.detail.code) + "&stage=" + encodeURIComponent(stage) + "&attempt=" + encodeURIComponent(attempt)).then(function (data) {
           var box = $("task-log-box");
           if (!box) return;
-          box.innerHTML = data.ok ? '<div class="small muted">' + esc(data.path) + (data.truncated ? "（已截断末尾）" : "") + '</div><pre class="log">' + esc(data.content) + '</pre>' : '<div class="st-blocked">' + esc(data.message) + '</div>';
+          box.innerHTML = data.ok ? '<div class="small muted">' + esc(data.path) + (data.truncated ? esc(t("log.truncatedTail")) : "") + '</div><pre class="log">' + esc(data.content) + '</pre>' : '<div class="st-blocked">' + esc(data.message) + '</div>';
         });
       });
     });
@@ -793,56 +881,57 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
   function openDialog(html) { $("dialog-card").innerHTML = html; $("dialog").removeAttribute("data-kind"); $("dialog").classList.add("open"); }
   function closeDialog() { $("dialog").classList.remove("open"); $("dialog").removeAttribute("data-kind"); }
   function openHelpDialog() {
-    var html = '<h3>' + esc(GUIDE.title) + '</h3>' +
-      GUIDE.sections.map(function (s) {
+    var guide = GUIDE[LOCALE] || GUIDE["zh-CN"];
+    var html = '<h3>' + esc(guide.title) + '</h3>' +
+      guide.sections.map(function (s) {
         return '<div class="help-section"><b>' + esc(s.title) + '</b>' +
           s.lines.map(function (line) { return '<div class="small">· ' + esc(line) + '</div>'; }).join("") + '</div>';
       }).join("") +
-      '<div class="small muted">' + esc(GUIDE.close) + '</div>' +
-      '<div class="row" style="margin-top:10px"><button id="help-close" class="primary">' + esc(GUIDE.closeLabel) + '</button></div>';
+      '<div class="small muted">' + esc(guide.close) + '</div>' +
+      '<div class="row" style="margin-top:10px"><button id="help-close" class="primary">' + esc(t("common.close")) + '</button></div>';
     openDialog(html);
     $("dialog").setAttribute("data-kind", "help");
     $("help-close").onclick = closeDialog;
   }
   function openNewTaskDialog() {
-    if (state.health && state.health.mainServer && state.health.mainServer.online === false) return toast("主服务离线，当前只读", "err");
-    openDialog('<h3>新建任务</h3>' +
-      '<label>code</label><input id="nt-code" placeholder="WL-XXX">' +
-      '<label>title</label><input id="nt-title">' +
-      '<label>brief</label><textarea id="nt-brief" rows="5"></textarea>' +
-      '<label>dependsOn（逗号分隔 code）</label><input id="nt-deps">' +
-      '<label>priority</label><input id="nt-priority" type="number" value="50">' +
-      '<label>agent / model（可选）</label><div class="row"><input id="nt-agent" placeholder="agent"><input id="nt-model" placeholder="provider/model"></div>' +
-      '<label>maxAttempts</label><input id="nt-max" type="number" value="2">' +
-      '<div class="row" style="margin-top:12px"><button id="nt-save" class="primary">创建</button><button id="nt-cancel">取消</button></div>');
+    if (state.health && state.health.mainServer && state.health.mainServer.online === false) return toast(t("common.offlineReadonly"), "err");
+    openDialog('<h3>' + esc(t("newTask.title")) + '</h3>' +
+      '<label>' + esc(t("newTask.code")) + '</label><input id="nt-code" placeholder="WL-XXX">' +
+      '<label>' + esc(t("newTask.titleLabel")) + '</label><input id="nt-title">' +
+      '<label>' + esc(t("newTask.brief")) + '</label><textarea id="nt-brief" rows="5"></textarea>' +
+      '<label>' + esc(t("newTask.dependsOn")) + '</label><input id="nt-deps">' +
+      '<label>' + esc(t("newTask.priority")) + '</label><input id="nt-priority" type="number" value="50">' +
+      '<label>' + esc(t("newTask.agentModel")) + '</label><div class="row"><input id="nt-agent" placeholder="agent"><input id="nt-model" placeholder="provider/model"></div>' +
+      '<label>' + esc(t("newTask.maxAttempts")) + '</label><input id="nt-max" type="number" value="2">' +
+      '<div class="row" style="margin-top:12px"><button id="nt-save" class="primary">' + esc(t("common.create")) + '</button><button id="nt-cancel">' + esc(t("common.cancel")) + '</button></div>');
     $("nt-cancel").onclick = closeDialog;
     $("nt-save").onclick = function () {
       var deps = $("nt-deps").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
       var body = { directory: state.directory, action: "add_task", code: $("nt-code").value.trim(), title: $("nt-title").value.trim(), brief: $("nt-brief").value, dependsOn: deps, priority: Number($("nt-priority").value), maxAttempts: Number($("nt-max").value) };
       if ($("nt-agent").value.trim()) body.agent = $("nt-agent").value.trim();
       if ($("nt-model").value.trim()) body.model = $("nt-model").value.trim();
-      writeRequest("/api/control", "POST", body, "确认创建任务 " + body.code + " ?").then(function (r) { if (r && r.ok) closeDialog(); });
+      writeRequest("/api/control", "POST", body, t("newTask.confirm", { code: body.code })).then(function (r) { if (r && r.ok) closeDialog(); });
     };
   }
   function openEditTaskDialog(code) {
-    if (state.health && state.health.mainServer && state.health.mainServer.online === false) return toast("主服务离线，当前只读", "err");
+    if (state.health && state.health.mainServer && state.health.mainServer.online === false) return toast(t("common.offlineReadonly"), "err");
     api("/api/task?directory=" + encodeURIComponent(state.directory) + "&code=" + encodeURIComponent(code)).then(function (d) {
       if (!d || !d.code) return;
-      openDialog('<h3>编辑任务 ' + esc(code) + '</h3>' +
-        '<label>title</label><input id="et-title" value="' + esc(d.title) + '">' +
-        '<label>brief</label><textarea id="et-brief" rows="6">' + esc(d.brief) + '</textarea>' +
-        '<label>dependsOn（逗号分隔）</label><input id="et-deps" value="' + esc((d.dependsOn || []).join(",")) + '">' +
-        '<label>priority</label><input id="et-priority" type="number" value="' + esc(d.priority) + '">' +
-        '<div class="row" style="margin-top:12px"><button id="et-save" class="primary">保存</button><button id="et-cancel">取消</button></div>');
+      openDialog('<h3>' + esc(t("editTask.title", { code: code })) + '</h3>' +
+        '<label>' + esc(t("editTask.titleLabel")) + '</label><input id="et-title" value="' + esc(d.title) + '">' +
+        '<label>' + esc(t("editTask.brief")) + '</label><textarea id="et-brief" rows="6">' + esc(d.brief) + '</textarea>' +
+        '<label>' + esc(t("editTask.dependsOn")) + '</label><input id="et-deps" value="' + esc((d.dependsOn || []).join(",")) + '">' +
+        '<label>' + esc(t("editTask.priority")) + '</label><input id="et-priority" type="number" value="' + esc(d.priority) + '">' +
+        '<div class="row" style="margin-top:12px"><button id="et-save" class="primary">' + esc(t("common.save")) + '</button><button id="et-cancel">' + esc(t("common.cancel")) + '</button></div>');
       $("et-cancel").onclick = closeDialog;
       $("et-save").onclick = function () {
-        writeRequest("/api/control", "POST", { directory: state.directory, action: "update_task", code: code, title: $("et-title").value, brief: $("et-brief").value, dependsOn: $("et-deps").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean), priority: Number($("et-priority").value) }, "确认保存任务 " + code + " 的修改？").then(function (r) { if (r && r.ok) closeDialog(); });
+        writeRequest("/api/control", "POST", { directory: state.directory, action: "update_task", code: code, title: $("et-title").value, brief: $("et-brief").value, dependsOn: $("et-deps").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean), priority: Number($("et-priority").value) }, t("editTask.confirm", { code: code })).then(function (r) { if (r && r.ok) closeDialog(); });
       };
     });
   }
   function chartSvg(metrics, name, color, label) {
     var points = (metrics || []).filter(function (m) { return m.name === name; });
-    if (!points.length) return '<div class="muted small">暂无 ' + esc(label) + ' 采样</div>';
+    if (!points.length) return '<div class="muted small">' + esc(t("chart.noSamples", { label: label })) + '</div>';
     var w = 520, h = 120, pad = 22;
     var minT = points[0].at, maxT = points[points.length - 1].at || minT + 1;
     var maxV = Math.max.apply(null, points.map(function (p) { return p.value; }).concat([1]));
@@ -851,100 +940,100 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
       var y = h - pad - (p.value / maxV) * (h - pad * 2);
       return (i === 0 ? "M " : "L ") + x.toFixed(1) + " " + y.toFixed(1);
     }).join(" ");
-    return '<div class="small muted">' + esc(label) + ' · 最大 ' + maxV + ' · 最近 ' + points[points.length - 1].value + '</div><svg class="chart" viewBox="0 0 ' + w + " " + h + '"><path d="' + path + '" fill="none" stroke="' + color + '" stroke-width="2"/></svg>';
+    return '<div class="small muted">' + esc(t("chart.summary", { label: label, max: maxV, latest: points[points.length - 1].value })) + '</div><svg class="chart" viewBox="0 0 ' + w + " " + h + '"><path d="' + path + '" fill="none" stroke="' + color + '" stroke-width="2"/></svg>';
   }
   function renderAutonomy() {
     var snap = state.snapshot; var a = snap && snap.autonomy;
     var online = !state.health || !state.health.mainServer || state.health.mainServer.online !== false;
-    if (!a) return '<div class="card">暂无自主循环数据</div>';
+    if (!a) return '<div class="card">' + esc(t("autonomy.noData")) + '</div>';
     var cfg = a.config || {};
     var st = a.state || {};
     var hb = a.heartbeat;
     var ctrl = a.control || { global: { mode: "enabled" }, project: { mode: "enabled" }, effective: "enabled", reason: "enabled" };
-    function controlRow(scope, label, state) {
-      var mode = (state && state.mode) || "enabled";
+    function controlRow(scope, label, controlState) {
+      var mode = (controlState && controlState.mode) || "enabled";
       var btns = ["enabled", "paused", "stopped"].map(function (target) {
-        var text = { enabled: "启用", paused: "暂停", stopped: "停止" }[target];
+        var text = target === "enabled" ? t("autonomy.enabled") : target === "paused" ? t("autonomy.paused") : t("autonomy.stopped");
         var cls = target === "stopped" ? "danger" : target === "enabled" ? "primary" : "";
-        var active = mode === target ? " style=\"outline:2px solid var(--accent)\"" : "";
-        return '<button data-write class="' + cls + '"' + active + ' data-control-scope="' + scope + '" data-control-mode="' + target + '">' + text + '</button>';
+        var active = mode === target ? ' style="outline:2px solid var(--accent)"' : "";
+        return '<button data-write class="' + cls + '"' + active + ' data-control-scope="' + scope + '" data-control-mode="' + target + '">' + esc(text) + '</button>';
       }).join("");
-      return '<div class="list-row"><span><b>' + esc(label) + '</b> · 当前 ' + esc(mode) +
-        (state && state.reason ? ' <span class="small muted">(' + esc(state.reason) + ')</span>' : '') +
-        '<br><span class="small muted">' + (scope === "global" ? "影响所有项目/会话" : "仅影响当前项目") + '</span></span><span class="row">' + btns + '</span></div>';
+      return '<div class="list-row"><span><b>' + esc(label) + '</b> · ' + esc(t("autonomy.currentValue", { mode: controlModeLabel(mode) })) +
+        (controlState && controlState.reason ? ' <span class="small muted">(' + esc(controlState.reason) + ')</span>' : '') +
+        '<br><span class="small muted">' + esc(scope === "global" ? t("autonomy.affectsAll") : t("autonomy.affectsProject")) + '</span></span><span class="row">' + btns + '</span></div>';
     }
-    var controlCard = '<div class="card"><div class="row" style="justify-content:space-between"><h2>Workloop 开关（防止无限运行）</h2>' +
-      '<span class="badge ' + (ctrl.effective === "stopped" ? "err" : ctrl.effective === "paused" ? "warn" : "ok") + '">生效：' + esc(ctrl.effective) + '</span></div>' +
-      '<div class="small muted" style="margin-bottom:8px">暂停：不再派发新任务/不自动补货，运行中 worker 允许收尾；停止：立即中断当前项目/全局运行中 worker 并退回 pending，恢复需点“启用”。生效模式取全局/项目/环境变量中最严格者。当前原因：' + esc(ctrl.reason || "enabled") + '</div>' +
-      controlRow("global", "全局开关", ctrl.global) + controlRow("project", "项目开关", ctrl.project) + '</div>';
-    return controlCard + '<div class="card"><h2>自主循环状态：' + esc(a.status) + '</h2>' +
-      '<div class="kv"><div class="k">configured</div><div>' + esc(a.configured) + '</div>' +
-      '<div class="k">config status</div><div>' + esc(cfg.status || "—") + '</div>' +
-      '<div class="k">config file</div><div>' + esc(cfg ? "loop-project.toml" : "未配置") + '</div>' +
-      '<div class="k">config error</div><div class="st-blocked">' + esc(a.configError || "—") + '</div>' +
-      '<div class="k">suspended reason</div><div>' + esc(st.suspendedReason || "—") + '</div>' +
-      '<div class="k">manual paused</div><div>' + esc(st.manualPaused === true ? "yes" : "no") + '</div>' +
-      '<div class="k">noCandidateTicks</div><div>' + esc(st.noCandidateTicks) + '</div>' +
-      '<div class="k">last check</div><div>' + esc(fmtTime(st.lastCheckAt)) + ' · exit ' + esc(st.lastCheckExit == null ? "—" : st.lastCheckExit) + '</div>' +
-      '<div class="k">last auto</div><div>' + esc(st.lastAutoCode || "—") + ' · focus ' + esc(st.lastFocus || "—") + '</div>' +
-      '<div class="k">heartbeat</div><div>' + (hb ? ("tick #" + esc(hb.tick) + " · " + esc(fmtAgo(hb.at)) + " · phase " + esc(hb.phase || "tick")) : "无") + '</div>' +
+    var controlCard = '<div class="card"><div class="row" style="justify-content:space-between"><h2>' + esc(t("autonomy.switchTitle")) + '</h2>' +
+      '<span class="badge ' + (ctrl.effective === "stopped" ? "err" : ctrl.effective === "paused" ? "warn" : "ok") + '">' + esc(t("autonomy.effective", { effective: controlModeLabel(ctrl.effective) })) + '</span></div>' +
+      '<div class="small muted" style="margin-bottom:8px">' + esc(t("autonomy.switchHelp", { reason: controlModeLabel(ctrl.reason || "enabled") })) + '</div>' +
+      controlRow("global", t("autonomy.globalSwitch"), ctrl.global) + controlRow("project", t("autonomy.projectSwitch"), ctrl.project) + '</div>';
+    return controlCard + '<div class="card"><h2>' + esc(t("autonomy.statusTitle", { status: autonomyStatusLabel(a.status) })) + '</h2>' +
+      '<div class="kv"><div class="k">' + esc(t("autonomy.configured")) + '</div><div>' + esc(a.configured ? t("autonomy.yes") : t("autonomy.no")) + '</div>' +
+      '<div class="k">' + esc(t("autonomy.configStatus")) + '</div><div>' + esc(cfg.status || "—") + '</div>' +
+      '<div class="k">' + esc(t("autonomy.configFile")) + '</div><div>' + esc(cfg ? "loop-project.toml" : t("autonomy.notConfigured")) + '</div>' +
+      '<div class="k">' + esc(t("autonomy.configError")) + '</div><div class="st-blocked">' + esc(a.configError || "—") + '</div>' +
+      '<div class="k">' + esc(t("autonomy.suspendedReason")) + '</div><div>' + esc(st.suspendedReason || "—") + '</div>' +
+      '<div class="k">' + esc(t("autonomy.manualPaused")) + '</div><div>' + esc(st.manualPaused === true ? t("autonomy.yes") : t("autonomy.no")) + '</div>' +
+      '<div class="k">' + esc(t("autonomy.noCandidateTicks")) + '</div><div>' + esc(st.noCandidateTicks) + '</div>' +
+      '<div class="k">' + esc(t("autonomy.lastCheck")) + '</div><div>' + esc(fmtTime(st.lastCheckAt)) + ' · ' + esc(t("autonomy.exit", { code: st.lastCheckExit == null ? "—" : st.lastCheckExit })) + '</div>' +
+      '<div class="k">' + esc(t("autonomy.lastAuto")) + '</div><div>' + esc(st.lastAutoCode || "—") + ' · ' + esc(t("autonomy.focus", { focus: st.lastFocus || "—" })) + '</div>' +
+      '<div class="k">' + esc(t("autonomy.heartbeat")) + '</div><div>' + (hb ? esc(t("autonomy.heartbeatValue", { tick: hb.tick, ago: fmtAgo(hb.at), phase: hb.phase || "tick" })) : esc(t("autonomy.none"))) + '</div>' +
       '</div><div class="toolbar" style="margin-top:10px">' +
-      (online ? '<button data-write id="auto-pause">暂停自主补货</button><button data-write id="auto-resume">恢复自主补货</button><button data-write class="danger" id="auto-reset">重置运行态</button>' : "") +
+      (online ? '<button data-write id="auto-pause">' + esc(t("autonomy.pause")) + '</button><button data-write id="auto-resume">' + esc(t("autonomy.resume")) + '</button><button data-write class="danger" id="auto-reset">' + esc(t("autonomy.reset")) + '</button>' : "") +
       '</div></div>' +
-      '<div class="split"><div class="card"><h3>心跳/任务趋势采样</h3>' + chartSvg(state.observability && state.observability.metrics, "running", "#f2cc60", "running") + chartSvg(state.observability && state.observability.metrics, "blocked", "#f85149", "blocked") + '</div>' +
-      '<div class="card"><h3>通道与配置文件</h3><div class="small muted">loop-project.toml 路径：' + esc(cfg ? "全局记忆目录" : "—") + '</div><div class="small muted">运行态：harness.db（按项目目录隔离）</div><div class="small muted">心跳/事件/审计：harness.db 自有 service 表</div></div></div>';
+      '<div class="split"><div class="card"><h3>' + esc(t("autonomy.trendTitle")) + '</h3>' + chartSvg(state.observability && state.observability.metrics, "running", "#f2cc60", statusLabel("running")) + chartSvg(state.observability && state.observability.metrics, "blocked", "#f85149", statusLabel("blocked")) + '</div>' +
+      '<div class="card"><h3>' + esc(t("autonomy.filesTitle")) + '</h3><div class="small muted">' + esc(t("autonomy.loopPath", { path: cfg ? t("autonomy.globalMemory") : "—" })) + '</div><div class="small muted">' + esc(t("autonomy.runtime")) + '</div><div class="small muted">' + esc(t("autonomy.serviceTables")) + '</div></div></div>';
     // 绑定由 render() 统一在渲染后调用
   }
   function renderEvents() {
     var obs = state.observability || { events: [], audits: [], metrics: [] };
     var events = (obs.events || []).map(function (e) {
       return '<div class="list-row"><span><span class="tag">' + esc(e.kind) + '</span> ' + esc(e.taskCode || "") + ' ' + esc(e.message) + '</span><span class="small muted">' + esc(fmtTime(e.at)) + '</span></div>';
-    }).join("") || '<div class="muted small">暂无事件</div>';
+    }).join("") || '<div class="muted small">' + esc(t("events.empty")) + '</div>';
     var audits = (obs.audits || []).map(function (a) {
       return '<div class="list-row"><span><span class="tag">' + esc(a.action) + '</span> ' + esc(a.result) + ' ' + esc(a.target || "") + ' <span class="muted small">' + esc(a.actor) + '</span></span><span class="small muted">' + esc(fmtTime(a.at)) + '</span></div>';
-    }).join("") || '<div class="muted small">暂无审计记录</div>';
-    return '<div class="split"><div class="card"><h2>任务/系统事件</h2>' + events + '</div>' +
-      '<div><div class="card"><h2>写操作审计</h2>' + audits + '</div>' +
-      '<div class="card"><h2>趋势</h2><div class="split"><div>' + chartSvg(obs.metrics, "running", "#f2cc60", "running") + '</div><div>' + chartSvg(obs.metrics, "blocked", "#f85149", "blocked") + '</div><div>' + chartSvg(obs.metrics, "pending", "#93a4b5", "pending") + '</div><div>' + chartSvg(obs.metrics, "done", "#3fb950", "done") + '</div></div></div></div></div>';
+    }).join("") || '<div class="muted small">' + esc(t("events.noAudits")) + '</div>';
+    return '<div class="split"><div class="card"><h2>' + esc(t("events.taskTitle")) + '</h2>' + events + '</div>' +
+      '<div><div class="card"><h2>' + esc(t("events.auditTitle")) + '</h2>' + audits + '</div>' +
+      '<div class="card"><h2>' + esc(t("events.trendTitle")) + '</h2><div class="split"><div>' + chartSvg(obs.metrics, "running", "#f2cc60", statusLabel("running")) + '</div><div>' + chartSvg(obs.metrics, "blocked", "#f85149", statusLabel("blocked")) + '</div><div>' + chartSvg(obs.metrics, "pending", "#93a4b5", statusLabel("pending")) + '</div><div>' + chartSvg(obs.metrics, "done", "#3fb950", statusLabel("done")) + '</div></div></div></div></div>';
   }
   function renderApprovals() {
     var snap = state.snapshot; var online = !state.health || !state.health.mainServer || state.health.mainServer.online !== false;
     var approvals = (snap && snap.approvals) || [];
     var notifications = (snap && snap.notifications) || [];
     var appr = approvals.map(function (a) {
-      var btns = a.status === "pending" && online ? '<button data-write data-approve="' + esc(a.id) + '" class="primary">批准</button><button data-write data-deny="' + esc(a.id) + '" class="danger">拒绝</button>' : "";
-      return '<div class="list-row"><span><b>' + esc(a.kind) + '</b> · ' + esc(a.status) + ' · ' + esc(a.reason || a.action || "") + '<br><span class="small muted">' + esc(a.id) + ' · 到期 ' + esc(fmtTime(a.expiresAt)) + '</span></span><span>' + btns + '</span></div>';
-    }).join("") || '<div class="muted small">暂无审批记录</div>';
+      var btns = a.status === "pending" && online ? '<button data-write data-approve="' + esc(a.id) + '" class="primary">' + esc(t("approvals.approve")) + '</button><button data-write data-deny="' + esc(a.id) + '" class="danger">' + esc(t("approvals.deny")) + '</button>' : "";
+      return '<div class="list-row"><span><b>' + esc(a.kind) + '</b> · ' + esc(approvalStatusLabel(a.status)) + ' · ' + esc(a.reason || a.action || "") + '<br><span class="small muted">' + esc(a.id) + ' · ' + esc(t("approvals.expires", { time: fmtTime(a.expiresAt) })) + '</span></span><span>' + btns + '</span></div>';
+    }).join("") || '<div class="muted small">' + esc(t("approvals.empty")) + '</div>';
     var notifs = notifications.map(function (n) {
-      return '<div class="list-row"><span><span class="tag">' + esc(n.level) + '</span> <b>' + esc(n.title) + '</b><br><span class="small muted">' + esc(n.body) + '</span></span><span>' + (n.readAt ? '<span class="small muted">已读</span>' : (online ? '<button data-write data-ack="' + esc(n.id) + '">确认</button>' : "未读")) + '</span></div>';
-    }).join("") || '<div class="muted small">暂无通知</div>';
-    return '<div class="split"><div class="card"><div class="row" style="justify-content:space-between"><h2>审批</h2></div>' + appr + '</div>' +
-      '<div class="card"><div class="row" style="justify-content:space-between"><h2>通知（未读 ' + esc(snap ? snap.unreadNotifications : 0) + '）</h2>' + (online ? '<button data-write id="ack-all">全部确认</button>' : "") + '</div>' + notifs + '</div></div>';
+      return '<div class="list-row"><span><span class="tag">' + esc(n.level) + '</span> <b>' + esc(n.title) + '</b><br><span class="small muted">' + esc(n.body) + '</span></span><span>' + (n.readAt ? '<span class="small muted">' + esc(t("approvals.read")) + '</span>' : (online ? '<button data-write data-ack="' + esc(n.id) + '">' + esc(t("approvals.ack")) + '</button>' : esc(t("approvals.unread")))) + '</span></div>';
+    }).join("") || '<div class="muted small">' + esc(t("approvals.noNotifications")) + '</div>';
+    return '<div class="split"><div class="card"><div class="row" style="justify-content:space-between"><h2>' + esc(t("approvals.title")) + '</h2></div>' + appr + '</div>' +
+      '<div class="card"><div class="row" style="justify-content:space-between"><h2>' + esc(t("approvals.notifications", { count: snap ? snap.unreadNotifications : 0 })) + '</h2>' + (online ? '<button data-write id="ack-all">' + esc(t("approvals.ackAll")) + '</button>' : "") + '</div>' + notifs + '</div></div>';
   }
   function renderEvaluations() {
     var list = state.evaluations || [];
     var reports = list.map(function (r) {
-      var summary = r.summary && typeof r.summary === "object" ? (r.summary.status || r.summary.overall || "unknown") : "—";
-      return '<div class="list-row"><span><b>' + esc(r.name) + '</b><br><span class="small muted">' + esc(fmtTime(r.generatedAt)) + ' · ' + esc(summary) + ' · json:' + esc(r.hasJson) + ' md:' + esc(r.hasMarkdown) + '</span></span><button data-eval="' + esc(r.name) + '">查看</button></div>';
-    }).join("") || '<div class="muted small">暂无评估报告（报告目录：<global.data>/harness/evaluation/reports）</div>';
-    var detail = state.selectedEvaluation ? '<div class="card"><h3>报告 ' + esc(state.selectedEvaluation.name) + '</h3><pre class="log">' + esc(state.selectedEvaluation.markdown || JSON.stringify(state.selectedEvaluation.json, null, 2) || "空报告") + '</pre><button id="eval-close">关闭</button></div>' : "";
-    return '<div class="card"><div class="row" style="justify-content:space-between"><h2>评估报告</h2>' + (!state.health || !state.health.mainServer || state.health.mainServer.online !== false ? '<button data-write id="eval-run">触发评估（骨架）</button>' : "") + '</div>' +
-      '<div class="small muted" style="margin-bottom:8px">评估内核尚未接入时，“触发评估”会明确返回未启用错误，不伪装成功。当前页面读取约定目录中的真实报告文件。</div>' +
+      var summary = r.summary && typeof r.summary === "object" ? (r.summary.status || r.summary.overall || t("common.unknown")) : "—";
+      return '<div class="list-row"><span><b>' + esc(r.name) + '</b><br><span class="small muted">' + esc(fmtTime(r.generatedAt)) + ' · ' + esc(summary) + ' · json:' + esc(r.hasJson) + ' md:' + esc(r.hasMarkdown) + '</span></span><button data-eval="' + esc(r.name) + '">' + esc(t("common.view")) + '</button></div>';
+    }).join("") || '<div class="muted small">' + esc(t("eval.empty")) + '</div>';
+    var detail = state.selectedEvaluation ? '<div class="card"><h3>' + esc(t("eval.report", { name: state.selectedEvaluation.name })) + '</h3><pre class="log">' + esc(state.selectedEvaluation.markdown || JSON.stringify(state.selectedEvaluation.json, null, 2) || t("eval.emptyReport")) + '</pre><button id="eval-close">' + esc(t("common.close")) + '</button></div>' : "";
+    return '<div class="card"><div class="row" style="justify-content:space-between"><h2>' + esc(t("eval.title")) + '</h2>' + (!state.health || !state.health.mainServer || state.health.mainServer.online !== false ? '<button data-write id="eval-run">' + esc(t("eval.run")) + '</button>' : "") + '</div>' +
+      '<div class="small muted" style="margin-bottom:8px">' + esc(t("eval.description")) + '</div>' +
       reports + '</div>' + detail;
   }
   function renderConfig() {
-    if (!state.config) return '<div class="card">加载配置中…</div>';
+    if (!state.config) return '<div class="card">' + esc(t("config.loading")) + '</div>';
     function editor(title, key, view) {
       var draft = state.configDraft[key];
       var content = draft === null ? view.content : draft;
-      return '<div class="card"><div class="row" style="justify-content:space-between"><h3>' + esc(title) + '</h3><span class="badge ' + (view.valid ? "ok" : "err") + '">' + esc(view.valid ? "校验通过" : "校验失败") + '</span></div>' +
-        '<div class="kv small"><div class="k">生效来源</div><div>' + esc(view.sourcePath) + (view.legacySource ? "（旧项目 .ai，只读兼容；保存将写入全局）" : "") + '</div>' +
-        '<div class="k">保存目标</div><div>' + esc(view.targetPath) + '</div>' +
-        (view.validationError ? '<div class="k">错误</div><div class="st-blocked">' + esc(view.validationError) + '</div>' : '<div class="k">解析摘要</div><div class="mono">' + esc(JSON.stringify(view.parsed, null, 2).slice(0, 900)) + '</div>') +
+      return '<div class="card"><div class="row" style="justify-content:space-between"><h3>' + esc(title) + '</h3><span class="badge ' + (view.valid ? "ok" : "err") + '">' + esc(view.valid ? t("config.valid") : t("config.invalid")) + '</span></div>' +
+        '<div class="kv small"><div class="k">' + esc(t("config.source")) + '</div><div>' + esc(view.sourcePath) + (view.legacySource ? esc(t("config.legacySuffix")) : "") + '</div>' +
+        '<div class="k">' + esc(t("config.target")) + '</div><div>' + esc(view.targetPath) + '</div>' +
+        (view.validationError ? '<div class="k">' + esc(t("config.error")) + '</div><div class="st-blocked">' + esc(view.validationError) + '</div>' : '<div class="k">' + esc(t("config.parsed")) + '</div><div class="mono">' + esc(JSON.stringify(view.parsed, null, 2).slice(0, 900)) + '</div>') +
         '</div><textarea class="editor" data-config="' + key + '">' + esc(content) + '</textarea>' +
-        '<div class="toolbar"><button data-write data-save-config="' + key + '" class="primary">校验并保存</button><span class="small muted">保存前自动备份并写审计</span></div></div>';
+        '<div class="toolbar"><button data-write data-save-config="' + key + '" class="primary">' + esc(t("config.save")) + '</button><span class="small muted">' + esc(t("config.saveHint")) + '</span></div></div>';
     }
-    return '<div class="small muted" style="margin-bottom:8px">结构化摘要 + 原始编辑；保存走严格校验、hash 冲突检查、自动备份与审计，只写全局记忆目录，不写项目目录。</div>' +
+    return '<div class="small muted" style="margin-bottom:8px">' + esc(t("config.help")) + '</div>' +
       editor("loop-project.toml", "loopProject", state.config.loopProject) +
       editor("pipeline.toml", "pipeline", state.config.pipeline);
   }
@@ -961,7 +1050,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     var tabs = document.querySelectorAll("#tabs button");
     Array.prototype.forEach.call(tabs, function (b) { b.classList.toggle("active", b.getAttribute("data-tab") === state.tab); });
     if (!state.directory) {
-      $("main-area").innerHTML = '<div class="card">当前 harness.db 中还没有发现任何 workloop 项目。</div>';
+      $("main-area").innerHTML = '<div class="card">' + esc(t("config.noProjects")) + '</div>';
       return;
     }
     if (state.tab === "dag") { renderDag(); return; }
@@ -984,40 +1073,40 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     setReadonlyBanner();
   }
   function bindAutonomy() {
-    var pause = $("auto-pause"); if (pause) pause.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "pause_autonomy" }, "确认暂停自主补货？"); };
-    var resume = $("auto-resume"); if (resume) resume.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "resume_autonomy" }, "确认恢复自主补货？"); };
-    var reset = $("auto-reset"); if (reset) reset.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "reset_autonomy" }, "确认重置自主补货运行态（清除挂起/SAFE/计数）？"); };
+    var pause = $("auto-pause"); if (pause) pause.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "pause_autonomy" }, t("confirm.pauseAutonomy")); };
+    var resume = $("auto-resume"); if (resume) resume.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "resume_autonomy" }, t("confirm.resumeAutonomy")); };
+    var reset = $("auto-reset"); if (reset) reset.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "reset_autonomy" }, t("confirm.resetAutonomy")); };
     Array.prototype.forEach.call(document.querySelectorAll("[data-control-scope]"), function (b) {
       b.onclick = function () {
         var scope = b.getAttribute("data-control-scope");
         var mode = b.getAttribute("data-control-mode");
-        var label = scope === "global" ? "全局" : "当前项目";
-        var action = { enabled: "启用", paused: "暂停", stopped: "停止" }[mode] || mode;
+        var label = scope === "global" ? t("confirm.scopeGlobal") : t("confirm.scopeProject");
+        var action = mode === "enabled" ? t("confirm.controlEnabled") : mode === "paused" ? t("confirm.controlPaused") : t("confirm.controlStopped");
         var warn = mode === "stopped"
-          ? "确认" + action + label + " workloop？将中断运行中 worker 并退回 pending。"
-          : "确认" + action + label + " workloop？";
+          ? t("confirm.setControlStop", { action: action, label: label })
+          : t("confirm.setControl", { action: action, label: label });
         writeRequest("/api/control", "POST", { directory: state.directory, action: "set_control", scope: scope, mode: mode }, warn);
       };
     });
   }
   function bindApprovals() {
     Array.prototype.forEach.call(document.querySelectorAll("[data-approve]"), function (b) {
-      b.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "decide_approval", id: b.getAttribute("data-approve"), decision: "approve" }, "确认批准该审批？"); };
+      b.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "decide_approval", id: b.getAttribute("data-approve"), decision: "approve" }, t("confirm.approve")); };
     });
     Array.prototype.forEach.call(document.querySelectorAll("[data-deny]"), function (b) {
-      b.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "decide_approval", id: b.getAttribute("data-deny"), decision: "deny" }, "确认拒绝该审批？"); };
+      b.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "decide_approval", id: b.getAttribute("data-deny"), decision: "deny" }, t("confirm.deny")); };
     });
     Array.prototype.forEach.call(document.querySelectorAll("[data-ack]"), function (b) {
       b.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "ack_notification", id: b.getAttribute("data-ack") }); };
     });
-    var all = $("ack-all"); if (all) all.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "ack_all" }, "确认确认全部未读通知？"); };
+    var all = $("ack-all"); if (all) all.onclick = function () { writeRequest("/api/control", "POST", { directory: state.directory, action: "ack_all" }, t("confirm.ackAll")); };
   }
   function bindEvaluations() {
     Array.prototype.forEach.call(document.querySelectorAll("[data-eval]"), function (b) {
       b.onclick = function () { api("/api/evaluation?name=" + encodeURIComponent(b.getAttribute("data-eval"))).then(function (data) { state.selectedEvaluation = data; render(); }); };
     });
     var close = $("eval-close"); if (close) close.onclick = function () { state.selectedEvaluation = null; render(); };
-    var run = $("eval-run"); if (run) run.onclick = function () { writeRequest("/api/evaluation/run", "POST", {}, "评估内核尚未启用，仍要调用触发接口确认吗？"); };
+    var run = $("eval-run"); if (run) run.onclick = function () { writeRequest("/api/evaluation/run", "POST", {}, t("confirm.evalRun")); };
   }
   function bindConfig() {
     Array.prototype.forEach.call(document.querySelectorAll("textarea[data-config]"), function (ta) {
@@ -1029,7 +1118,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
         var view = key === "loopProject" ? state.config.loopProject : state.config.pipeline;
         var content = state.configDraft[key] === null ? view.content : state.configDraft[key];
         var file = key === "loopProject" ? "loop-project" : "pipeline";
-        writeRequest("/api/config", "PUT", { directory: state.directory, file: file, content: content, expectedHash: view.sha256 }, "确认保存 " + file + ".toml？保存前会自动备份并写审计。").then(function (r) {
+        writeRequest("/api/config", "PUT", { directory: state.directory, file: file, content: content, expectedHash: view.sha256 }, t("confirm.saveConfig", { file: file })).then(function (r) {
           if (r && r.ok) { state.configDraft.loopProject = null; state.configDraft.pipeline = null; loadConfig(true).then(render); }
         });
       };
@@ -1057,6 +1146,13 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
       else render();
     });
   });
+  $("locale-select").addEventListener("change", function (e) {
+    LOCALE = resolveLocale(e.target.value);
+    try { localStorage.setItem(LOCALE_KEY, LOCALE); } catch (err) {}
+    applyStaticLabels();
+    setReadonlyBanner();
+    render();
+  });
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") { closeDialog(); return; }
     if (e.key === "?") {
@@ -1065,6 +1161,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
       if (!dlg.classList.contains("open")) { e.preventDefault(); openHelpDialog(); }
     }
   });
+  applyStaticLabels();
   loadProjects().then(function () { return reloadAll(); });
   setInterval(function () {
     if (document.hidden) return;

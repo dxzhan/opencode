@@ -1,7 +1,8 @@
 # Workloop TUI / Web 使用说明
 
 > 面向用户与运维的快速说明；TUI 面板内按 `?`、Web 管理台内按 `?` 或点“使用说明”可随时打开同一份内置帮助。
-> 默认语言为中文，可通过 `OPENCODE_WORKLOOP_LOCALE` 或 `OPENCODE_LOCALE` 切换英文（`zh-CN` / `en`）。
+> 默认语言为中文（`zh-CN`）；可通过 `OPENCODE_WORKLOOP_LOCALE=en`（优先）或 `OPENCODE_LOCALE=en` 切换英文，非法值回退中文。
+> Web 管理台还可使用页头语言选择器、URL 查询参数 `?lang=en` / `?locale=en`，或 `localStorage["opencode.workloop.locale"]` 覆盖显示语言（优先级：查询参数 > localStorage > 环境变量 > 默认中文）。
 
 ## 1. Workloop 运行原理
 

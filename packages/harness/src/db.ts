@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite"
 import type { StorageDomain } from "@opencode/plugin/effect/storage"
 import { Effect, Schema } from "effect"
 import { redactSecrets, redactUnknown } from "./redact.js"
+import { activeConflictFor, type WorktreeClaimInput, type WorktreeClaimResult, type WorktreeListOptions, type WorktreeMode, type WorktreePatch, type WorktreeRecord, type WorktreeRegistry, type WorktreeStatus } from "./workloop/worktree.js"
 
 /**
  * 原生 harness 独立 SQLite 存储（harness.db），与 OpenCode 官方数据库完全解耦。
@@ -29,7 +30,7 @@ import { redactSecrets, redactUnknown } from "./redact.js"
  *   * reconcile/scan 使用 JSON 解析，坏 JSON 值会被跳过（不猜测修复），audit 时需关注解码统计。
  */
 // harness.db 自有 schema 版本：每次结构性变更必须递增，并在 migrate() 中提供从旧版本迁移的前置备份与校验。
-export const HARNESS_DB_SCHEMA_VERSION = 4
+export const HARNESS_DB_SCHEMA_VERSION = 5
 export const DEFAULT_BACKUP_INTERVAL_MS = 6 * 60 * 60 * 1000
 export const DEFAULT_BACKUP_KEEP_COUNT = 14
 export const DEFAULT_BACKUP_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
@@ -364,6 +365,8 @@ export interface HarnessDb {
   readonly leases: HarnessLeases
   readonly service: HarnessServiceStore
   readonly lessons: HarnessLessonStore
+  /** 结构化任务/工作树状态（唯一真源：harness_worktree 表；Markdown 仅由 DB 投影）。 */
+  readonly worktrees: WorktreeRegistry
   readonly version: number
   readonly close: () => void
   readonly backup: (now?: number) => HarnessBackupResult
@@ -570,6 +573,40 @@ function migrate(db: DatabaseSync): void {
           ON harness_lesson (project_directory, updated_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS idx_harness_lesson_fingerprint
           ON harness_lesson (source, fingerprint);
+      `)
+    }
+    if (current < 5) {
+      // v5 新增 workloop 任务级隔离 worktree/branch 结构化状态表：harness.db 唯一真源。
+      // 迁移在单事务中执行；插入/冲突认领使用 BEGIN IMMEDIATE 原子比较与写入，旧库数据保留。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS harness_worktree (
+          id TEXT PRIMARY KEY NOT NULL,
+          project_directory TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          task_code TEXT NOT NULL,
+          role TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          path TEXT NOT NULL,
+          branch TEXT,
+          base_commit TEXT NOT NULL,
+          ownership_json TEXT NOT NULL,
+          status TEXT NOT NULL,
+          session_id TEXT,
+          resource_namespace TEXT NOT NULL,
+          merge_commit TEXT,
+          preserved_ref TEXT,
+          preserved_patch TEXT,
+          error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          cleaned_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_harness_worktree_path
+          ON harness_worktree (path);
+        CREATE INDEX IF NOT EXISTS idx_harness_worktree_project_status
+          ON harness_worktree (project_directory, status, updated_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_harness_worktree_project_task
+          ON harness_worktree (project_directory, task_id);
       `)
     }
     db.exec(`PRAGMA user_version = ${HARNESS_DB_SCHEMA_VERSION}`)
@@ -1688,6 +1725,189 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
       }),
   }
 
+  const worktreeFromRow = (row: Record<string, unknown>): WorktreeRecord => {
+    const parseOwnership = (value: unknown): string[] => {
+      if (typeof value !== "string") return ["**"]
+      try {
+        const parsed = JSON.parse(value)
+        if (Array.isArray(parsed)) {
+          const items = parsed.filter((item): item is string => typeof item === "string" && item.trim() !== "")
+          if (items.length > 0) return items
+        }
+      } catch {
+        // 损坏的 ownership 记录按最严格默认（全部路径）处理，避免越权扩大范围；审计可通过 error 字段追踪。
+      }
+      return ["**"]
+    }
+    const mode: WorktreeMode = row.mode === "readonly-detached" ? "readonly-detached" : "branch-write"
+    const rawStatus = String(row.status)
+    const status: WorktreeStatus =
+      rawStatus === "creating" ||
+      rawStatus === "active" ||
+      rawStatus === "merging" ||
+      rawStatus === "merged" ||
+      rawStatus === "cleaned" ||
+      rawStatus === "failed"
+        ? rawStatus
+        : "failed"
+    return {
+      id: String(row.id),
+      projectDirectory: String(row.project_directory),
+      taskId: String(row.task_id),
+      taskCode: String(row.task_code),
+      role: String(row.role),
+      mode,
+      path: String(row.path),
+      ...(typeof row.branch === "string" && row.branch !== "" ? { branch: row.branch } : {}),
+      baseCommit: String(row.base_commit),
+      ownership: parseOwnership(row.ownership_json),
+      status,
+      ...(typeof row.session_id === "string" && row.session_id !== "" ? { sessionId: row.session_id } : {}),
+      resourceNamespace: String(row.resource_namespace),
+      ...(typeof row.merge_commit === "string" && row.merge_commit !== "" ? { mergeCommit: row.merge_commit } : {}),
+      ...(typeof row.preserved_ref === "string" && row.preserved_ref !== "" ? { preservedRef: row.preserved_ref } : {}),
+      ...(typeof row.preserved_patch === "string" && row.preserved_patch !== "" ? { preservedPatch: row.preserved_patch } : {}),
+      ...(typeof row.error === "string" && row.error !== "" ? { error: row.error } : {}),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      ...(typeof row.cleaned_at === "number" ? { cleanedAt: row.cleaned_at } : {}),
+    }
+  }
+
+  const worktrees: WorktreeRegistry = {
+    claim: (input: WorktreeClaimInput): WorktreeClaimResult =>
+      withRecovery((current) =>
+        runImmediateTransaction(current.db, (): WorktreeClaimResult => {
+          const existingRows = current.db
+            .prepare(
+              "SELECT * FROM harness_worktree WHERE project_directory = ? AND status IN ('creating','active','merging','merged') ORDER BY updated_at DESC, id DESC",
+            )
+            .all(input.projectDirectory) as ReadonlyArray<Record<string, unknown>>
+          const conflict = activeConflictFor({
+            active: existingRows.map(worktreeFromRow),
+            mode: input.mode,
+            path: input.path,
+            ...(input.branch === undefined ? {} : { branch: input.branch }),
+            ownership: input.ownership,
+          })
+          if (conflict !== undefined) return { ok: false, conflict }
+          current.db
+            .prepare(
+              `INSERT INTO harness_worktree (
+                id, project_directory, task_id, task_code, role, mode, path, branch, base_commit,
+                ownership_json, status, session_id, resource_namespace, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              input.id,
+              input.projectDirectory,
+              input.taskId,
+              input.taskCode,
+              input.role,
+              input.mode,
+              input.path,
+              input.branch ?? null,
+              input.baseCommit,
+              JSON.stringify(input.ownership),
+              input.status,
+              input.sessionId ?? null,
+              input.resourceNamespace,
+              input.at,
+              input.at,
+            )
+          const row = current.db.prepare("SELECT * FROM harness_worktree WHERE id = ?").get(input.id) as Record<
+            string,
+            unknown
+          >
+          return { ok: true, record: worktreeFromRow(row) }
+        }),
+      ),
+    update: (id: string, patch: WorktreePatch) =>
+      withRecovery((current) => {
+        const row = current.db.prepare("SELECT * FROM harness_worktree WHERE id = ?").get(id) as
+          | Record<string, unknown>
+          | undefined
+        if (row === undefined) return undefined
+        const existing = worktreeFromRow(row)
+        const at = patch.at ?? Date.now()
+        const next = {
+          status: patch.status ?? existing.status,
+          sessionId: patch.sessionId ?? existing.sessionId ?? null,
+          path: patch.path ?? existing.path,
+          branch: patch.branch ?? existing.branch ?? null,
+          baseCommit: patch.baseCommit ?? existing.baseCommit,
+          ownership: patch.ownership === undefined ? existing.ownership : patch.ownership,
+          mergeCommit: patch.mergeCommit ?? existing.mergeCommit ?? null,
+          preservedRef: patch.preservedRef ?? existing.preservedRef ?? null,
+          preservedPatch: patch.preservedPatch ?? existing.preservedPatch ?? null,
+          error: patch.error ?? existing.error ?? null,
+          cleanedAt: patch.cleanedAt ?? existing.cleanedAt ?? null,
+        }
+        current.db
+          .prepare(
+            `UPDATE harness_worktree SET
+              status = ?, session_id = ?, path = ?, branch = ?, base_commit = ?, ownership_json = ?,
+              merge_commit = ?, preserved_ref = ?, preserved_patch = ?, error = ?, updated_at = ?, cleaned_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            next.status,
+            next.sessionId,
+            next.path,
+            next.branch,
+            next.baseCommit,
+            JSON.stringify(next.ownership),
+            next.mergeCommit,
+            next.preservedRef,
+            next.preservedPatch,
+            next.error,
+            at,
+            next.cleanedAt,
+            id,
+          )
+        const updated = current.db.prepare("SELECT * FROM harness_worktree WHERE id = ?").get(id) as Record<
+          string,
+          unknown
+        >
+        return worktreeFromRow(updated)
+      }),
+    get: (id: string) =>
+      withRecovery((current) => {
+        const row = current.db.prepare("SELECT * FROM harness_worktree WHERE id = ?").get(id) as
+          | Record<string, unknown>
+          | undefined
+        return row === undefined ? undefined : worktreeFromRow(row)
+      }),
+    list: (options: WorktreeListOptions = {}) =>
+      withRecovery((current) => {
+        const clauses: string[] = []
+        const params: Array<string | number> = []
+        if (options.projectDirectory !== undefined) {
+          clauses.push("project_directory = ?")
+          params.push(options.projectDirectory)
+        }
+        if (options.taskId !== undefined) {
+          clauses.push("task_id = ?")
+          params.push(options.taskId)
+        }
+        if (options.status !== undefined) {
+          clauses.push("status = ?")
+          params.push(options.status)
+        }
+        if (options.activeOnly === true) {
+          clauses.push("status IN ('creating','active','merging')")
+        }
+        const limit = Math.max(1, Math.min(2_000, Math.floor(options.limit ?? 500)))
+        const rows = current.db
+          .prepare(
+            `SELECT * FROM harness_worktree${clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : ""}
+             ORDER BY updated_at DESC, id DESC LIMIT ?`,
+          )
+          .all(...params, limit) as ReadonlyArray<Record<string, unknown>>
+        return rows.map(worktreeFromRow)
+      }),
+  }
+
   const initialCleanup = cleanup()
   if (initialCleanup.total > 0) {
     record({
@@ -1705,6 +1925,7 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
     leases,
     service,
     lessons,
+    worktrees,
     version: HARNESS_DB_SCHEMA_VERSION,
     close: () => {
       if (closed) return

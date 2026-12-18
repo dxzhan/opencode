@@ -90,6 +90,35 @@ test("openWorkloopWeb reports explicit unavailable messages instead of pretendin
   expect(unhealthy.message).toContain("127.0.0.1:49375")
 })
 
+test("openWorkloopWeb localizes user-facing messages for zh-CN and en locales", async () => {
+  const dir = await tempStateDir()
+  const missingZh = await openWorkloopWeb({
+    stateDirectory: dir,
+    probe: async () => ({ ok: false, error: "connection refused" }),
+    locale: "zh-CN",
+  })
+  expect(missingZh.ok).toBe(false)
+  expect(missingZh.message).toContain("未运行")
+  const missingEn = await openWorkloopWeb({
+    stateDirectory: dir,
+    probe: async () => ({ ok: false, error: "connection refused" }),
+    locale: "en",
+  })
+  expect(missingEn.ok).toBe(false)
+  expect(missingEn.message).toContain("not running")
+  expect(missingEn.message).not.toContain("未运行")
+
+  writeWorkloopServiceState(dir, readyState())
+  const openedEn = await openWorkloopWeb({
+    stateDirectory: dir,
+    probe: async () => ({ ok: true, status: 200 }),
+    opener: () => {},
+    locale: "en",
+  })
+  expect(openedEn.ok).toBe(true)
+  expect(openedEn.message).toContain("Opened workloop console")
+})
+
 test("openWorkloopWeb rejects stale or malformed state files without probing another URL", async () => {
   for (const content of [
     JSON.stringify({ schemaVersion: 99, url: "http://127.0.0.1:51234", status: "ready" }),

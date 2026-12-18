@@ -3,6 +3,7 @@ import { Effect } from "effect"
 import { CodedError } from "./errors.js"
 import { DEFAULT_WORKER_LEASE_MS } from "./lease.js"
 import { decodeTask, isAutoTaskOrigin, type Candidate, type StageEvidence, type Task, type TaskStatus } from "./model.js"
+import { normalizeOwnership } from "./worktree.js"
 
 /**
  * 原生 workloop 任务存储（基于 StorageDomain 的 KV 语义，落在 harness.db 的 harness_state）。
@@ -45,6 +46,8 @@ export interface AddTaskInput {
   readonly dependsOn?: ReadonlyArray<string>
   readonly agent?: string
   readonly model?: string
+  /** worktree 内可写相对路径/glob（worker guard 机械拒绝 ownership 之外写入）。 */
+  readonly ownership?: ReadonlyArray<string>
   readonly maxAttempts?: number
 }
 
@@ -93,6 +96,8 @@ export function selectReadyTasks(tasks: ReadonlyArray<Task>, now = Date.now()): 
 export function findUpstreamSkips(tasks: ReadonlyArray<Task>, now: number): Task[] {
   const statusByCode = new Map(tasks.map((task) => [task.code, task.status] as const))
   const dependentsByCode = new Map<string, number[]>()
+  const missingDependencyCodes: string[] = []
+  const missingSeen = new Set<string>()
   for (let index = 0; index < tasks.length; index += 1) {
     const task = tasks[index]!
     if (task.status !== "pending") continue
@@ -100,6 +105,12 @@ export function findUpstreamSkips(tasks: ReadonlyArray<Task>, now: number): Task
       const dependents = dependentsByCode.get(dep)
       if (dependents === undefined) dependentsByCode.set(dep, [index])
       else dependents.push(index)
+      // 依赖目标不在可解码任务快照中（被删除/损坏/目录不匹配）与失败上游等价：
+      // pending 任务永远无法满足 done 前置条件，必须机械标 skipped 而不是永久卡在 pending。
+      if (!statusByCode.has(dep) && !missingSeen.has(dep)) {
+        missingSeen.add(dep)
+        missingDependencyCodes.push(dep)
+      }
     }
   }
 
@@ -108,6 +119,7 @@ export function findUpstreamSkips(tasks: ReadonlyArray<Task>, now: number): Task
   for (const task of tasks) {
     if (failedStatuses.has(task.status)) queue.push(task.code)
   }
+  queue.push(...missingDependencyCodes)
   const processedCodes = new Set<string>()
   while (queue.length > 0) {
     const code = queue.pop()!
@@ -130,7 +142,7 @@ export function findUpstreamSkips(tasks: ReadonlyArray<Task>, now: number): Task
     const task = tasks[index]!
     const upstream = task.dependsOn.find((dep) => {
       const status = statusByCode.get(dep)
-      return status !== undefined && failedStatuses.has(status)
+      return status === undefined || failedStatuses.has(status)
     })
     if (upstream === undefined) continue
     skipped.push({
@@ -506,6 +518,11 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
           new CodedError("E_WORKLOOP_INPUT", `maxAttempts 必须是 >= 1 的整数：${maxAttempts}`, 2),
         )
 
+  const validateNonNegativeInteger = (label: string, value: number) =>
+    Number.isInteger(value) && value >= 0
+      ? Effect.void
+      : Effect.fail(new CodedError("E_WORKLOOP_INPUT", `${label} 必须是 >= 0 的整数：${value}`, 2))
+
   const validateFiniteTimestamp = (label: string, value: number) =>
     Number.isFinite(value)
       ? Effect.void
@@ -557,21 +574,31 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
       yield* validateTaskPriority(priority)
       const maxAttempts = input.maxAttempts ?? 2
       yield* validateTaskMaxAttempts(maxAttempts)
-      // 候选准入四要素是机械门禁：自动候选缺证据/完成判据/收益/指纹 => 拒绝入池，不靠模型自觉补全。
-      const candidateValues =
-        input.candidate === undefined
-          ? undefined
-          : [input.candidate.evidence, input.candidate.acceptance, input.candidate.impact, input.candidate.fingerprint]
+      if (input.origin !== undefined && typeof input.origin !== "string")
+        return yield* Effect.fail(new CodedError("E_WORKLOOP_INPUT", "origin 必须是字符串", 2))
       if (
-        candidateValues !== undefined &&
-        (candidateValues.some((value) => typeof value !== "string" || value.trim() === "") ||
-          candidateValues.length !== 4)
-      ) {
+        input.dependsOn !== undefined &&
+        (!Array.isArray(input.dependsOn) || input.dependsOn.some((item) => typeof item !== "string"))
+      )
+        return yield* Effect.fail(new CodedError("E_WORKLOOP_INPUT", "dependsOn 必须是字符串数组", 2))
+      // 候选准入四要素是机械门禁：自动候选缺证据/完成判据/收益/指纹 => 拒绝入池，不靠模型自觉补全。
+      const candidate = input.candidate as unknown
+      const candidateValid =
+        candidate === undefined
+          ? undefined
+          : candidate !== null &&
+            typeof candidate === "object" &&
+            !Array.isArray(candidate) &&
+            ["evidence", "acceptance", "impact", "fingerprint"].every((key) => {
+              const value = (candidate as Record<string, unknown>)[key]
+              return typeof value === "string" && value.trim() !== ""
+            })
+      if (candidate !== undefined && candidateValid !== true) {
         return yield* Effect.fail(
           new CodedError("E_WORKLOOP_INPUT", "candidate 四要素 evidence/acceptance/impact/fingerprint 必须全部非空", 2),
         )
       }
-      if (input.origin?.startsWith("workloop:") === true && candidateValues === undefined) {
+      if (input.origin?.startsWith("workloop:") === true && candidate === undefined) {
         return yield* Effect.fail(
           new CodedError(
             "E_WORKLOOP_INPUT",
@@ -583,8 +610,16 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
       const tasks = yield* scan()
       if (tasks.some((task) => task.code === code))
         return yield* Effect.fail(new CodedError("E_WORKLOOP_DUPLICATE", `任务 code 已存在：${code}`, 1))
-      const dependsOn = [...new Set(input.dependsOn ?? [])]
+      const dependsOn = [...new Set((input.dependsOn ?? []) as ReadonlyArray<string>)]
       assertDag(tasks, code, dependsOn)
+      const ownership =
+        input.ownership === undefined
+          ? undefined
+          : yield* Effect.try({
+              try: () => normalizeOwnership(input.ownership),
+              catch: (error) =>
+                error instanceof CodedError ? error : new CodedError("E_WORKLOOP_INPUT", String(error), 2),
+            })
       const now = Date.now()
       const byCode = new Map(tasks.map((task) => [task.code, task] as const))
       const upstream = dependsOn.find((dep) => {
@@ -605,6 +640,7 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
         ...(upstream === undefined ? {} : { blockedReason: `upstream_failed:${upstream}`, finishedAt: now }),
         ...(input.agent === undefined ? {} : { agent: input.agent }),
         ...(input.model === undefined ? {} : { model: input.model }),
+        ...(ownership === undefined ? {} : { ownership }),
         attempts: 0,
         maxAttempts,
         revision: 1,
@@ -655,6 +691,7 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
           "lastProgressKey",
           "recoveryInterruptAt",
           "monitorOwner",
+          "worktreeID",
         ),
         status: "running",
         attempts: next.attempts + 1,
@@ -689,13 +726,29 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
         (!Array.isArray(safePatch.dependsOn) || safePatch.dependsOn.some((item) => typeof item !== "string"))
       )
         return yield* Effect.fail(new CodedError("E_WORKLOOP_INPUT", "dependsOn 必须是字符串数组", 2))
-      const normalizedPatch = (
+      let normalizedPatch = (
         safePatch.dependsOn === undefined
           ? safePatch
           : { ...safePatch, dependsOn: [...new Set(safePatch.dependsOn as ReadonlyArray<string>)] }
       ) as Partial<Omit<Task, "id" | "code" | "directory" | "createdAt" | "revision">>
       if (normalizedPatch.priority !== undefined) yield* validateTaskPriority(normalizedPatch.priority)
       if (normalizedPatch.maxAttempts !== undefined) yield* validateTaskMaxAttempts(normalizedPatch.maxAttempts)
+      if (normalizedPatch.ownership !== undefined) {
+        const ownership = yield* Effect.try({
+          try: () => normalizeOwnership(normalizedPatch.ownership),
+          catch: (error) =>
+            error instanceof CodedError ? error : new CodedError("E_WORKLOOP_INPUT", String(error), 2),
+        })
+        normalizedPatch = { ...normalizedPatch, ownership }
+      }
+      if (normalizedPatch.attempts !== undefined)
+        yield* validateNonNegativeInteger("attempts", normalizedPatch.attempts)
+      if (normalizedPatch.infraFailures !== undefined)
+        yield* validateNonNegativeInteger("infraFailures", normalizedPatch.infraFailures)
+      if (normalizedPatch.probeFailures !== undefined)
+        yield* validateNonNegativeInteger("probeFailures", normalizedPatch.probeFailures)
+      if (normalizedPatch.recoveryAttempts !== undefined)
+        yield* validateNonNegativeInteger("recoveryAttempts", normalizedPatch.recoveryAttempts)
       if (normalizedPatch.nextAutoAt !== undefined)
         yield* validateFiniteTimestamp("nextAutoAt", normalizedPatch.nextAutoAt)
       const stored = yield* readStoredTask(task.id)
@@ -783,18 +836,33 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
     byCode(code).pipe(Effect.flatMap((task) => update(task, { ...patch, status })))
 
   /**
-   * 手动 retry：只允许 blocked/cancelled/skipped；重置 attempts/session/lease/调度字段，
+   * 手动 retry：只允许 blocked/cancelled/skipped；重置 attempts/session/lease 与 transient 监控字段，
    * 但保留已 pass 阶段证据，使流水线跳过已通过阶段而不重复消耗时间。
-   * 坑点：不自动校验上游是否已恢复；skipped 后继重试后若上游仍失败会保持 pending，等待上游 done。
+   * 上游仍处于失败态或依赖缺失时拒绝重试：否则任务会先回到 pending 再被下一拍 reconcile 立即重标 skipped，
+   * 造成“重试成功但状态又被自动撤销”的假成功；要求先恢复上游（上游 pending/done 可等待完成）。
    */
   const retry = (code: string) =>
     Effect.gen(function* () {
-      const task = yield* byCode(code)
+      const tasks = yield* scan()
+      const task = resolve(tasks, code)
       if (task.status !== "blocked" && task.status !== "cancelled" && task.status !== "skipped")
         return yield* Effect.fail(
           new CodedError("E_WORKLOOP_TRANSITION", `只有 blocked/cancelled/skipped 可重试，当前 ${task.status}`, 1),
         )
-      // byCode 扫描与写回之间仍可能被并发取消/重试；写前复核状态与 revision，避免重复迁移。
+      const byCodeMap = new Map(tasks.map((item) => [item.code, item] as const))
+      const blockedUpstream = task.dependsOn.find((dep) => {
+        const status = byCodeMap.get(dep)?.status
+        return status === undefined || failedStatuses.has(status)
+      })
+      if (blockedUpstream !== undefined)
+        return yield* Effect.fail(
+          new CodedError(
+            "E_WORKLOOP_TRANSITION",
+            `上游任务尚未恢复（${blockedUpstream}），不能重试：${task.code}`,
+            1,
+          ),
+        )
+      // 扫描与写回之间仍可能被并发取消/重试；写前复核状态与 revision，避免重复迁移。
       yield* assertFreshTask(task)
       // 手动 retry 重置失败阶段尝试，但保留已 pass 阶段证据，使流水线后续跳过已通过阶段。
       const passed = task.evidence?.filter((item) => item.verdict === "pass") ?? []
@@ -812,6 +880,14 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
           "leaseExpiresAt",
           "heartbeatAt",
           "recoveryInterruptAt",
+          "workerPhase",
+          "monitorOwner",
+          "stalledSince",
+          "lastProbeAt",
+          "probeFailures",
+          "lastProgressAt",
+          "lastProgressKey",
+          "worktreeID",
           "evidence",
         ),
         status: "pending",
@@ -828,11 +904,18 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
     Effect.gen(function* () {
       const tasks = yield* scan()
       const task = resolve(tasks, code)
-      if (task.status === "done") return yield* Effect.fail(new CodedError("E_WORKLOOP_TRANSITION", "已完成任务不能取消", 1))
+      if (terminalStatuses.has(task.status))
+        return yield* Effect.fail(
+          new CodedError(
+            "E_WORKLOOP_TRANSITION",
+            `终态任务不能取消（当前 ${task.status}）：${task.code}`,
+            1,
+          ),
+        )
       yield* assertFreshTask(task)
       const now = Date.now()
       const next: Task = {
-        ...drop(task, "nextAutoAt", "leaseExpiresAt", "heartbeatAt", "recoveryInterruptAt"),
+        ...drop(task, "nextAutoAt", "leaseExpiresAt", "heartbeatAt", "recoveryInterruptAt", "worktreeID"),
         status: "cancelled",
         revision: revisionOf(task) + 1,
         finishedAt: now,
@@ -876,6 +959,7 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
           "leaseExpiresAt",
           "heartbeatAt",
           "recoveryInterruptAt",
+          "worktreeID",
         ),
         status: "pending",
         nextAutoAt: input.nextAutoAt,
@@ -912,10 +996,9 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
       }
       yield* write(next)
       const tasks = yield* scan()
-      yield* propagateSkips(
-        tasks.map((item) => (item.id === next.id ? next : item)),
-        now,
-      )
+      const replaced = tasks.map((item) => (item.id === next.id ? next : item))
+      if (!tasks.some((item) => item.id === next.id)) replaced.push(next)
+      yield* propagateSkips(replaced, now)
       return next
     })
 

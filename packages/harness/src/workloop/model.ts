@@ -77,6 +77,10 @@ export const Task = Schema.Struct({
   dependsOn: Schema.Array(Schema.String),
   agent: Schema.optionalKey(Schema.String),
   model: Schema.optionalKey(Schema.String),
+  /** 任务可写 ownership 范围（worktree 内相对路径/glob）；省略时按 `["**"]` 全仓所有权（单任务串行仍安全）。 */
+  ownership: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** 当前活动 worktree 记录 id；结构化 worktree 真源在 harness.db 的 harness_worktree 表。 */
+  worktreeID: Schema.optionalKey(Schema.String),
   attempts: Schema.Finite,
   maxAttempts: Schema.Finite,
   /**

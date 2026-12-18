@@ -20,12 +20,35 @@ import { Candidate, StageEvidence, TaskStatus } from "./model.js"
  * - 待完善点：目前没有版本协商字段，后续若客户端跨版本需增加 projection schemaVersion。
  */
 
+export const WorktreeView = Schema.Struct({
+  id: Schema.String,
+  taskCode: Schema.String,
+  role: Schema.String,
+  mode: Schema.Literals(["branch-write", "readonly-detached"]),
+  path: Schema.String,
+  branch: Schema.optionalKey(Schema.String),
+  baseCommit: Schema.String,
+  ownership: Schema.Array(Schema.String),
+  status: Schema.Literals(["creating", "active", "merging", "merged", "cleaned", "failed"]),
+  resourceNamespace: Schema.String,
+  preservedRef: Schema.optionalKey(Schema.String),
+  preservedPatch: Schema.optionalKey(Schema.String),
+  mergeCommit: Schema.optionalKey(Schema.String),
+  error: Schema.optionalKey(Schema.String),
+  createdAt: Schema.Finite,
+  updatedAt: Schema.Finite,
+  cleanedAt: Schema.optionalKey(Schema.Finite),
+}).annotate({ identifier: "Workloop.WorktreeView" })
+export type WorktreeView = typeof WorktreeView.Type
+
 export const TaskSummary = Schema.Struct({
   id: Schema.String,
   code: Schema.String,
   title: Schema.String,
   status: TaskStatus,
   priority: Schema.Finite,
+  ownership: Schema.optionalKey(Schema.Array(Schema.String)),
+  worktreeID: Schema.optionalKey(Schema.String),
   /** DAG 前置任务 code 列表：TUI 按拓扑层展示任务依赖与阻塞/未开始原因所需。 */
   dependsOn: Schema.Array(Schema.String),
   attempts: Schema.Finite,
@@ -80,6 +103,7 @@ export const AutonomyConfigView = Schema.Struct({
   checkCommand: Schema.String,
   noCandidateLimit: Schema.Finite,
   roundDeadlineMs: Schema.Finite,
+  maxParallelTasks: Schema.optionalKey(Schema.Finite),
   workerAgent: Schema.optionalKey(Schema.String),
   workerModel: Schema.optionalKey(Schema.String),
 }).annotate({ identifier: "Workloop.AutonomyConfigView" })
@@ -185,6 +209,9 @@ export const TaskDetail = Schema.Struct({
   dependsOn: Schema.Array(Schema.String),
   agent: Schema.optionalKey(Schema.String),
   model: Schema.optionalKey(Schema.String),
+  ownership: Schema.optionalKey(Schema.Array(Schema.String)),
+  worktreeID: Schema.optionalKey(Schema.String),
+  worktree: Schema.optionalKey(WorktreeView),
   attempts: Schema.Finite,
   maxAttempts: Schema.Finite,
   blockedReason: Schema.optionalKey(Schema.String),
@@ -250,6 +277,7 @@ export const ControlInput = Schema.Struct({
   dependsOn: Schema.optionalKey(Schema.Array(Schema.String)),
   agent: Schema.optionalKey(Schema.String),
   model: Schema.optionalKey(Schema.String),
+  ownership: Schema.optionalKey(Schema.Array(Schema.String)),
   maxAttempts: Schema.optionalKey(Schema.Finite),
   scope: Schema.optionalKey(Schema.Literals(["global", "project"])),
   mode: Schema.optionalKey(Schema.Literals(["enabled", "paused", "stopped"])),

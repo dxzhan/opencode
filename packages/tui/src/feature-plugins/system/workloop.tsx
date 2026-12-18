@@ -342,6 +342,12 @@ export function WorkloopPage(props: {
     void feed.loadObservability()
   })
 
+  const controlModeLabel = (mode: string): string => {
+    if (mode === "enabled") return tr("control.enabled")
+    if (mode === "paused") return tr("control.paused")
+    if (mode === "stopped") return tr("control.stopped")
+    return mode
+  }
   const toast = (title: string, message: string, variant: "info" | "warning" | "error" | "success" = "info") => {
     props.context.ui.toast.show({ title, message, variant })
   }
@@ -1126,10 +1132,10 @@ export function WorkloopPage(props: {
               {(ctrl) => (
                 <text fg={ctrl().effective === "stopped" ? theme().text.feedback.error.base : ctrl().effective === "paused" ? theme().text.feedback.warning.base : theme().text.muted} wrapMode="word">
                   {tr("events.control", {
-                    effective: ctrl().effective,
-                    global: ctrl().global.mode,
-                    project: ctrl().project.mode,
-                    reason: ctrl().reason,
+                    effective: controlModeLabel(ctrl().effective),
+                    global: controlModeLabel(ctrl().global.mode),
+                    project: controlModeLabel(ctrl().project.mode),
+                    reason: controlModeLabel(ctrl().reason),
                   })}
                 </text>
               )}
@@ -1292,7 +1298,7 @@ export function WorkloopPage(props: {
             ? tr("header.refreshing")
             : tr("header.status", {
                 marker: control()?.effective === "stopped" ? "■" : control()?.effective === "paused" ? "⏸" : "▶",
-                effective: control()?.effective ?? "enabled",
+                effective: controlModeLabel(control()?.effective ?? "enabled"),
                 time: formatTime(lastRefreshedAt(), locale),
               })}
         </text>

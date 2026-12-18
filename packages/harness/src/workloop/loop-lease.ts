@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type { HarnessLeaseRecord, HarnessLeases } from "../db.js"
+import { CodedError } from "./errors.js"
 
 /**
  * workloop tick 的跨进程实例租约与 fencing 控制器。
@@ -61,7 +62,18 @@ export function createLoopLeaseController(input: {
   const owner = input.owner ?? randomUUID()
   let held: HarnessLeaseRecord | undefined
 
+  const validateLeaseWindow = (now: number, ttlMs: number): void => {
+    if (!Number.isFinite(now))
+      throw new CodedError("E_LOOP_LEASE_INPUT", `租约 now 必须是有限毫秒时间戳：${now}`, 2)
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0)
+      throw new CodedError("E_LOOP_LEASE_INPUT", `租约 ttlMs 必须是 > 0 的有限数字：${ttlMs}`, 2)
+    if (!Number.isFinite(now + ttlMs))
+      throw new CodedError("E_LOOP_LEASE_INPUT", `租约到期时间溢出：now=${now} ttlMs=${ttlMs}`, 2)
+  }
+
   const ensure = (now: number, ttlMs = LOOP_LEASE_TTL_MS): LoopLeaseEnsureResult => {
+    // 参数必须在任何读写前校验：非法/零 TTL 会产生“拿到即过期”的租约，让两个实例同时认为自己持有。
+    validateLeaseWindow(now, ttlMs)
     if (held !== undefined) {
       // 先尝试按 owner+epoch 续期；成功说明仍持有，失败说明已被接管/回收，进入重新竞争。
       const renewed = input.leases.renew(key, owner, held.epoch, now, ttlMs)
@@ -80,6 +92,7 @@ export function createLoopLeaseController(input: {
   }
 
   const renew = (now: number, ttlMs = LOOP_LEASE_TTL_MS) => {
+    validateLeaseWindow(now, ttlMs)
     if (held === undefined) return undefined
     const renewed = input.leases.renew(key, owner, held.epoch, now, ttlMs)
     if (renewed === undefined) {
@@ -91,6 +104,7 @@ export function createLoopLeaseController(input: {
   }
 
   const verify = (now = Date.now()) => {
+    if (!Number.isFinite(now)) return false
     if (held === undefined) return false
     const row = input.leases.inspect(key)
     if (row === undefined) {

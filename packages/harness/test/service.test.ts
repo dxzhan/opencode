@@ -68,7 +68,7 @@ describe("harness.db service tables", () => {
     dirs.push(root)
     const db = openHarnessDbAt(root)
     try {
-      expect(db.version).toBe(4)
+      expect(db.version).toBe(5)
       const event = db.service.appendEvent({
         projectDirectory: "/project",
         kind: "task.status",
@@ -117,7 +117,7 @@ describe("harness.db service tables", () => {
     }
     const reopened = openHarnessDbAt(root)
     try {
-      expect(reopened.version).toBe(4)
+      expect(reopened.version).toBe(5)
       reopened.service.appendMetric({ projectDirectory: "/project", name: "pending", value: 3, at: 9_000 })
       expect(reopened.service.listMetrics({ projectDirectory: "/project", name: "pending" })[0]?.value).toBe(3)
     } finally {

@@ -326,4 +326,67 @@ describe("workloop TUI formatting", () => {
       }),
     ).toBe(false)
   })
+
+  test("formats workloop copy in English when locale is en", () => {
+    const stats = { pending: 2, running: 1, done: 3, blocked: 1, cancelled: 1, skipped: 1 }
+    expect(formatStats(stats, "en")).toBe("running 1 · pending 2 · blocked 1 · done 3 · skipped 1 · cancelled 1")
+    expect(statusLabel("blocked", "en")).toBe("blocked")
+    expect(
+      formatTaskMeta(
+        summary({ status: "running", priority: 70, attempts: 1, maxAttempts: 3, sessionID: "ses_1", elapsedMs: 12_000 }),
+        16_000,
+        "en",
+      ),
+    ).toBe("p70 · attempt 1/3 · ses_1 · 12s")
+    expect(formatRelative(5_000, 1_000, "en")).toBe("in 4s")
+    expect(formatRelative(1_000, 61_000, "en")).toBe("1m 00s ago")
+    expect(emptyStateMessage("en")).toBe("No workloop tasks in this project yet.")
+    expect(emptyStateHint("en")).toContain("workloop tool (action: add)")
+    expect(detailSummaryItems(detail, 5_000, "en").slice(0, 8)).toEqual([
+      { label: "status", value: "running" },
+      { label: "priority", value: "90" },
+      { label: "attempts", value: "1/2" },
+      { label: "session", value: "ses_worker" },
+      { label: "elapsed", value: "1m 05s" },
+      { label: "origin", value: "plan" },
+      { label: "agent", value: "build" },
+      { label: "model", value: "anthropic/claude" },
+    ])
+    expect(evidenceLabel(evidence, "en")).toBe("test #2 · fail · exit 1")
+    expect(taskActionHint(summary({ status: "blocked" }), "en")).toBe("t retry")
+    expect(taskActionHint(summary({ status: "running" }), "en")).toBe("x cancel")
+    const dag = buildWorkloopDag([
+      summary({ code: "RUN", status: "running", workerPhase: "active" }),
+      summary({ code: "WAIT", status: "pending", dependsOn: ["RUN"] }),
+      summary({ code: "BLOCK", status: "blocked", blockedKind: "task", blockedReason: "dev:fail exit 1" }),
+    ])
+    expect(dagNodeStatus(dag.byCode.get("WAIT")!, 1_000, "en")).toBe("not started · waiting on RUN")
+    expect(dagNodeStatus(dag.byCode.get("RUN")!, 1_000, "en")).toContain("executing · active")
+    expect(dagNodeStatus(dag.byCode.get("BLOCK")!, 1_000, "en")).toBe("blocked (task): dev:fail exit 1")
+    expect(dagDependencyLabel(dag.byCode.get("RUN")!, dag.byCode, "en")).toBe("root (no dependencies)")
+    const autonomy = {
+      configured: true,
+      status: "suspended",
+      state: { schemaVersion: 1 as const, noCandidateTicks: 3, suspendedAt: 9_000, suspendedReason: "no candidates" },
+      heartbeat: {
+        schemaVersion: 1 as const,
+        at: 1_000,
+        tick: 7,
+        ready: 0,
+        pending: 0,
+        running: 0,
+        done: 0,
+        blocked: 0,
+        cancelled: 0,
+        verdict: "tick",
+      },
+    }
+    expect(autonomySummary(autonomy, "en")).toEqual({
+      status: "suspended",
+      label: "suspended",
+      tone: "error",
+      reason: "no candidates",
+    })
+    expect(heartbeatLabel(autonomy, 70_000, "en")).toBe("tick #7 · 1m 09s ago · STALE")
+  })
 })
