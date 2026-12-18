@@ -2639,8 +2639,13 @@ export const Plugin = define({
             // 自动拉起并优先同会话断点续作（会话不可用才重新排队）；用 infraFailures 限次避免无限重开。
             if (
               isLeaseExpiredWorkerBlock(blocked) &&
+              running.length === 0 &&
+              !active &&
               (blocked.infraFailures ?? 0) < MAX_LEASE_EXPIRED_REOPENS
             ) {
+              // 本项目串行：只有当前没有任何 running 任务时才把 blocked 任务重新拉起为 running；
+              // 拉起后置 active=true，阻止同拍继续扫描/认领第二个任务（避免双 worker 并发改同一工作树）。
+              active = true
               const sessionID = blocked.sessionID as never
               const probe = yield* probeWorker(sessionID)
               if (probe.kind === "unavailable") {
