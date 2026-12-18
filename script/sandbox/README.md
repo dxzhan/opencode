@@ -144,18 +144,22 @@ script/sandbox/sandbox.sh clean [--yes]          # 清理状态目录与容器
   （在嵌入的源码目录运行；不执行 deploy、不杀/重启运行中的 opencode），流程如下：
   ```
   opencode 收到官方更新提示（本地包，无暂存更新）
-      → spawn 分离进程：opencode run "<git pull official dev → build → pack → e2e → stage → push origin>"
-      → 日志：<local-update-dir>/auto-update-<官方版本>.log；状态：auto-state.json（同版本单飞）
+      → spawn 分离进程：opencode --standalone run "<git pull official dev → build → pack → e2e → stage → push origin>"
+      → 日志：<local-update-dir>/auto-update-<官方版本>.log；状态：auto-state.json（同版本单飞/失败重试/退出收口）
       → 成功后暂存 manifest 出现，周期检查转为提示 staged 本地版本
       → 用户在会话里 /update → Update 安装暂存成品包 → 重启
   ```
   控制项：
+  - **独立运行**：自动更新子进程使用 `--standalone` 私有 server，不依赖正在运行的 background service；
+    即使 service 重启/停止也不会把合并构建会话打断（之前共享 service 连接会出现 `ECONNRESET` 导致流程中断）。
+  - **状态闭环与有界重试**：`auto-state.json` 记录 `running/failed/succeeded`、pid、attempts、nextRetryAt；
+    父进程存活时监听子进程退出并落最终状态；若父进程重启后发现 `running` 但 pid 已死，按失败回收并允许重试。
+    同官方版本最多自动尝试 3 次，失败后冷却 10 分钟再试（不刷屏）；成功条件是新 manifest 版本已比当前本地版本新。
+    查看日志修复后也可删除 `auto-state.json` 或 `OPENCODE_LOCAL_UPDATE_AUTOMATION=0` 手动走流程。
   - 源码目录来自构建时嵌入的 `OPENCODE_SOURCE_PATH`（`sandbox.sh build` 写入宿主仓库路径），
     可用运行时环境变量 `OPENCODE_SOURCE_PATH` 覆盖；目录无 `.git` 时自动跳过并告警。
   - 关闭自动触发：`OPENCODE_LOCAL_UPDATE_AUTOMATION=0`；子进程带
-    `OPENCODE_LOCAL_UPDATE_AUTOMATION_CHILD=1` 防递归。
-  - 同一官方版本只自动尝试一次（`auto.lock` 防并发、`auto-state.json` 记录版本/pid/日志）；
-    失败不会每 10 分钟刷屏重试，查看日志修复后删除 `auto-state.json` 即可重试。
+    `OPENCODE_LOCAL_UPDATE_AUTOMATION_CHILD=1` 防递归，并带 `OPENCODE_DISABLE_AUTOUPDATE=1` 防再次触发。
   - 更新接口源默认 `https://opencode.ai`，可用 `OPENCODE_UPDATE_API_ORIGIN` 指向镜像/测试服务。
   - 旧的手动流程仍可用：在 opencode 会话里让 agent 执行下列命令，然后 `/update`。
 - 手动合并流程：
