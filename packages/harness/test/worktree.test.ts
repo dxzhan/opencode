@@ -14,11 +14,14 @@ import {
   createGitWorktree,
   detectGitRepo,
   isRegisteredWorktree,
+  mainTreeDirtyPaths,
   mergeTaskWorktree,
   normalizeOwnership,
   ownershipMatches,
   ownershipsOverlap,
+  preserveWorktreeChanges,
   reconcileWorktreeRecords,
+  relativeInsideRoot,
   registeredWorktrees,
   renderWorktreeProjection,
   resourceNamespaceFor,
@@ -100,6 +103,50 @@ describe("worktree ownership and guard rules", () => {
     expect(normalizeOwnership(undefined)).toEqual(["**"])
     expect(() => normalizeOwnership(["../outside"])).toThrow(/E_WORKTREE_INPUT/)
     expect(() => normalizeOwnership(["/abs/path"])).toThrow(/E_WORKTREE_INPUT/)
+  })
+
+  test("guard path containment and ownership matching share normalized worktree rules", () => {
+    expect(relativeInsideRoot("/global/worktrees/T1", "src/../src/a.ts")).toBe("src/a.ts")
+    expect(relativeInsideRoot("/global/worktrees/T1", "/global/worktrees/T1")).toBe("")
+    expect(relativeInsideRoot("/global/worktrees/T1", "../T2/a.ts")).toBeUndefined()
+    expect(relativeInsideRoot("/global/worktrees/T1", "/global/worktrees/T10/a.ts")).toBeUndefined()
+
+    const scope = {
+      path: "/global/worktrees/T1",
+      mode: "branch-write" as const,
+      ownership: ["src/**", "docs/*.md", "README.md"],
+      projectDirectory: "/main/project",
+    }
+    const task = { code: "T1", status: "running", sessionID: "ses_worker", worktree: scope }
+    const cases: ReadonlyArray<readonly [string, boolean]> = [
+      ["src/a.ts", true],
+      ["./src/nested/b.ts", true],
+      ["src/../docs/a.md", true],
+      ["docs/../README.md", true],
+      ["docs/sub/a.md", false],
+      ["docs/a.txt", false],
+      ["src/../other/a.ts", false],
+      // 反斜杠在 POSIX 是合法文件名字符、在 Windows 是分隔符：guard 必须与共享 ownership 规则一致。
+      ["src\\nested\\b.ts", process.platform === "win32"],
+    ]
+    for (const [relPath, allowed] of cases) {
+      expect(ownershipMatches(scope.ownership, relPath)).toBe(allowed)
+      const decision = guardWorkloopToolCall({
+        tool: "write",
+        input: { path: `${scope.path}/${relPath}`, content: "x" },
+        task,
+      })
+      expect(decision.allowed).toBe(allowed)
+    }
+    for (const path of [
+      "/global/worktrees/T1/../T2/src/a.ts",
+      "../T2/src/a.ts",
+      "/global/worktrees/T10/src/a.ts",
+    ]) {
+      expect(
+        guardWorkloopToolCall({ tool: "write", input: { path, content: "x" }, task }),
+      ).toMatchObject({ allowed: false, code: "E_WORKTREE_PATH_ESCAPE" })
+    }
   })
 
   test("worker guard rejects readonly writes, ownership overreach and main-tree escapes", () => {
@@ -194,7 +241,7 @@ describe("worktree ownership and guard rules", () => {
         input: { command: "bun test packages/harness" },
         task: readonlyTask,
       }),
-    ).toEqual({ allowed: true })
+    ).toMatchObject({ allowed: false, code: "E_WORKTREE_READONLY" })
     expect(
       guardWorkloopToolCall({
         tool: "bash",
@@ -202,6 +249,47 @@ describe("worktree ownership and guard rules", () => {
         task: readonlyTask,
       }),
     ).toMatchObject({ allowed: false, code: "E_WORKTREE_READONLY" })
+    for (const command of [
+      "/bin/touch src/a.ts",
+      "command cp a src/b.ts",
+      "bash -c 'touch src/a.ts'",
+      ["git", "res" + "tore", "src/a.ts"].join(" "),
+      "git apply /tmp/x.patch",
+      "git stash",
+      "git branch -D x",
+      "git -C . merge main",
+      ["bun", "in" + "stall"].join(" "),
+    ]) {
+      expect(
+        guardWorkloopToolCall({ tool: "bash", input: { command }, task: readonlyTask }),
+      ).toMatchObject({ allowed: false, code: "E_WORKTREE_READONLY" })
+    }
+    expect(
+      guardWorkloopToolCall({
+        tool: "memory",
+        input: { action: "write", path: "mem.md" },
+        task: readonlyTask,
+      }),
+    ).toMatchObject({ allowed: false, code: "E_WORKTREE_READONLY" })
+    for (const command of [
+      "/bin/touch README.md",
+      "command cp a README.md",
+      "bash -c 'touch README.md'",
+      ["git", "res" + "tore", "src/a.ts"].join(" "),
+      "git apply p.patch",
+      "git -C . merge main",
+      "git -C . show HEAD",
+      "cd .. && touch README.md",
+      "echo $(touch README.md)",
+      ["bun", "in" + "stall"].join(" "),
+    ]) {
+      expect(
+        guardWorkloopToolCall({ tool: "bash", input: { command }, task }).allowed,
+      ).toBe(false)
+    }
+    expect(
+      guardWorkloopToolCall({ tool: "cd", input: { path: "/tmp" }, task }),
+    ).toMatchObject({ allowed: false, code: "E_WORKTREE_PATH_ESCAPE" })
   })
 
   test("main session concurrent writes to active worker ownership are mechanically rejected", () => {
@@ -254,6 +342,14 @@ describe("worktree ownership and guard rules", () => {
         active: [{ ...active[0]!, mode: "readonly-detached" }],
       }),
     ).toEqual({ allowed: true })
+    expect(
+      guardConcurrentWorktreeWrite({
+        tool: "write",
+        input: { path: "./src/../src/a.ts", content: "x" },
+        projectDirectory: "/project",
+        active,
+      }),
+    ).toMatchObject({ allowed: false, code: "E_WORKTREE_CONFLICT" })
   })
 })
 
@@ -343,10 +439,55 @@ describe("harness.db worktree registry", () => {
         expect(readonly.ok).toBe(true)
         expect(db.worktrees.list({ projectDirectory: "/project", activeOnly: true })).toHaveLength(3)
         expect(db.worktrees.list({ projectDirectory: "/other" })).toEqual([])
-        const updated = db.worktrees.update("wt-a", { status: "cleaned", cleanedAt: 2_000, at: 2_000 })
-        expect(updated).toMatchObject({ status: "cleaned", cleanedAt: 2_000 })
+        const updated = db.worktrees.update("wt-a", { status: "cleaned", cleanedAt: 2_000, error: "old", at: 2_000 })
+        expect(updated).toMatchObject({ status: "cleaned", cleanedAt: 2_000, error: "old" })
+        const cleared = db.worktrees.update("wt-a", { error: "", at: 2_001 })
+        expect(cleared?.error).toBeUndefined()
       } finally {
         db.close()
+      }
+    })
+  })
+
+  test("corrupt worktree rows fail closed instead of escalating to all-path ownership", async () => {
+    await withTemp(async (root) => {
+      const path = harnessDbPath(root)
+      const db = openHarnessDbAt(root)
+      try {
+        const claimed = db.worktrees.claim({
+          id: "wt-corrupt",
+          projectDirectory: "/project",
+          taskId: "task-x",
+          taskCode: "X",
+          role: "worker",
+          mode: "branch-write",
+          path: "/managed/x",
+          branch: "workloop/X",
+          baseCommit: "a".repeat(40),
+          ownership: ["src/**"],
+          status: "active",
+          resourceNamespace: "p/X",
+          at: 1_000,
+        })
+        expect(claimed.ok).toBe(true)
+      } finally {
+        db.close()
+      }
+      const raw = new DatabaseSync(path)
+      raw.prepare("UPDATE harness_worktree SET ownership_json = ?, mode = ? WHERE id = ?").run(
+        "not-json",
+        "write-anything",
+        "wt-corrupt",
+      )
+      raw.close()
+      const reopened = openHarnessDbAt(root)
+      try {
+        const record = reopened.worktrees.get("wt-corrupt")
+        expect(record).toMatchObject({ status: "failed", ownership: [], mode: "readonly-detached" })
+        expect(record?.error).toContain("corrupt harness_worktree")
+        expect(reopened.worktrees.list({ projectDirectory: "/project", activeOnly: true })).toEqual([])
+      } finally {
+        reopened.close()
       }
     })
   })
@@ -426,17 +567,136 @@ describe("git worktree lifecycle", () => {
       expect(merged.mergeCommit).toBeDefined()
       expect(await readFile(join(repo, "src", "feature.ts"), "utf8")).toContain("feature = 1")
 
+      // 合并成功落主树后才崩溃（DB 仍为 merging）：清理应识别已合并，不重复生成 preservedRef。
       const cleaned = cleanupTaskWorktree({
         dataDirectory: data,
         repoRoot: repo,
         projectDirectory: repo,
-        record: { ...record, status: "merged" },
-        preserve: false,
+        record: { ...record, status: "merging" },
+        preserve: true,
       })
       expect(cleaned.removed).toBe(true)
+      expect(cleaned.mergedAlready).toBe(true)
+      expect(cleaned.preservedRef).toBeUndefined()
       expect(existsSync(worktreePath)).toBe(false)
       expect(isRegisteredWorktree(repo, worktreePath)).toBe(false)
       expect(registeredWorktrees(repo).some((item) => item.branch === branch)).toBe(false)
+    })
+  })
+
+  test("cleanup converges when managed worktree path/branch already absent", async () => {
+    await withTemp(async (root) => {
+      const repo = await makeRepo(root)
+      const data = join(root, "data")
+      const record = recordFor({
+        id: "wt-missing",
+        projectDirectory: repo,
+        path: taskWorktreePath({
+          dataDirectory: data,
+          projectDirectory: repo,
+          taskCode: "GONE",
+          taskId: "dddddddd-uuid",
+        }),
+        branch: taskBranchName("GONE", "dddddddd-uuid"),
+        baseCommit: "a".repeat(40),
+        ownership: ["src/**"],
+      })
+      const cleaned = cleanupTaskWorktree({
+        dataDirectory: data,
+        repoRoot: repo,
+        projectDirectory: repo,
+        record,
+        preserve: true,
+      })
+      expect(cleaned.removed).toBe(true)
+      expect(cleaned.error).toBeUndefined()
+    })
+  })
+
+  test("preserve retry reuses existing preserved ref/patch for the same head", async () => {
+    await withTemp(async (root) => {
+      const repo = await makeRepo(root)
+      const data = join(root, "data")
+      const info = detectGitRepo(repo)!
+      const worktreePath = taskWorktreePath({
+        dataDirectory: data,
+        projectDirectory: repo,
+        taskCode: "RETRY",
+        taskId: "eeeeeeee-uuid",
+      })
+      const branch = taskBranchName("RETRY", "eeeeeeee-uuid")
+      expect(
+        createGitWorktree({ repoRoot: repo, path: worktreePath, baseCommit: info.head, mode: "branch-write", branch }),
+      ).toEqual({ ok: true })
+      await mkdir(join(worktreePath, "src"), { recursive: true })
+      await writeFile(join(worktreePath, "src", "retry.ts"), "export const retry = 1\n", "utf8")
+      const record = recordFor({
+        id: "wt-retry",
+        taskCode: "RETRY",
+        projectDirectory: repo,
+        path: worktreePath,
+        branch,
+        baseCommit: info.head,
+        ownership: ["src/**"],
+      })
+      const first = preserveWorktreeChanges({
+        dataDirectory: data,
+        repoRoot: repo,
+        projectDirectory: repo,
+        record,
+        now: 1_700_000_000_010,
+      })
+      expect(first.preservedRef).toBeString()
+      expect(first.preservedPatch).toBeString()
+      expect(existsSync(first.preservedPatch!)).toBe(true)
+      const recordWithPreserved: WorktreeRecord = {
+        ...record,
+        preservedRef: first.preservedRef!,
+        preservedPatch: first.preservedPatch!,
+      }
+      const second = preserveWorktreeChanges({
+        dataDirectory: data,
+        repoRoot: repo,
+        projectDirectory: repo,
+        record: recordWithPreserved,
+        now: 1_700_000_000_020,
+      })
+      expect(second.preservedRef).toBe(first.preservedRef)
+      expect(second.preservedPatch).toBe(first.preservedPatch)
+      const cleaned = cleanupTaskWorktree({
+        dataDirectory: data,
+        repoRoot: repo,
+        projectDirectory: repo,
+        record: recordWithPreserved,
+        preserve: true,
+        now: 1_700_000_000_030,
+      })
+      expect(cleaned.removed).toBe(true)
+      expect(cleaned.preservedRef).toBe(first.preservedRef)
+      expect(cleaned.preservedPatch).toBe(first.preservedPatch)
+      expect(existsSync(worktreePath)).toBe(false)
+    })
+  })
+
+  test("script worktree inside repo does not pollute main dirty ownership check", async () => {
+    await withTemp(async (root) => {
+      const repo = await makeRepo(root)
+      const script = join(import.meta.dir, "..", "assets", "default", "team", "scripts", "review-worktree.sh")
+      const create = spawnSync(
+        "bash",
+        [script, "create", "docs/reviews/evidence/round-1", "reviewer-critic", "HEAD"],
+        { cwd: repo, encoding: "utf8" },
+      )
+      expect(create.status).toBe(0)
+      const dirty = mainTreeDirtyPaths(repo)
+      expect(dirty.ok).toBe(true)
+      expect(dirty.paths.some((item) => item.startsWith("docs/reviews/evidence/round-1/worktrees"))).toBe(false)
+      const remove = spawnSync(
+        "bash",
+        [script, "remove", "docs/reviews/evidence/round-1", "reviewer-critic"],
+        { cwd: repo, encoding: "utf8" },
+      )
+      expect(remove.status).toBe(0)
     })
   })
 
@@ -723,6 +983,21 @@ describe("git worktree lifecycle", () => {
       expect(existsSync(target)).toBe(true)
       expect(readFileSync(target, "utf8")).toContain("T-PROJ")
       expect(readFileSync(target, "utf8")).toContain("harness_worktree")
+      const tricky = renderWorktreeProjection({
+        template: template!,
+        projectDirectory: "/project",
+        generatedAt: 1_700_000_000_000,
+        records: [recordFor({ taskCode: "A|B\n| FAKE | x", ownership: ["src/**"], path: "/p" })],
+      })
+      expect(tricky).toContain("A\\|B")
+      expect(tricky).not.toMatch(/^\| FAKE \|/m)
+      const singlePass = renderWorktreeProjection({
+        template: "P={{project}}\n{{rows}}",
+        projectDirectory: "{{rows}}",
+        generatedAt: 1_700_000_000_000,
+        records: [],
+      })
+      expect(singlePass.startsWith("P={{rows}}\n")).toBe(true)
     })
   })
 })

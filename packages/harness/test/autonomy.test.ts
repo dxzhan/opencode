@@ -134,6 +134,36 @@ describe("native autonomy anchor parsing", () => {
     expect(() => parseAutonomyConfig(configSource({ status: '"running"' }))).toThrow(/status 只能是/)
   })
 
+  test("preserves shared TOML scalar edge cases and E_AUTONOMY_CONFIG errors", () => {
+    const escaped = parseAutonomyConfig(configSource({ check_command: '"a\\nb\\"c\\\\d"' }))
+    expect(escaped.checkCommand).toBe('a\nb"c\\d')
+
+    // 自主锚点允许空数组项/尾逗号，接受内联表的开关保持关闭。
+    expect(parseAutonomyConfig(configSource({ focus_cycle: '["correctness", "performance",]' })).focusCycle).toEqual([
+      "correctness",
+      "performance",
+    ])
+    expect(parseAutonomyConfig(configSource({ focus_cycle: '["correctness",,]' })).focusCycle).toEqual([
+      "correctness",
+    ])
+    expect(
+      parseAutonomyConfig(configSource({ self_improve: "false", focus_cycle: "[]" })).focusCycle,
+    ).toEqual([])
+
+    expect(() => parseAutonomyConfig(configSource({ check_command: "unquoted" }))).toThrow(
+      /E_AUTONOMY_CONFIG: L\d+: 字符串必须用双引号/,
+    )
+    expect(() => parseAutonomyConfig(configSource({ check_command: '{ action = "retry" }' }))).toThrow(
+      /E_AUTONOMY_CONFIG: L\d+: 字符串必须用双引号/,
+    )
+    expect(() => parseAutonomyConfig(configSource({ focus_cycle: '["correctness"' }))).toThrow(
+      /E_AUTONOMY_CONFIG: L\d+: 需要字符串数组/,
+    )
+    expect(() => parseAutonomyConfig(configSource({ focus_cycle: '["correctness]' }))).toThrow(
+      /E_AUTONOMY_CONFIG: L\d+: 字符串未闭合/,
+    )
+  })
+
   test("prefers the global project memory anchor and falls back to legacy project .ai read-only", async () => {
     await withProject(async ({ project, data }) => {
       const legacyPath = join(project, ".ai", "loop-project.toml")

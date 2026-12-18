@@ -1,4 +1,5 @@
 import { CodedError } from "./errors.js"
+import { parseTomlScalar } from "./toml-subset.js"
 
 export const PIPELINE_SCHEMA_VERSION = 1
 
@@ -7,6 +8,11 @@ const STAGE_KEYS = new Set([
   "order_no", "timeout_ms", "silence_timeout_ms", "cmd", "assert",
   "n_min", "max_attempts", "backoff_s", "project_specific", "fallback_plan_json",
 ])
+const PIPELINE_TOML_OPTIONS = {
+  errorCode: "E_CONFIG_TYPE",
+  syntaxErrorCode: "E_CONFIG_SYNTAX",
+  inlineTables: true,
+} as const
 
 export interface StageConfig {
   code: string
@@ -26,95 +32,6 @@ export interface PipelineConfig {
   schema_version: number
   project_coupled_patterns: string[]
   stages: StageConfig[]
-}
-
-function unquote(text: string, line: number): string {
-  if (text.length < 2 || !text.startsWith('"') || !text.endsWith('"')) {
-    throw new CodedError("E_CONFIG_TYPE", `L${line}: 字符串必须用双引号`, 2)
-  }
-  return text
-    .slice(1, -1)
-    .replace(/\\n/g, "\n")
-    .replace(/\\"/g, '"')
-    .replace(/\\\\/g, "\\")
-}
-
-function parseArray(text: string, line: number): string[] {
-  const t = text.trim()
-  if (!t.startsWith("[") || !t.endsWith("]")) {
-    throw new CodedError("E_CONFIG_TYPE", `L${line}: 需要字符串数组`, 2)
-  }
-  const body = t.slice(1, -1).trim()
-  if (body === "") return []
-  const out: string[] = []
-  let cur = ""
-  let quoted = false
-  let escaped = false
-  for (const ch of body) {
-    if (escaped) {
-      cur += ch
-      escaped = false
-      continue
-    }
-    if (ch === "\\" && quoted) {
-      cur += ch
-      escaped = true
-      continue
-    }
-    if (ch === '"') {
-      quoted = !quoted
-      cur += ch
-      continue
-    }
-    if (ch === "," && !quoted) {
-      out.push(unquote(cur.trim(), line))
-      cur = ""
-      continue
-    }
-    cur += ch
-  }
-  if (quoted) throw new CodedError("E_CONFIG_TYPE", `L${line}: 字符串未闭合`, 2)
-  out.push(unquote(cur.trim(), line))
-  return out
-}
-
-function splitTopLevel(body: string): string[] {
-  const out: string[] = []
-  let cur = ""
-  let quoted = false
-  let escaped = false
-  let depth = 0
-  for (const ch of body) {
-    if (escaped) { cur += ch; escaped = false; continue }
-    if (ch === "\\" && quoted) { cur += ch; escaped = true; continue }
-    if (ch === '"') { quoted = !quoted; cur += ch; continue }
-    if (!quoted && (ch === "{" || ch === "[")) depth++
-    if (!quoted && (ch === "}" || ch === "]")) depth--
-    if (ch === "," && !quoted && depth === 0) { out.push(cur.trim()); cur = ""; continue }
-    cur += ch
-  }
-  if (cur.trim() !== "") out.push(cur.trim())
-  return out
-}
-
-function parseScalar(text: string, line: number): number | string | string[] | boolean | Record<string, unknown> {
-  const t = text.trim()
-  if (t.startsWith("{") && t.endsWith("}")) {
-    const obj: Record<string, unknown> = {}
-    for (const part of splitTopLevel(t.slice(1, -1))) {
-      const eq = part.search(/[:=]/)
-      if (eq < 0) throw new CodedError("E_CONFIG_SYNTAX", `L${line}: 内联表缺 : 或 =`, 2)
-      const rawKey = part.slice(0, eq).trim()
-      const key = rawKey.startsWith('"') ? unquote(rawKey, line) : rawKey
-      obj[key] = parseScalar(part.slice(eq + 1), line)
-    }
-    return obj
-  }
-  if (t.startsWith("[")) return parseArray(t, line)
-  if (t === "true") return true
-  if (t === "false") return false
-  if (/^-?\d+$/.test(t)) return Number(t)
-  return unquote(t, line)
 }
 
 const STAGE_INTEGER_RULES: ReadonlyArray<{
@@ -200,7 +117,7 @@ export function parsePipeline(src: string): PipelineConfig {
     const eq = line.indexOf("=")
     if (eq < 0) throw new CodedError("E_CONFIG_SYNTAX", `L${lineNo}: 缺 =`, 2)
     const key = line.slice(0, eq).trim()
-    const value = parseScalar(line.slice(eq + 1), lineNo)
+    const value = parseTomlScalar(line.slice(eq + 1), lineNo, PIPELINE_TOML_OPTIONS)
 
     if (current) {
       if (!STAGE_KEYS.has(key)) {

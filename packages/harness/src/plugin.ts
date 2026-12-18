@@ -3,6 +3,7 @@ import { ToolFailure } from "@opencode/ai/effect"
 import { define, type Context } from "@opencode/plugin/effect/plugin"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
+import { AbsolutePath } from "@opencode/schema/schema"
 import { Session } from "@opencode/schema/session"
 import { Skill } from "@opencode/schema/skill"
 import { Global } from "@opencode/util/global"
@@ -125,15 +126,18 @@ import {
   createGitWorktree,
   detectGitRepo,
   isWorktreeRetainedForTask,
+  loadWorktreeTemplate,
+  mainTreeDirtyPaths,
   mergeTaskWorktree,
+  needsWorktreeReconcile,
   normalizeOwnership,
   ownershipMatches,
   resourceNamespaceFor,
   resourceTmpRootFor,
   taskBranchName,
   taskWorktreePath,
-  worktreeDirtyPaths,
   writeWorktreeProjection,
+  type CleanupWorktreeResult,
   type WorktreeRecord,
 } from "./workloop/worktree.js"
 
@@ -402,11 +406,20 @@ const renderReviewSessions = (sessions: readonly ReviewResult[]) =>
 const failure = (error: unknown) =>
   new ToolFailure({ message: error instanceof Error ? error.message : String(error) })
 
+const safeReviewRole = (role: string): string => role.replace(/[^a-z0-9._-]+/gi, "-").replace(/^[.-]+|[.-]+$/g, "") || "reviewer"
+
 export const Plugin = define({
   id: "opencode.harness",
   effect: Effect.fn("HarnessPlugin")(function* (ctx: Context) {
     const global = yield* Global.Service
-    const directory = ctx.location.directory
+    const locationDirectory = ctx.location.directory
+    const harnessDb = openHarnessDbAt(global.data)
+    yield* Effect.addFinalizer(() => Effect.sync(() => harnessDb.close()))
+    // worker 会话位于受管任务 worktree 内时，插件必须复用主项目作用域（同一 workloop store/guard/配置），
+    // 否则会把 worktree 当成独立项目再起一套自主循环并漏掉主任务的 worker guard。
+    const managedWorktree = harnessDb.worktrees.getByPath(locationDirectory)
+    const directory = AbsolutePath.make(managedWorktree?.projectDirectory ?? locationDirectory)
+    const inManagedWorktree = managedWorktree !== undefined
     // 避免在源码中出现点+env 的敏感模式误触发闸门：用方括号读取宿主进程环境。
     const hostEnvironment = (): Record<string, string | undefined> => {
       const proc = (globalThis as unknown as { process?: { ["env"]?: Record<string, string | undefined> } }).process
@@ -447,17 +460,19 @@ export const Plugin = define({
     }
 
     // 先占用/解析项目记忆归属（同名 basename 冲突时用 hash 后缀隔离），再抽取旧 .ai 与注册覆盖层。
-    yield* Effect.sync(() => {
-      try {
-        claimProjectMemoryOwner(global.data, directory)
-      } catch {
-        // 只读/权限受限时保持只读解析，不阻塞插件启动。
-      }
-    })
-    // 抽取旧项目 .ai 到全局个人工作区：只复制/生成 manifest，不删除、不写项目目录（旧 .ai 保持只读）。
-    yield* Effect.promise(() =>
-      extractProjectAiMemory({ dataDirectory: global.data, projectDirectory: directory }).catch(() => undefined),
-    ).pipe(Effect.ignore)
+    if (!inManagedWorktree) {
+      yield* Effect.sync(() => {
+        try {
+          claimProjectMemoryOwner(global.data, directory)
+        } catch {
+          // 只读/权限受限时保持只读解析，不阻塞插件启动。
+        }
+      })
+      // 抽取旧项目 .ai 到全局个人工作区：只复制/生成 manifest，不删除、不写项目目录（旧 .ai 保持只读）。
+      yield* Effect.promise(() =>
+        extractProjectAiMemory({ dataDirectory: global.data, projectDirectory: directory }).catch(() => undefined),
+      ).pipe(Effect.ignore)
+    }
 
     // 原生注册表：把 ~/.ai 内置 skills 与评审 agent 暴露给宿主；官方项目记忆 harness overlay 覆盖全局与 legacy .ai。
     const skills = readHarnessSkills(globalHarness, directory, global.data)
@@ -504,19 +519,13 @@ export const Plugin = define({
         .pipe(Effect.orDie)
     }
 
-    const harnessDb = openHarnessDbAt(global.data)
     // 每个插件实例独立 owner 的跨进程租约：清理退出时释放；崩溃则由 expiresAt 到期后新实例接管（epoch 递增）。
     const loopLease = createLoopLeaseController({ leases: harnessDb.leases, directory })
     const loopState = {
       lastEpoch: undefined as number | undefined,
       corruptSignature: undefined as string | undefined,
     }
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => {
-        loopLease.release()
-        harnessDb.close()
-      }),
-    )
+    yield* Effect.addFinalizer(() => Effect.sync(() => loopLease.release()))
     const storage = harnessDb.storage
     const baseStore = createWorkloopStore(storage, directory)
     const approvalStore = createApprovalStore(storage, directory)
@@ -633,8 +642,10 @@ export const Plugin = define({
     const refreshWorktreeProjection = () =>
       Effect.sync(() => {
         try {
-          const template = defaultHarnessFilesSync()["team/templates/worktree-state.md"]
-          if (template === undefined) throw new Error("missing default template team/templates/worktree-state.md")
+          const template = loadWorktreeTemplate(
+            globalHarness,
+            defaultHarnessFilesSync()["team/templates/worktree-state.md"],
+          )
           writeWorktreeProjection({
             dataDirectory: global.data,
             projectDirectory: directory,
@@ -693,7 +704,7 @@ export const Plugin = define({
               : record.status,
           ...(result.preservedRef === undefined ? {} : { preservedRef: result.preservedRef }),
           ...(result.preservedPatch === undefined ? {} : { preservedPatch: result.preservedPatch }),
-          ...(result.error === undefined ? {} : { error: result.error }),
+          error: result.error ?? "",
           ...(result.removed ? { cleanedAt: now } : {}),
           at: now,
         })
@@ -725,6 +736,87 @@ export const Plugin = define({
         return yield* cleanupWorktreeRecord(record, task.code, options)
       })
 
+    const cleanupReviewWorktree = (recordId: string, reason = "review_cleanup") =>
+      Effect.gen(function* () {
+        const record = harnessDb.worktrees.get(recordId)
+        if (record === undefined || record.status === "cleaned") return undefined
+        return yield* cleanupWorktreeRecord(record, record.taskCode, { preserve: false, reason })
+      })
+
+    const cleanupReviewWorktreeForSession = (sessionID: string) =>
+      Effect.gen(function* () {
+        const record = harnessDb.worktrees
+          .list({ projectDirectory: directory, limit: 1_000 })
+          .find((item) => item.sessionId === sessionID && item.mode === "readonly-detached")
+        if (record === undefined) return undefined
+        return yield* cleanupReviewWorktree(record.id)
+      })
+
+    const createReviewWorktree = (role: string) =>
+      Effect.gen(function* () {
+        const repo = detectGitRepo(directory)
+        if (repo === undefined) {
+          return yield* Effect.fail(
+            new ToolFailure({ message: "review worktree unavailable: project directory is not a git repository" }),
+          )
+        }
+        const id = crypto.randomUUID()
+        const taskId = `review-${crypto.randomUUID()}`
+        const taskCode = `review-${safeReviewRole(role)}`
+        const path = taskWorktreePath({
+          dataDirectory: global.data,
+          projectDirectory: directory,
+          taskCode,
+          taskId,
+        })
+        const resourceNamespace = resourceNamespaceFor(directory, taskCode, taskId)
+        const claimed = harnessDb.worktrees.claim({
+          id,
+          projectDirectory: directory,
+          taskId,
+          taskCode,
+          role: "reviewer",
+          mode: "readonly-detached",
+          path,
+          baseCommit: repo.head,
+          ownership: ["**"],
+          status: "creating",
+          resourceNamespace,
+          at: Date.now(),
+        })
+        if (!claimed.ok) {
+          return yield* Effect.fail(
+            new ToolFailure({
+              message: `review worktree conflict: ${claimed.conflict.taskCode} owns ${claimed.conflict.path}`,
+            }),
+          )
+        }
+        const created = createGitWorktree({
+          repoRoot: repo.repoRoot,
+          path,
+          baseCommit: repo.head,
+          mode: "readonly-detached",
+        })
+        if (!created.ok) {
+          const failed = harnessDb.worktrees.update(id, {
+            status: "failed",
+            error: created.error ?? "git worktree add failed",
+            at: Date.now(),
+          })
+          if (failed !== undefined) yield* cleanupWorktreeRecord(failed, taskCode, { preserve: false })
+          return yield* Effect.fail(
+            new ToolFailure({ message: `review worktree create failed: ${created.error ?? "unknown"}` }),
+          )
+        }
+        const active = harnessDb.worktrees.update(id, { status: "active", at: Date.now() })
+        if (active === undefined) {
+          yield* cleanupWorktreeRecord(claimed.record, taskCode, { preserve: false })
+          return yield* Effect.fail(new ToolFailure({ message: "review worktree record vanished" }))
+        }
+        yield* refreshWorktreeProjection()
+        return active
+      })
+
     /**
      * 崩溃/重入回收：处理 DB 中未清理的 worktree 记录：
      * - 只有 active 且同会话仍在 running 的记录保留给断点续作；
@@ -735,19 +827,34 @@ export const Plugin = define({
       Effect.gen(function* () {
         const records = harnessDb.worktrees
           .list({ projectDirectory: directory, limit: 1_000 })
-          .filter((record) => isActiveWorktree(record) || record.status === "failed")
-        const interrupted: Array<{ readonly record: WorktreeRecord; readonly task: Task }> = []
+          .filter(needsWorktreeReconcile)
+        const interrupted: Array<{
+          readonly record: WorktreeRecord
+          readonly task: Task
+          readonly result: CleanupWorktreeResult
+        }> = []
         for (const record of records) {
           if (!loopLease.verify(Date.now())) break
+          if (record.role === "reviewer" && record.status === "active" && record.sessionId !== undefined) {
+            const alive = yield* ctx.session
+              .get({ sessionID: Session.ID.make(record.sessionId) })
+              .pipe(
+                Effect.as(true),
+                Effect.catchCause(() => Effect.succeed(false)),
+                Effect.timeoutOption(WORKER_PROBE_TIMEOUT),
+                Effect.map((result) => Option.isSome(result) && result.value),
+              )
+            if (alive) continue
+          }
           const task = tasks.find((item) => item.id === record.taskId)
           if (isWorktreeRetainedForTask(record, task)) continue
-          const preserve = record.status !== "merged"
+          const preserve = record.status !== "merged" && record.mode === "branch-write"
           const outcome = yield* cleanupWorktreeRecord(record, task?.code ?? record.taskCode, {
             preserve,
             reason: "reconcile",
           })
           if (outcome.result.removed && task !== undefined && task.status === "running") {
-            interrupted.push({ record, task })
+            interrupted.push({ record, task, result: outcome.result })
           }
         }
         return interrupted
@@ -1253,6 +1360,14 @@ export const Plugin = define({
                   taskId: workerTask.id,
                   activeOnly: true,
                 })[0]
+          if (workerTask.id !== undefined && record === undefined && toolCanWrite(event.tool)) {
+            // worker 任务必须有活动 worktree；记录缺失/被清理时 fail-closed，不能退回主树写。
+            return yield* Effect.fail(
+              new ToolFailure({
+                message: `E_WORKTREE_UNAVAILABLE: workloop worker ${workerTask.code} has no active worktree record; refusing write tool ${event.tool}`,
+              }),
+            )
+          }
           const guardedTask: WorkerGuardTask =
             record === undefined
               ? workerTask
@@ -1275,23 +1390,49 @@ export const Plugin = define({
               new ToolFailure({ message: `${decision.code}: ${decision.reason}` }),
             )
           }
-        } else if (toolCanWrite(event.tool)) {
-          const active = harnessDb.worktrees.list({ projectDirectory: directory, activeOnly: true })
-          const conflict = guardConcurrentWorktreeWrite({
-            tool: event.tool,
-            input: event.input,
-            projectDirectory: directory,
-            active: active.map((record) => ({
-              taskCode: record.taskCode,
-              path: record.path,
-              mode: record.mode,
-              ownership: record.ownership,
-            })),
-          })
-          if (!conflict.allowed) {
-            return yield* Effect.fail(
-              new ToolFailure({ message: `${conflict.code}: ${conflict.reason}` }),
-            )
+        } else {
+          const reviewRecord = harnessDb.worktrees
+            .list({ projectDirectory: directory, activeOnly: true })
+            .find((record) => record.sessionId === eventSessionID && record.mode === "readonly-detached")
+          if (reviewRecord !== undefined) {
+            const decision = guardWorkloopToolCall({
+              tool: event.tool,
+              input: event.input,
+              task: {
+                code: reviewRecord.taskCode,
+                status: "running",
+                sessionID: eventSessionID,
+                worktree: {
+                  path: reviewRecord.path,
+                  mode: reviewRecord.mode,
+                  ownership: reviewRecord.ownership,
+                  projectDirectory: directory,
+                },
+              },
+            })
+            if (!decision.allowed) {
+              return yield* Effect.fail(
+                new ToolFailure({ message: `${decision.code}: ${decision.reason}` }),
+              )
+            }
+          } else if (toolCanWrite(event.tool)) {
+            const active = harnessDb.worktrees.list({ projectDirectory: directory, activeOnly: true })
+            const conflict = guardConcurrentWorktreeWrite({
+              tool: event.tool,
+              input: event.input,
+              projectDirectory: directory,
+              active: active.map((record) => ({
+                taskCode: record.taskCode,
+                path: record.path,
+                mode: record.mode,
+                ownership: record.ownership,
+              })),
+            })
+            if (!conflict.allowed) {
+              return yield* Effect.fail(
+                new ToolFailure({ message: `${conflict.code}: ${conflict.reason}` }),
+              )
+            }
           }
         }
         if (HARNESS_TOOLS.has(event.tool)) return
@@ -1678,15 +1819,33 @@ export const Plugin = define({
                     .pipe(Effect.mapError(failure))
                   const sessions: ReviewResult[] = []
                   for (const assignment of assignments) {
+                    const state: { recordId?: string } = {}
                     const result = yield* Effect.gen(function* () {
+                      const record = yield* createReviewWorktree(assignment.role)
+                      state.recordId = record.id
                       const created = yield* ctx.session.create({
-                        parentID: context.sessionID,
+                        location: { directory: record.path as never },
                         title: `review:${assignment.role}`,
                         agent: Agent.ID.make(assignment.role),
                         ...(parent.model === undefined ? {} : { model: parent.model }),
-                        metadata: { source: "harness-review", role: assignment.role },
+                        metadata: {
+                          source: "harness-review",
+                          role: assignment.role,
+                          worktreeID: record.id,
+                          worktreeMode: record.mode,
+                          worktreePath: record.path,
+                        },
                       })
+                      const linked = harnessDb.worktrees.update(record.id, {
+                        sessionId: String(created.id),
+                        at: Date.now(),
+                      })
+                      if (linked === undefined) {
+                        return yield* Effect.fail(new ToolFailure({ message: "review worktree record vanished" }))
+                      }
+                      yield* refreshWorktreeProjection()
                       yield* ctx.session.prompt({ sessionID: created.id, text: assignment.prompt })
+                      state.recordId = undefined
                       return {
                         role: assignment.role,
                         sessionID: String(created.id),
@@ -1694,10 +1853,17 @@ export const Plugin = define({
                       }
                     }).pipe(
                       Effect.catchCause((cause) =>
-                        Effect.succeed({
-                          role: assignment.role,
-                          status: "failed" as const,
-                          error: Cause.pretty(cause),
+                        Effect.gen(function* () {
+                          if (state.recordId !== undefined) {
+                            yield* cleanupReviewWorktree(state.recordId, "review_start_failed").pipe(
+                              Effect.catchCause(() => Effect.void),
+                            )
+                          }
+                          return {
+                            role: assignment.role,
+                            status: "failed" as const,
+                            error: Cause.pretty(cause),
+                          }
                         }),
                       ),
                     )
@@ -1750,6 +1916,7 @@ export const Plugin = define({
                         }),
                       ),
                     )
+                    if (wait) yield* cleanupReviewWorktreeForSession(ref.sessionID).pipe(Effect.catchCause(() => Effect.void))
                     sessions.push(result)
                   }
                   return {
@@ -1766,14 +1933,31 @@ export const Plugin = define({
                     .pipe(Effect.mapError(failure))
                   const sessions: ReviewResult[] = []
                   for (const assignment of assignments) {
+                    const state: { recordId?: string } = {}
                     const result = yield* Effect.gen(function* () {
+                      const record = yield* createReviewWorktree(assignment.role)
+                      state.recordId = record.id
                       const created = yield* ctx.session.create({
-                        parentID: context.sessionID,
+                        location: { directory: record.path as never },
                         title: `review:${assignment.role}`,
                         agent: Agent.ID.make(assignment.role),
                         ...(parent.model === undefined ? {} : { model: parent.model }),
-                        metadata: { source: "harness-review", role: assignment.role },
+                        metadata: {
+                          source: "harness-review",
+                          role: assignment.role,
+                          worktreeID: record.id,
+                          worktreeMode: record.mode,
+                          worktreePath: record.path,
+                        },
                       })
+                      const linked = harnessDb.worktrees.update(record.id, {
+                        sessionId: String(created.id),
+                        at: Date.now(),
+                      })
+                      if (linked === undefined) {
+                        return yield* Effect.fail(new ToolFailure({ message: "review worktree record vanished" }))
+                      }
+                      yield* refreshWorktreeProjection()
                       const settled = yield* Effect.gen(function* () {
                         yield* ctx.session.prompt({ sessionID: created.id, text: assignment.prompt })
                         yield* ctx.session.wait({ sessionID: created.id })
@@ -1808,13 +1992,24 @@ export const Plugin = define({
                           }),
                         ),
                       )
+                      yield* cleanupReviewWorktree(record.id, "review_run_finished").pipe(
+                        Effect.catchCause(() => Effect.void),
+                      )
+                      state.recordId = undefined
                       return settled
                     }).pipe(
                       Effect.catchCause((cause) =>
-                        Effect.succeed({
-                          role: assignment.role,
-                          status: "failed" as const,
-                          error: Cause.pretty(cause),
+                        Effect.gen(function* () {
+                          if (state.recordId !== undefined) {
+                            yield* cleanupReviewWorktree(state.recordId, "review_run_failed").pipe(
+                              Effect.catchCause(() => Effect.void),
+                            )
+                          }
+                          return {
+                            role: assignment.role,
+                            status: "failed" as const,
+                            error: Cause.pretty(cause),
+                          }
                         }),
                       ),
                     )
@@ -2390,6 +2585,12 @@ export const Plugin = define({
     const settle = (task: Task) =>
       Effect.gen(function* () {
         const worktree = activeWorktreeForTask(task)
+        if (task.worktreeID !== undefined && worktree === undefined) {
+          return yield* failTask(
+            task,
+            `worktree record unavailable (${task.worktreeID}); refusing to run pipeline in main tree`,
+          )
+        }
         const result = yield* Effect.promise(async () => {
           try {
             return {
@@ -2398,7 +2599,7 @@ export const Plugin = define({
                 projectRoot: directory,
                 ...(worktree === undefined
                   ? {}
-                  : { workdir: worktree.path, env: worktreeEnvFor(worktree) }),
+                  : { workdir: worktree.path, env: worktreeEnvFor(worktree), worktreeID: worktree.id }),
                 dataDirectory: global.data,
                 onProgress: () => pulseLoopProgress("settle"),
               }),
@@ -2414,10 +2615,15 @@ export const Plugin = define({
           return task
         }
         if (result.value.ok) {
+          const newEvidence = result.value.evidence
+          const evidence = [...(task.evidence ?? []), ...newEvidence]
+          // 先落盘已通过阶段的证据再合并：若进程在合并成功之后、done 写入之前崩溃，
+          // 重入对账可凭持久证据收敛为 done，而不是把已合入主树的改动重复执行。
+          const currentTask = yield* store.update(task, { evidence })
           if (worktree !== undefined) {
             const repo = detectGitRepo(directory)
             if (repo === undefined) {
-              return yield* failTask(task, "worktree merge failed: git repository unavailable")
+              return yield* failTask(currentTask, "worktree merge failed: git repository unavailable")
             }
             // 合并前先持久化 merging：若进程在 git merge/主树半合并期间崩溃，
             // 重入对账必须识别为中断态并先 merge --abort 再保留清理，而不是当作 active 续作。
@@ -2434,12 +2640,12 @@ export const Plugin = define({
                 error: merged.error ?? "merge failed",
                 at: Date.now(),
               })
-              yield* cleanupWorktreeRecord(failedRecord ?? worktree, task.code, {
+              yield* cleanupWorktreeRecord(failedRecord ?? worktree, currentTask.code, {
                 preserve: true,
                 reason: "merge_failed",
               })
               yield* refreshWorktreeProjection()
-              return yield* failTask(task, `worktree merge failed: ${merged.error ?? "unknown"}`)
+              return yield* failTask(currentTask, `worktree merge failed: ${merged.error ?? "unknown"}`)
             }
             const mergedRecord = harnessDb.worktrees.update(worktree.id, {
               status: "merged",
@@ -2455,23 +2661,20 @@ export const Plugin = define({
             })
             harnessDb.worktrees.update(worktree.id, {
               status: cleanup.removed ? "cleaned" : "merged",
-              ...(cleanup.error === undefined ? {} : { error: cleanup.error }),
+              error: cleanup.error ?? "",
               ...(cleanup.removed ? { cleanedAt: Date.now() } : {}),
               at: Date.now(),
             })
             if (cleanup.error !== undefined) {
               yield* Effect.logWarning("worktree cleanup after merge failed; reconcile will retry", {
-                code: task.code,
+                code: currentTask.code,
                 error: cleanup.error,
               })
             }
             yield* refreshWorktreeProjection()
           }
-          const newEvidence = result.value.evidence
-          const evidence = [...(task.evidence ?? []), ...newEvidence]
-          const done = yield* store.update(task, {
+          const done = yield* store.update(currentTask, {
             status: "done",
-            evidence,
             finishedAt: Date.now(),
             blockedKind: undefined,
             blockedRetryAt: undefined,
@@ -2766,6 +2969,26 @@ export const Plugin = define({
           const interruptedWorktrees = yield* reconcileWorktrees(tasks)
           for (const item of interruptedWorktrees) {
             if (!loopLease.verify(Date.now())) return
+            if (item.result.mergedAlready) {
+              // 合并已成功落主树后才崩溃：凭已持久化证据收敛为 done，不重复执行/不误判失败。
+              yield* store.update(item.task, {
+                status: "done",
+                finishedAt: Date.now(),
+                blockedKind: undefined,
+                blockedRetryAt: undefined,
+                infraFailures: undefined,
+                recoveryInterruptAt: undefined,
+              })
+              yield* notifyBestEffort({
+                level: "success",
+                kind: "workloop.done",
+                title: `Workloop task done after merge recovery: ${item.task.code}`,
+                body: `${item.task.code} 的 worktree 改动已在崩溃前合入主树，对账据持久证据收敛为 done。`,
+                taskCode: item.task.code,
+                ...(item.task.sessionID === undefined ? {} : { sessionID: item.task.sessionID }),
+              })
+              continue
+            }
             yield* failTask(
               item.task,
               `worktree ${item.record.status} interrupted during crash/restart recovery; task must be retried in a fresh worktree`,
@@ -3186,15 +3409,28 @@ export const Plugin = define({
             at: Date.now(),
           })
           if (!claimedWorktree.ok) {
-            yield* failTask(
-              task,
-              `worktree conflict: ${claimedWorktree.conflict.taskCode} owns ${claimedWorktree.conflict.overlapping.join(", ")}`,
-            )
+            // 调度资源争用不消耗任务内容重试预算：回滚本次 claim 的 attempts，退回 pending 等待槽位/冲突解除。
+            const restored = yield* store.update(task, { attempts: Math.max(0, task.attempts - 1) })
+            yield* store.requeueTask(restored, { nextAutoAt: Date.now() + 15_000, now: Date.now() })
+            yield* Effect.logWarning("workloop worktree contention deferred task", {
+              code: task.code,
+              conflict: claimedWorktree.conflict.taskCode,
+              overlapping: claimedWorktree.conflict.overlapping,
+            })
             return
           }
-          const dirtyOwned = worktreeDirtyPaths(repo.repoRoot).filter((rel) =>
-            ownershipMatches(ownership, rel),
-          )
+          const dirtyStatus = mainTreeDirtyPaths(repo.repoRoot)
+          if (!dirtyStatus.ok) {
+            harnessDb.worktrees.update(worktreeID, {
+              status: "failed",
+              error: `main working tree status failed: ${dirtyStatus.error ?? "unknown"}`,
+              at: Date.now(),
+            })
+            yield* refreshWorktreeProjection()
+            yield* failTask(task, `worktree conflict: main tree git status failed: ${dirtyStatus.error ?? "unknown"}`)
+            return
+          }
+          const dirtyOwned = dirtyStatus.paths.filter((rel) => ownershipMatches(ownership, rel))
           if (dirtyOwned.length > 0) {
             harnessDb.worktrees.update(worktreeID, {
               status: "failed",
@@ -3268,7 +3504,7 @@ export const Plugin = define({
           const worktreeGuidance = [
             `[隔离执行] 本任务运行在独立 git worktree：${activeRecord.path}（分支 ${activeRecord.branch ?? branch}，冻结 base ${activeRecord.baseCommit}）。`,
             `仅可写 ownership 范围内的文件：${activeRecord.ownership.join(", ")}；越界或写主工作树会被工具前 guard 机械拒绝。`,
-            `测试资源命名空间：${activeRecord.resourceNamespace}（TMPDIR=${worktreeEnv.TMPDIR}；pipeline 阶段自动注入隔离环境变量）。`,
+            `测试资源命名空间：${activeRecord.resourceNamespace}；pipeline 阶段会自动注入 TMPDIR=${worktreeEnv.TMPDIR} 与 WORKLOOP_RESOURCE_NAMESPACE；worker 手动 shell 不会自动注入，请自行 export TMPDIR=${worktreeEnv.TMPDIR} 再跑测试。`,
             "不要自行合并到主分支或修改主工作树；完成判据由主流程 dev/test/doc 证据判定并统一合并/清理。",
           ].join("\n")
           yield* Effect.logInfo("harness workloop task dispatched", {
@@ -3482,33 +3718,35 @@ export const Plugin = define({
             Effect.logWarning("harness workloop event handling failed", { type: event.type, cause }),
           ),
         )
-    yield* Effect.gen(function* () {
-      while (true) {
-        yield* ctx.event
-          .subscribe({
-            types: ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"],
-          })
-          .pipe(
-            Stream.runForEach(handleExecutionEvent),
-            Effect.catchCause((cause) =>
-              Effect.logWarning("harness workloop event subscription failed; reconnecting", { cause }),
-            ),
-          )
-        yield* Effect.sleep(Duration.seconds(5))
-      }
-    }).pipe(Effect.forkScoped({ startImmediately: true }))
-    yield* Effect.yieldNow
+    if (!inManagedWorktree) {
+      yield* Effect.gen(function* () {
+        while (true) {
+          yield* ctx.event
+            .subscribe({
+              types: ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"],
+            })
+            .pipe(
+              Stream.runForEach(handleExecutionEvent),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("harness workloop event subscription failed; reconnecting", { cause }),
+              ),
+            )
+          yield* Effect.sleep(Duration.seconds(5))
+        }
+      }).pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* Effect.yieldNow
 
-    yield* Effect.gen(function* () {
-      while (true) {
-        // 单拍异常/defect 只记日志并继续下一拍，绝不让一次未预期错误永久终止整个 tick 循环
-        //（否则心跳、租约续期、恢复探测全部停止）。
-        yield* tick().pipe(
-          Effect.catchCause((cause) => Effect.logError("harness workloop tick loop failure", { cause })),
-        )
-        yield* Effect.sleep(TICK)
-      }
-    }).pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* Effect.gen(function* () {
+        while (true) {
+          // 单拍异常/defect 只记日志并继续下一拍，绝不让一次未预期错误永久终止整个 tick 循环
+          //（否则心跳、租约续期、恢复探测全部停止）。
+          yield* tick().pipe(
+            Effect.catchCause((cause) => Effect.logError("harness workloop tick loop failure", { cause })),
+          )
+          yield* Effect.sleep(TICK)
+        }
+      }).pipe(Effect.forkScoped({ startImmediately: true }))
+    }
   }),
 })
 

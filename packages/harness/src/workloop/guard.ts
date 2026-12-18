@@ -16,6 +16,8 @@
  *   `autonomy reset` 属人类/主会话控制动作，避免 worker 解除 SAFE/暂停或绕过人工重排。
  * - 待完善点：接入任务级 allowed_paths / human_stop 结构化校验后，可把 guard 扩展为完整范围门禁。
  */
+import { normalizeRelPath, ownershipMatches, relativeInsideRoot } from "./worktree.js"
+
 export interface WorkerWorktreeScope {
   readonly path: string
   readonly mode: "branch-write" | "readonly-detached"
@@ -85,99 +87,12 @@ const PATH_KEYS = [
   "movePath",
 ] as const
 
-/** 归一化路径：统一斜杠、去掉空白/点段，避免 `./`、`..`、反斜杠等绕过 basename 检查。 */
+/**
+ * 归一化路径：复用 worktree 的路径归一化，避免 guard 与 ownership/合并校验产生两套规则。
+ * 受保护配置检测保持跨平台反斜杠归一化（fail-closed），兼容工具传入 Windows 风格路径。
+ */
 function normalizePath(value: string): string {
-  const normalized = value.trim().replace(/\\/g, "/")
-  const parts: string[] = []
-  for (const part of normalized.split("/")) {
-    if (part === "" || part === ".") continue
-    if (part === "..") {
-      parts.pop()
-      continue
-    }
-    parts.push(part)
-  }
-  return parts.join("/")
-}
-
-function normalizeOwnershipPatterns(ownership: ReadonlyArray<string>): string[] {
-  const out = ownership
-    .map((item) => item.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, ""))
-    .filter((item) => item !== "")
-  return out.length === 0 ? ["**"] : out
-}
-
-function escapeGlobRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-}
-
-function matchOwnership(ownership: ReadonlyArray<string>, relPath: string): boolean {
-  const normalized = normalizePath(relPath)
-  for (const pattern of normalizeOwnershipPatterns(ownership)) {
-    if (pattern === "**") return true
-    if (pattern.endsWith("/**")) {
-      const prefix = pattern.slice(0, -3)
-      if (normalized === prefix || normalized.startsWith(`${prefix}/`)) return true
-    }
-    let regex = "^"
-    for (let index = 0; index < pattern.length; index += 1) {
-      const ch = pattern[index]!
-      if (ch === "*") {
-        if (pattern[index + 1] === "*") {
-          regex += ".*"
-          index += 1
-        } else {
-          regex += "[^/]*"
-        }
-        continue
-      }
-      if (ch === "?") {
-        regex += "[^/]"
-        continue
-      }
-      regex += escapeGlobRegex(ch)
-    }
-    regex += "$"
-    if (new RegExp(regex).test(normalized)) return true
-    if (!/[*?]/.test(pattern) && (normalized === pattern || normalized.startsWith(`${pattern}/`))) return true
-  }
-  return false
-}
-
-function relativeInside(root: string, candidate: string): string | undefined {
-  const rawRoot = root.replace(/\\/g, "/").replace(/\/+$/, "")
-  if (rawRoot === "") return undefined
-  let abs: string
-  if (candidate.startsWith("/")) {
-    const parts: string[] = []
-    for (const part of candidate.replace(/\\/g, "/").split("/")) {
-      if (part === "" || part === ".") continue
-      if (part === "..") {
-        parts.pop()
-        continue
-      }
-      parts.push(part)
-    }
-    abs = `/${parts.join("/")}`
-  } else {
-    const parts = rawRoot.split("/").filter(Boolean)
-    for (const part of candidate.replace(/\\/g, "/").split("/")) {
-      if (part === "" || part === ".") continue
-      if (part === "..") {
-        parts.pop()
-        continue
-      }
-      parts.push(part)
-    }
-    abs = `/${parts.join("/")}`
-  }
-  const rootParts = rawRoot.split("/").filter(Boolean)
-  const absParts = abs.split("/").filter(Boolean)
-  if (absParts.length < rootParts.length) return undefined
-  for (let index = 0; index < rootParts.length; index += 1) {
-    if (rootParts[index] !== absParts[index]) return undefined
-  }
-  return absParts.slice(rootParts.length).join("/")
+  return normalizeRelPath(value.trim().replace(/\\/g, "/"))
 }
 
 const GIT_PUSH_TOKENS = ["git", "push"].join(" ")
@@ -200,20 +115,92 @@ const MUTATING_SHELL_COMMANDS = new Set([
   "install",
 ])
 
-function shellMutatingOperation(text: string): string | undefined {
-  const hits: ReadonlyArray<readonly [RegExp, string]> = [
-    [/(^|[;&|]\s*)tee(\s|$)/, "tee"],
-    [/(^|[;&|]\s*)(rm|mv|cp|touch|mkdir|rmdir|chmod|chown|truncate|dd)(\s|$)/, "file mutation"],
-    [/(^|[;&|]\s*)(sed|perl)\s+[^\n]*\s-i/, "in-place edit"],
-    [/(^|[;&|]\s*)(bun|npm|pnpm|yarn)\s+(install|add|remove|i)(\s|$)/, "package mutation"],
-    [/(^|[;&|]\s*)git\s+(add|commit|checkout|reset|merge|rebase|clean|switch|cherry-pick)(\s|$)/, "git mutation"],
-    [/(^|[;&|]\s*)(bun|node|deno|python3?|ruby|php)\s+(-e|--eval|-c)(\s|$)/, "inline interpreter"],
-    [/(^|\s)>>?(\s*)(?!\/dev\/null\b)[^\s]+/, "shell redirection"],
-  ]
-  for (const [pattern, label] of hits) {
-    if (pattern.test(text)) return label
+const SHELL_INTERPRETERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "powershell", "pwsh"])
+const INLINE_INTERPRETERS = new Set(["bun", "node", "deno", "python", "python3", "ruby", "php", "perl"])
+const PACKAGE_MANAGERS = new Set(["bun", "npm", "pnpm", "yarn"])
+const PACKAGE_MUTATIONS = new Set(["install", "add", "remove", "uninstall", "i", "update", "upgrade"])
+const READONLY_GIT_COMMANDS = new Set([
+  "status",
+  "diff",
+  "log",
+  "show",
+  "rev-parse",
+  "ls-files",
+  "ls-tree",
+  "blame",
+  "grep",
+  "cat-file",
+  "describe",
+  "merge-base",
+  "name-rev",
+])
+const WRAPPER_COMMANDS = new Set(["sudo", "command", "builtin", "exec", "env", "nohup", "time"])
+
+interface ShellSegment {
+  readonly command: string
+  readonly args: string[]
+}
+
+function shellSegments(text: string): ShellSegment[] {
+  const normalized = text.replace(/\$\(/g, "(").replace(/`/g, ";")
+  const out: ShellSegment[] = []
+  for (const rawSegment of normalized.split(/[;\n|&()]+/)) {
+    const rawValues = rawSegment.match(/"(?:[^"\\]|\\.)*"|'[^']*'|[^\s]+/g) ?? []
+    let index = 0
+    while (index < rawValues.length) {
+      const current = stripShellQuotes(rawValues[index]!)
+      if (
+        /^[A-Za-z_][A-Za-z0-9_]*=/.test(current) ||
+        WRAPPER_COMMANDS.has(current) ||
+        current === "$" ||
+        current.startsWith("-")
+      ) {
+        index += 1
+        continue
+      }
+      break
+    }
+    if (index >= rawValues.length) continue
+    const command = stripShellQuotes(rawValues[index]!).split("/").at(-1)?.toLowerCase() ?? ""
+    if (command === "") continue
+    const args = rawValues.slice(index + 1).map((value) => stripShellQuotes(value))
+    out.push({ command, args })
   }
-  if (new RegExp(GIT_PUSH_TOKENS.replace(" ", "\\s+")).test(text)) return GIT_PUSH_TOKENS
+  return out
+}
+
+function shellMutatingOperation(text: string): string | undefined {
+  for (const segment of shellSegments(text)) {
+    const { command, args } = segment
+    if (SHELL_INTERPRETERS.has(command) || command === "eval" || command === "xargs") return "nested shell"
+    if (INLINE_INTERPRETERS.has(command) && args.some((arg) => arg === "-e" || arg === "--eval" || arg === "-c" || arg === "-E")) {
+      return "inline interpreter"
+    }
+    if (PACKAGE_MANAGERS.has(command) && args.some((arg) => PACKAGE_MUTATIONS.has(arg.toLowerCase()))) {
+      return "package mutation"
+    }
+    if (command === "git") {
+      if (args.some((arg) => ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix"].includes(arg) || arg.startsWith("--git-dir=") || arg.startsWith("--work-tree="))) {
+        return "git mutation"
+      }
+      const subcommand = args.find((arg) => !arg.startsWith("-"))?.toLowerCase()
+      if (subcommand === "push") return GIT_PUSH_TOKENS
+      if (subcommand !== undefined && !READONLY_GIT_COMMANDS.has(subcommand)) return "git mutation"
+    }
+    if (command === "find" && args.some((arg) => arg === "-exec" || arg === "-execdir" || arg === "-ok")) return "nested shell"
+    if (command === "cd" || command === "pushd" || command === "popd") return "directory change"
+    if (MUTATING_SHELL_COMMANDS.has(command)) {
+      if (command === "sed" || command === "perl") {
+        const inPlace = args.some((arg) => arg === "--in-place" || arg === "-i" || /^-[A-Za-z]*i[A-Za-z]*$/.test(arg))
+        if (!inPlace) continue
+        return "in-place edit"
+      }
+      if (command === "tee") return "tee"
+      return "file mutation"
+    }
+  }
+  if (/(^|[^>])\d*>>?\|?\s*(?!\/dev\/null\b|&[0-9]\b)[^\s;|&()]+/.test(text)) return "shell redirection"
+  if (text.includes("$(") || text.includes("`")) return "dynamic shell"
   return undefined
 }
 
@@ -255,23 +242,11 @@ function shellMutationPathTokens(text: string): string[] {
     if (value === "/dev/null" || value.startsWith("http://") || value.startsWith("https://")) return
     out.push(value)
   }
-  for (const match of text.matchAll(/(?:^|[^>])>>?\s*("[^"]*"|'[^']*'|[^\s;|&()<>]+)/g)) add(match[1])
-  for (const segment of text.split(/[;|&]+/)) {
-    const rawValues = segment.match(/"(?:[^"\\]|\\.)*"|'[^']*'|[^\s()]+/g) ?? []
-    let index = 0
-    while (index < rawValues.length) {
-      const current = stripShellQuotes(rawValues[index]!)
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(current) || current === "sudo" || current === "command" || current === "exec" || current === "env") {
-        index += 1
-        continue
-      }
-      break
-    }
-    if (index >= rawValues.length) continue
-    const command = stripShellQuotes(rawValues[index]!).split("/").at(-1)?.toLowerCase() ?? ""
+  for (const match of text.matchAll(/(?:^|[^>])\d*>>?\|?\s*("[^"]*"|'[^']*'|[^\s;|&()<>]+)/g)) add(match[1])
+  for (const segment of shellSegments(text)) {
+    const { command, args } = segment
     if (!MUTATING_SHELL_COMMANDS.has(command)) continue
-    for (const rawArg of rawValues.slice(index + 1)) {
-      const arg = stripShellQuotes(rawArg)
+    for (const arg of args) {
       if (arg === "" || arg.startsWith("-") || arg.startsWith("+")) continue
       if (command === "dd" && arg.includes("=")) {
         add(arg.slice(arg.indexOf("=") + 1))
@@ -306,10 +281,10 @@ export function guardConcurrentWorktreeWrite(input: {
   })
   if (WRITE_TOOLS.has(input.tool)) {
     for (const target of pathsFromInput(input.input, input.tool)) {
-      const rel = relativeInside(input.projectDirectory, target)
+      const rel = relativeInsideRoot(input.projectDirectory, target)
       if (rel === undefined || rel === "") continue
       for (const worktree of writers) {
-        if (matchOwnership(worktree.ownership, rel)) return conflict(worktree.taskCode, rel)
+        if (ownershipMatches(worktree.ownership, rel.trim())) return conflict(worktree.taskCode, rel)
       }
     }
     return ALLOWED
@@ -318,10 +293,10 @@ export function guardConcurrentWorktreeWrite(input: {
     const text = shellText(input.input)
     const candidates = [...shellPathTokens(text).filter(isPathLikeToken), ...shellMutationPathTokens(text)]
     for (const candidate of new Set(candidates)) {
-      const rel = relativeInside(input.projectDirectory, candidate)
+      const rel = relativeInsideRoot(input.projectDirectory, candidate)
       if (rel === undefined || rel === "") continue
       for (const worktree of writers) {
-        if (matchOwnership(worktree.ownership, rel)) return conflict(worktree.taskCode, rel)
+        if (ownershipMatches(worktree.ownership, rel.trim())) return conflict(worktree.taskCode, rel)
       }
     }
   }
@@ -335,6 +310,9 @@ function guardWorktreeToolCall(input: {
   readonly taskCode: string
 }): WorkerGuardDecision {
   const deny = (code: string, reason: string): WorkerGuardDecision => ({ allowed: false, code, reason })
+  if (input.tool === "cd") {
+    return deny("E_WORKTREE_PATH_ESCAPE", `worker ${input.taskCode} 不得切换工作目录；路径始终基于任务 worktree`)
+  }
   const readonly = input.scope.mode === "readonly-detached"
   if (readonly) {
     if (WRITE_TOOLS.has(input.tool)) {
@@ -350,23 +328,21 @@ function guardWorktreeToolCall(input: {
       }
     }
     if (SHELL_TOOLS.has(input.tool)) {
-      const mutation = shellMutatingOperation(shellText(input.input))
-      if (mutation !== undefined) {
-        return deny("E_WORKTREE_READONLY", `readonly worktree 禁止 shell 变更操作（${mutation}）：worker ${input.taskCode}`)
-      }
+      // fail-closed：shell 无法可靠静态判定只读，reviewer/verifier 一律禁止执行命令。
+      return deny("E_WORKTREE_READONLY", `readonly worktree 禁止 shell 执行：worker ${input.taskCode}`)
     }
     return ALLOWED
   }
   if (WRITE_TOOLS.has(input.tool)) {
     for (const target of pathsFromInput(input.input, input.tool)) {
-      const rel = relativeInside(input.scope.path, target)
+      const rel = relativeInsideRoot(input.scope.path, target)
       if (rel === undefined) {
         return deny(
           "E_WORKTREE_PATH_ESCAPE",
           `worker ${input.taskCode} 写入越界（不在任务 worktree ${input.scope.path} 内）：${target}`,
         )
       }
-      if (rel === "" || !matchOwnership(input.scope.ownership, rel)) {
+      if (rel === "" || !ownershipMatches(input.scope.ownership, rel.trim())) {
         return deny(
           "E_WORKTREE_OWNERSHIP",
           `worker ${input.taskCode} 写入超出 ownership 范围（${input.scope.ownership.join(", ")}）：${rel || target}`,
@@ -381,7 +357,10 @@ function guardWorktreeToolCall(input: {
       mutation === "git mutation" ||
       mutation === GIT_PUSH_TOKENS ||
       mutation === "package mutation" ||
-      mutation === "inline interpreter"
+      mutation === "inline interpreter" ||
+      mutation === "nested shell" ||
+      mutation === "dynamic shell" ||
+      mutation === "directory change"
     ) {
       return deny(
         "E_WORKTREE_PERMISSION",
@@ -389,7 +368,7 @@ function guardWorktreeToolCall(input: {
       )
     }
     for (const entry of new Set([...shellPathTokens(text), ...shellMutationPathTokens(text)])) {
-      const rel = relativeInside(input.scope.path, entry)
+      const rel = relativeInsideRoot(input.scope.path, entry)
       if (rel === undefined) {
         if (entry.startsWith("../") || entry.startsWith("/")) {
           return deny(
@@ -399,7 +378,7 @@ function guardWorktreeToolCall(input: {
         }
         continue
       }
-      if (rel !== "" && !matchOwnership(input.scope.ownership, rel)) {
+      if (rel !== "" && !ownershipMatches(input.scope.ownership, rel.trim())) {
         return deny(
           "E_WORKTREE_OWNERSHIP",
           `worker ${input.taskCode} shell 路径超出 ownership 范围：${rel}`,

@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { createHash, randomUUID } from "node:crypto"
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { projectHarnessRoot, projectMemoryKey } from "../project-paths.js"
 import { CodedError } from "./errors.js"
 
@@ -16,9 +17,10 @@ import { CodedError } from "./errors.js"
  *   纯函数（路径/ownership/冲突判定/投影），不各自保存第二份状态。
  * - 清理安全侧：失败/中断/取消/崩溃恢复清理前，若 worktree 有未提交或未合并改动，先落 WIP commit、
  *   写 `refs/harness-workloop/preserved/...` 引用与 patch 文件，再移除 worktree/branch，绝不静默丢失改动。
- * - 合并唯一入口：`mergeTaskWorktree` 只在主流程 settle 调用；冲突自动 `merge --abort` 回滚主树。
- * - `review-worktree.sh` 与本模块共享同一布局约定（`<round-dir>/worktrees/<role>` 只读 detached），
- *   脚本的嵌套 round-dir 校验已修复为逐段相对路径校验。
+ * - 合并唯一入口：`mergeTaskWorktree` 只在主流程 settle 调用（以不可变 commit SHA 合并）；冲突自动
+ *   `merge --abort` 回滚主树。
+ * - `review-worktree.sh` 是仓库内 round-dir 的团队评审 helper（已修复嵌套 round-dir/路径穿越/符号链接校验）；
+ *   workloop 原生 reviewer 走 createReviewWorktree 登记 `harness_worktree` 的 readonly-detached 记录并复用同一 guard。
  */
 
 export const WORKTREE_MODES = ["branch-write", "readonly-detached"] as const
@@ -27,7 +29,18 @@ export type WorktreeMode = (typeof WORKTREE_MODES)[number]
 export const WORKTREE_STATUSES = ["creating", "active", "merging", "merged", "cleaned", "failed"] as const
 export type WorktreeStatus = (typeof WORKTREE_STATUSES)[number]
 
-export const ACTIVE_WORKTREE_STATUSES: ReadonlyArray<WorktreeStatus> = ["creating", "active", "merging", "merged"]
+export const ACTIVE_WORKTREE_STATUSES: ReadonlyArray<WorktreeStatus> = ["creating", "active", "merging"]
+export const RECONCILE_WORKTREE_STATUSES: ReadonlyArray<WorktreeStatus> = [
+  "creating",
+  "active",
+  "merging",
+  "merged",
+  "failed",
+]
+
+export function needsWorktreeReconcile(record: WorktreeRecord): boolean {
+  return RECONCILE_WORKTREE_STATUSES.includes(record.status)
+}
 
 export interface WorktreeRecord {
   readonly id: string
@@ -109,6 +122,8 @@ export interface WorktreeRegistry {
   readonly claim: (input: WorktreeClaimInput) => WorktreeClaimResult
   readonly update: (id: string, patch: WorktreePatch) => WorktreeRecord | undefined
   readonly get: (id: string) => WorktreeRecord | undefined
+  /** 按受管 worktree 绝对路径反查记录，供 worktree 内会话定位主项目作用域。 */
+  readonly getByPath: (path: string) => WorktreeRecord | undefined
   readonly list: (options?: WorktreeListOptions) => WorktreeRecord[]
 }
 
@@ -138,9 +153,16 @@ export function runGit(args: ReadonlyArray<string>, cwd: string): GitResult {
 }
 
 export function safeSegment(value: string, fallback = "item"): string {
-  const normalized = value.trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^\.+|-+$/g, "")
+  const normalized = value
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[.-]+|[.-]+$/g, "")
   return normalized === "" ? fallback : normalized.slice(0, 80)
 }
+
+const WINDOWS_PATHS = process.platform === "win32"
+const separators = (value: string): string => (WINDOWS_PATHS ? value.replace(/\\/g, "/") : value)
 
 export function normalizeOwnership(input: ReadonlyArray<string> | undefined): string[] {
   if (input === undefined || input.length === 0) return ["**"]
@@ -149,7 +171,10 @@ export function normalizeOwnership(input: ReadonlyArray<string> | undefined): st
     if (typeof raw !== "string") {
       throw new CodedError("E_WORKTREE_INPUT", "ownership 必须是字符串路径数组", 2)
     }
-    const value = raw.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "")
+    if (/[\0\r\n]/.test(raw)) {
+      throw new CodedError("E_WORKTREE_INPUT", "ownership 不得包含控制字符", 2)
+    }
+    const value = separators(raw.trim()).replace(/^\.\//, "").replace(/\/+$/, "")
     if (value === "") continue
     if (value.startsWith("/") || value.split("/").some((part) => part === "..")) {
       throw new CodedError("E_WORKTREE_INPUT", `ownership 路径必须是仓内相对路径：${raw}`, 2)
@@ -161,7 +186,7 @@ export function normalizeOwnership(input: ReadonlyArray<string> | undefined): st
 
 export function normalizeRelPath(value: string): string {
   const parts: string[] = []
-  for (const part of value.replace(/\\/g, "/").split("/")) {
+  for (const part of separators(value).split("/")) {
     if (part === "" || part === ".") continue
     if (part === "..") {
       parts.pop()
@@ -264,11 +289,47 @@ export function ownershipsOverlap(a: ReadonlyArray<string>, b: ReadonlyArray<str
   return false
 }
 
-/** 计算相对 root 的仓内路径；绝对路径越界或 `..` 逃逸返回 undefined。 */
+/** 计算相对 root 的仓内路径；绝对路径越界、`..` 逃逸或符号链接逃出 root 返回 undefined。 */
 export function relativeInsideRoot(root: string, candidate: string): string | undefined {
   const absRoot = resolve(root)
-  const abs = isAbsolute(candidate) ? resolve(candidate) : resolve(absRoot, candidate)
-  const rel = relative(absRoot, abs)
+  const absCandidate = isAbsolute(candidate) ? resolve(candidate) : resolve(absRoot, candidate)
+  const realRoot = (() => {
+    try {
+      return realpathSync(absRoot)
+    } catch {
+      return absRoot
+    }
+  })()
+  const tail: string[] = []
+  let probe = absCandidate
+  let resolvedExisting: string | undefined
+  while (true) {
+    let exists = false
+    try {
+      lstatSync(probe)
+      exists = true
+    } catch {
+      exists = false
+    }
+    if (exists) {
+      try {
+        resolvedExisting = realpathSync(probe)
+      } catch {
+        // 悬空符号链接/不可解析路径：写穿它可能落到任意目标，fail-closed 拒绝。
+        return undefined
+      }
+      break
+    }
+    const parent = dirname(probe)
+    if (parent === probe) {
+      resolvedExisting = probe
+      break
+    }
+    tail.unshift(basename(probe))
+    probe = parent
+  }
+  const target = tail.length === 0 ? resolvedExisting! : resolve(resolvedExisting!, ...tail)
+  const rel = relative(realRoot, target)
   if (rel === "") return ""
   if (rel.startsWith("..") || isAbsolute(rel)) return undefined
   return rel.split(sep).join("/")
@@ -324,7 +385,10 @@ export function taskBranchName(taskCode: string, taskId: string): string {
 }
 
 export function resourceNamespaceFor(projectDirectory: string, taskCode: string, taskId: string): string {
-  return `${safeSegment(resolve(projectDirectory).split(/[\\/]/).at(-1) ?? "project")}/${safeSegment(taskCode, "task")}-${safeSegment(taskId.slice(0, 8), "run")}`
+  const abs = resolve(projectDirectory)
+  const base = safeSegment(abs.split(/[\\/]/).at(-1) ?? "project")
+  const digest = createHash("sha256").update(abs).digest("hex").slice(0, 8)
+  return `${base}-${digest}/${safeSegment(taskCode, "task")}-${safeSegment(taskId.slice(0, 8), "run")}`
 }
 
 /** 任务级临时资源目录（TMPDIR/TMP/TEMP 与测试缓存命名空间），仅位于受管 workloop tmp 根下。 */
@@ -396,19 +460,53 @@ export function createGitWorktree(input: {
   return { ok: true }
 }
 
-export function worktreeDirtyPaths(path: string): string[] {
-  if (!existsSync(path)) return []
-  const status = runGit(["status", "--porcelain", "--untracked-files=all"], path)
-  if (!status.ok) return []
+export interface DirtyPathsResult {
+  readonly ok: boolean
+  readonly paths: string[]
+  readonly error?: string
+}
+
+export function worktreeDirtyPathsChecked(path: string): DirtyPathsResult {
+  if (!existsSync(path)) return { ok: true, paths: [] }
+  const status = runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all"], path)
+  if (!status.ok) return { ok: false, paths: [], error: status.stderr || "git status failed" }
+  const records = status.stdout.split("\0")
   const out: string[] = []
-  for (const line of status.stdout.split(/\r?\n/)) {
-    if (line.trim() === "") continue
-    const raw = line.length > 3 ? line.slice(3).trim() : line.trim()
-    const target = raw.includes(" -> ") ? raw.split(" -> ").at(-1)! : raw
-    const unquoted = target.startsWith('"') && target.endsWith('"') ? target.slice(1, -1) : target
-    if (unquoted !== "") out.push(unquoted)
+  for (let index = 0; index < records.length; index += 1) {
+    const record = records[index]!
+    if (record.length < 4) continue
+    const statusCode = record.slice(0, 2)
+    const first = record.slice(3)
+    if (first !== "") out.push(first)
+    if (statusCode.includes("R") || statusCode.includes("C")) {
+      const second = records[index + 1]
+      if (second !== undefined && second !== "") out.push(second)
+      index += 1
+    }
   }
-  return out
+  return { ok: true, paths: [...new Set(out)] }
+}
+
+export function worktreeDirtyPaths(path: string): string[] {
+  return worktreeDirtyPathsChecked(path).paths
+}
+
+/**
+ * 主工作树脏路径（排除仓库内其它已注册 worktree 目录，如 review-worktree.sh 的 round-dir），
+ * 并把 git status 失败显式返回给调用方 fail-closed。
+ */
+export function mainTreeDirtyPaths(repoRoot: string): DirtyPathsResult {
+  const status = worktreeDirtyPathsChecked(repoRoot)
+  if (!status.ok) return status
+  const otherRoots = registeredWorktrees(repoRoot)
+    .map((entry) => resolve(entry.path))
+    .filter((entry) => entry !== resolve(repoRoot))
+    .filter((entry) => isPathInside(repoRoot, entry))
+  const paths = status.paths.filter((relPath) => {
+    const abs = resolve(repoRoot, relPath)
+    return !otherRoots.some((root) => abs === root || isPathInside(root, abs))
+  })
+  return { ok: true, paths }
 }
 
 export function worktreeHead(path: string): string | undefined {
@@ -452,9 +550,25 @@ function preserveCommitChanges(input: {
   if (head === record.baseCommit) return {}
   const stamp = new Date(input.now).toISOString().replace(/[:.]/g, "-")
   const safeCode = safeSegment(record.taskCode, "task")
-  const ref = `refs/harness-workloop/preserved/${safeSegment(projectMemoryKey(input.dataDirectory, input.projectDirectory))}/${safeCode}-${stamp}`
-  const update = runGit(["update-ref", ref, head], input.repoRoot)
-  if (!update.ok) return { commit: head }
+  const unique = `${safeSegment(record.id, "record").slice(0, 12)}-${stamp}-${randomUUID().slice(0, 8)}`
+  const existingRef =
+    record.preservedRef !== undefined && resolveCommit(input.repoRoot, record.preservedRef) === head
+      ? record.preservedRef
+      : undefined
+  const ref =
+    existingRef ??
+    `refs/harness-workloop/preserved/${safeSegment(projectMemoryKey(input.dataDirectory, input.projectDirectory))}/${safeCode}-${unique}`
+  if (existingRef === undefined) {
+    const update = runGit(["update-ref", ref, head], input.repoRoot)
+    if (!update.ok) return { commit: head }
+  }
+  if (
+    existingRef !== undefined &&
+    record.preservedPatch !== undefined &&
+    existsSync(record.preservedPatch)
+  ) {
+    return { preservedRef: ref, preservedPatch: record.preservedPatch, commit: head }
+  }
   const patch = runGit(["diff", "--binary", record.baseCommit, head], input.repoRoot)
   let preservedPatch: string | undefined
   if (patch.ok && patch.stdout !== "") {
@@ -466,8 +580,8 @@ function preserveCommitChanges(input: {
       safeSegment(projectMemoryKey(input.dataDirectory, input.projectDirectory)),
     )
     mkdirSync(patchDir, { recursive: true })
-    preservedPatch = join(patchDir, `${safeCode}-${stamp}.patch`)
-    writeFileSync(preservedPatch, patch.stdout, "utf8")
+    preservedPatch = join(patchDir, `${safeCode}-${unique}.patch`)
+    writeFileSync(preservedPatch, patch.stdout, { encoding: "utf8", flag: "wx" })
   }
   return { preservedRef: ref, preservedPatch, commit: head }
 }
@@ -552,14 +666,11 @@ export function mergeTaskWorktree(input: {
   }
   // 合并前最后一道机械 ownership 校验：即便 shell/测试绕过工具级 guard 产出了越界文件，
   // 也不得进入主树；越界即拒绝合并并由清理路径保留改动为 ref+patch。
-  const changed = runGit(["diff", "--no-renames", "--name-only", base, head], input.repoRoot)
+  const changed = runGit(["diff", "--no-renames", "--name-only", "-z", base, head], input.repoRoot)
   if (!changed.ok) {
     return { ok: false, merged: false, error: changed.stderr || "git diff failed before merge" }
   }
-  const changedPaths = changed.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line !== "")
+  const changedPaths = changed.stdout.split("\0").filter((line) => line !== "")
   const outsideOwnership = changedPaths.filter((relPath) => !ownershipMatches(record.ownership, relPath))
   if (outsideOwnership.length > 0) {
     return {
@@ -568,8 +679,9 @@ export function mergeTaskWorktree(input: {
       error: `worktree ownership violation: ${outsideOwnership.slice(0, 10).join(", ")}`,
     }
   }
+  // 用不可变 commit SHA 而非可移动 branch 名合并，关闭校验后分支被推进/重指向的 TOCTOU。
   const merged = runGit(
-    ["merge", "--no-ff", "-m", `merge workloop task ${record.taskCode}`, record.branch],
+    ["merge", "--no-ff", "-m", `merge workloop task ${record.taskCode}`, head],
     input.repoRoot,
   )
   if (!merged.ok) {
@@ -584,6 +696,8 @@ export interface CleanupWorktreeResult {
   readonly removed: boolean
   readonly preservedRef?: string
   readonly preservedPatch?: string
+  /** 合并中崩溃但主树已包含该分支头（已在合并成功后的窗口）；调用方应收敛为 merged 而非重新执行。 */
+  readonly mergedAlready?: boolean
   readonly error?: string
 }
 
@@ -602,6 +716,18 @@ export function cleanupTaskWorktree(input: {
   readonly now?: number
 }): CleanupWorktreeResult {
   const { record, repoRoot } = input
+  const managedRoot = worktreeRootFor(input.dataDirectory, input.projectDirectory)
+  const relManaged = relativeInsideRoot(managedRoot, record.path)
+  if (relManaged === undefined || relManaged === "") {
+    return { removed: false, error: `refusing to clean worktree outside managed root: ${record.path}` }
+  }
+  if (
+    record.mode === "branch-write" &&
+    record.branch !== undefined &&
+    !/^workloop\/[A-Za-z0-9._-]+$/.test(record.branch)
+  ) {
+    return { removed: false, error: `refusing to clean unexpected branch name: ${record.branch}` }
+  }
   let preserved: PreservedWorktreeChanges = {}
   const now = input.now ?? Date.now()
   const branchHeadBefore =
@@ -610,14 +736,25 @@ export function cleanupTaskWorktree(input: {
         ? worktreeHead(record.path)
         : resolveCommit(repoRoot, `refs/heads/${record.branch}`)
       : undefined
-  const dirtyBefore = existsSync(record.path) && worktreeDirtyPaths(record.path).length > 0
-  const worktreeHasChanges = record.mode === "branch-write" && (dirtyBefore || (branchHeadBefore !== undefined && branchHeadBefore !== record.baseCommit))
+  const dirtyCheck = existsSync(record.path) ? worktreeDirtyPathsChecked(record.path) : { ok: true, paths: [] as string[] }
+  // git status 失败时按“可能脏”处理，禁止把失败当干净后 force/rmSync 丢改动。
+  const dirtyBefore = dirtyCheck.ok ? dirtyCheck.paths.length > 0 : existsSync(record.path)
+  const mergedAlready =
+    record.mode === "branch-write" &&
+    branchHeadBefore !== undefined &&
+    branchHeadBefore !== record.baseCommit &&
+    isAncestorCommit(repoRoot, branchHeadBefore, "HEAD")
   const branchUnmerged =
     record.mode === "branch-write" &&
     branchHeadBefore !== undefined &&
     branchHeadBefore !== record.baseCommit &&
-    !isAncestorCommit(repoRoot, branchHeadBefore, "HEAD")
-  if (record.mode === "branch-write" && (input.preserve || branchUnmerged)) {
+    !mergedAlready
+  // 不可变式：只要有未提交改动，或分支未合并且调用方要保留/分支本身未合并，就必须先 preserve；
+  // 合并已落地的崩溃窗口不再重复 preserve；调用方 preserve=false 也不能跳过未合并分支的保存。
+  const shouldPreserve =
+    record.mode === "branch-write" && (dirtyBefore || (!mergedAlready && (input.preserve || branchUnmerged)))
+  const needsPreserve = dirtyBefore || (!mergedAlready && branchUnmerged)
+  if (shouldPreserve) {
     preserved = preserveWorktreeChanges({
       dataDirectory: input.dataDirectory,
       repoRoot,
@@ -625,7 +762,7 @@ export function cleanupTaskWorktree(input: {
       record,
       now,
     })
-    if ((worktreeHasChanges || branchUnmerged) && preserved.preservedRef === undefined) {
+    if (needsPreserve && preserved.preservedRef === undefined) {
       return {
         removed: false,
         ...(preserved.preservedPatch === undefined ? {} : { preservedPatch: preserved.preservedPatch }),
@@ -633,9 +770,22 @@ export function cleanupTaskWorktree(input: {
       }
     }
   }
-  if (record.status === "merging") {
-    // 崩溃可能停在主树 merge 冲突/半合并状态：清理前先 abort，避免主工作树残留半合并。
-    runGit(["merge", "--abort"], repoRoot)
+  if (record.status === "merging" && !mergedAlready) {
+    // 仅当主树确有本次合并的 MERGE_HEAD 且目标匹配本任务分支头时才 abort；
+    // 合并已成功（mergedAlready）或主树在做别的 merge 时绝不越权清理。
+    const mergeHead = runGit(["rev-parse", "--verify", "MERGE_HEAD"], repoRoot)
+    if (mergeHead.ok) {
+      const expected = branchHeadBefore ?? (record.branch === undefined ? undefined : resolveCommit(repoRoot, `refs/heads/${record.branch}`))
+      if (expected === undefined || mergeHead.stdout.trim() !== expected) {
+        return {
+          removed: false,
+          ...(preserved.preservedRef === undefined ? {} : { preservedRef: preserved.preservedRef }),
+          ...(preserved.preservedPatch === undefined ? {} : { preservedPatch: preserved.preservedPatch }),
+          error: "refusing merge --abort: main MERGE_HEAD does not match task branch head",
+        }
+      }
+      runGit(["merge", "--abort"], repoRoot)
+    }
   }
   let removed = false
   let error: string | undefined
@@ -644,7 +794,6 @@ export function cleanupTaskWorktree(input: {
     if (!result.ok) error = result.stderr || "git worktree remove failed"
     else removed = true
   } else if (existsSync(record.path)) {
-    const managedRoot = worktreeRootFor(input.dataDirectory, input.projectDirectory)
     if (isPathInside(managedRoot, record.path)) {
       try {
         rmSync(record.path, { recursive: true, force: true })
@@ -661,32 +810,34 @@ export function cleanupTaskWorktree(input: {
   runGit(["worktree", "prune"], repoRoot)
   if (removed && record.mode === "branch-write" && record.branch !== undefined) {
     const branchHead = resolveCommit(repoRoot, `refs/heads/${record.branch}`)
-    if (
-      branchHead !== undefined &&
-      branchHead !== record.baseCommit &&
-      !isAncestorCommit(repoRoot, branchHead, "HEAD") &&
-      preserved.preservedRef === undefined
-    ) {
-      // 安全侧：即使调用方传 preserve=false，只要分支含未合并提交，删除前也必须保留 ref+patch。
-      const safety = preserveCommitChanges({
-        dataDirectory: input.dataDirectory,
-        repoRoot,
-        projectDirectory: input.projectDirectory,
-        record,
-        head: branchHead,
-        now,
-      })
-      if (safety.preservedRef === undefined) {
-        error = "refusing to delete unmerged branch without preservation"
-      } else {
-        preserved = { ...preserved, ...safety }
+    // 分支已被并发删除/不存在 = 目标已不存在，按幂等清理成功处理，不制造永不收敛的 failed。
+    if (branchHead !== undefined) {
+      if (
+        branchHead !== record.baseCommit &&
+        !isAncestorCommit(repoRoot, branchHead, "HEAD") &&
+        preserved.preservedRef === undefined
+      ) {
+        // 安全侧：即使调用方传 preserve=false，只要分支含未合并提交，删除前也必须保留 ref+patch。
+        const safety = preserveCommitChanges({
+          dataDirectory: input.dataDirectory,
+          repoRoot,
+          projectDirectory: input.projectDirectory,
+          record,
+          head: branchHead,
+          now,
+        })
+        if (safety.preservedRef === undefined) {
+          error = "refusing to delete unmerged branch without preservation"
+        } else {
+          preserved = { ...preserved, ...safety }
+        }
       }
-    }
-    if (error === undefined) {
-      const deleted = runGit(["branch", "-D", record.branch], repoRoot)
-      if (!deleted.ok) {
-        error = deleted.stderr || "git branch delete failed"
-        removed = false
+      if (error === undefined) {
+        const deleted = runGit(["branch", "-D", record.branch], repoRoot)
+        if (!deleted.ok) {
+          error = deleted.stderr || "git branch delete failed"
+          removed = false
+        }
       }
     }
   }
@@ -710,6 +861,7 @@ export function cleanupTaskWorktree(input: {
   }
   return {
     removed,
+    ...(mergedAlready ? { mergedAlready: true } : {}),
     ...(preserved.preservedRef === undefined ? {} : { preservedRef: preserved.preservedRef }),
     ...(preserved.preservedPatch === undefined ? {} : { preservedPatch: preserved.preservedPatch }),
     ...(error === undefined ? {} : { error }),
@@ -749,14 +901,22 @@ export function renderWorktreeProjection(input: {
       : rows
           .map(
             (row) =>
-              `| ${row.taskCode} | ${row.mode} | ${row.branch} | ${row.baseCommit} | ${row.ownership} | ${row.status} | ${row.path} | ${row.preserved} |`,
+              `| ${[row.taskCode, row.mode, row.branch, row.baseCommit, row.ownership, row.status, row.path, row.preserved]
+                .map(markdownCell)
+                .join(" | ")} |`,
           )
           .join("\n")
-  return input.template
-    .replaceAll("{{project}}", input.projectDirectory)
-    .replaceAll("{{generatedAt}}", new Date(input.generatedAt).toISOString())
-    .replaceAll("{{count}}", String(rows.length))
-    .replaceAll("{{rows}}", table)
+  const replacements: Record<string, string> = {
+    project: input.projectDirectory.replace(/[\r\n]+/g, " "),
+    generatedAt: new Date(input.generatedAt).toISOString(),
+    count: String(rows.length),
+    rows: table,
+  }
+  return input.template.replace(/\{\{(project|generatedAt|count|rows)\}\}/g, (_, key: string) => replacements[key] ?? "")
+}
+
+function markdownCell(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ")
 }
 
 export function writeWorktreeProjection(input: {
@@ -782,9 +942,10 @@ export function writeWorktreeProjection(input: {
 }
 
 /** 从默认资产/已安装模板读取 worktree 投影模板；失败显式抛错不静默拼一份近似模板。 */
-export function loadWorktreeTemplate(globalRoot: string): string {
+export function loadWorktreeTemplate(globalRoot: string, fallback?: string): string {
   const installed = join(globalRoot, "team", "templates", "worktree-state.md")
   if (existsSync(installed)) return readFileSync(installed, "utf8")
+  if (fallback !== undefined) return fallback
   throw new CodedError("E_WORKTREE_TEMPLATE", `缺 worktree 投影模板：${installed}`, 2)
 }
 
@@ -836,7 +997,7 @@ export function reconcileWorktreeRecords(input: {
   const cleaned: ReconcileWorktreeOutcome[] = []
   const records = input.registry
     .list({ projectDirectory: input.projectDirectory, limit: 1_000 })
-    .filter((record) => ACTIVE_WORKTREE_STATUSES.includes(record.status) || record.status === "failed")
+    .filter((record) => RECONCILE_WORKTREE_STATUSES.includes(record.status))
   for (const record of records) {
     const task = input.tasks.find((item) => item.id === record.taskId)
     if (isWorktreeRetainedForTask(record, task)) {
@@ -853,10 +1014,14 @@ export function reconcileWorktreeRecords(input: {
       ...(input.now === undefined ? {} : { now: input.now }),
     })
     const updated = input.registry.update(record.id, {
-      status: result.removed ? "cleaned" : "failed",
+      status: result.removed
+        ? "cleaned"
+        : record.status === "creating" || record.status === "failed"
+          ? "failed"
+          : record.status,
       ...(result.preservedRef === undefined ? {} : { preservedRef: result.preservedRef }),
       ...(result.preservedPatch === undefined ? {} : { preservedPatch: result.preservedPatch }),
-      ...(result.error === undefined ? {} : { error: result.error }),
+      error: result.error ?? "",
       ...(result.removed ? { cleanedAt: input.now ?? Date.now() } : {}),
       at: input.now ?? Date.now(),
     })

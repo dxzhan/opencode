@@ -44,6 +44,8 @@ export const StageEvidence = Schema.Struct({
   logPath: Schema.String,
   logSha256: Schema.String,
   detail: Schema.optionalKey(Schema.String),
+  /** 产出该阶段证据的隔离 worktreeID；重试换新 worktree 后旧 pass 不再被跳过。 */
+  worktreeID: Schema.optionalKey(Schema.String),
   at: Schema.Finite,
 })
 export interface StageEvidence extends Schema.Schema.Type<typeof StageEvidence> {}

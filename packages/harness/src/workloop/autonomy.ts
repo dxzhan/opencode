@@ -37,6 +37,7 @@ import { projectHarnessRoot } from "../project-paths.js"
 import { CodedError } from "./errors.js"
 import { isAutoTaskOrigin, type Task } from "./model.js"
 import type { AddTaskInput, WorkloopStore } from "./store.js"
+import { parseTomlScalar } from "./toml-subset.js"
 
 const AUTONOMY_SCHEMA_VERSION = 1
 const AUTONOMY_KEYS = new Set([
@@ -76,6 +77,10 @@ const DEFAULT_HUMAN_STOP = ["destructive", "push", "contract", "money", "complia
 const DAY_MS = 24 * 60 * 60 * 1000
 const MAX_CHECK_OUTPUT = 256 * 1024
 const AUTO_ORIGIN_PREFIX = "workloop:"
+const AUTONOMY_TOML_OPTIONS = {
+  errorCode: "E_AUTONOMY_CONFIG",
+  skipEmptyArrayItems: true,
+} as const
 
 export type AutonomyStatus = "draft" | "active" | "paused"
 
@@ -98,67 +103,6 @@ export interface AutonomyConfig {
   readonly workerAgent?: string
   readonly workerModel?: string
   readonly humanStop: readonly string[]
-}
-
-function unquote(text: string, line: number): string {
-  if (text.length < 2 || !text.startsWith('"') || !text.endsWith('"')) {
-    throw new CodedError("E_AUTONOMY_CONFIG", `L${line}: 字符串必须用双引号`, 2)
-  }
-  return text
-    .slice(1, -1)
-    .replace(/\\n/g, "\n")
-    .replace(/\\"/g, '"')
-    .replace(/\\\\/g, "\\")
-}
-
-function parseStringArray(text: string, line: number): string[] {
-  const trimmed = text.trim()
-  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) {
-    throw new CodedError("E_AUTONOMY_CONFIG", `L${line}: 需要字符串数组`, 2)
-  }
-  const body = trimmed.slice(1, -1).trim()
-  if (body === "") return []
-  const out: string[] = []
-  let current = ""
-  let quoted = false
-  let escaped = false
-  for (const ch of body) {
-    if (escaped) {
-      current += ch
-      escaped = false
-      continue
-    }
-    if (ch === "\\" && quoted) {
-      current += ch
-      escaped = true
-      continue
-    }
-    if (ch === '"') {
-      quoted = !quoted
-      current += ch
-      continue
-    }
-    if (ch === "," && !quoted) {
-      const item = current.trim()
-      if (item !== "") out.push(unquote(item, line))
-      current = ""
-      continue
-    }
-    current += ch
-  }
-  if (quoted) throw new CodedError("E_AUTONOMY_CONFIG", `L${line}: 字符串未闭合`, 2)
-  const tail = current.trim()
-  if (tail !== "") out.push(unquote(tail, line))
-  return out
-}
-
-function parseScalar(text: string, line: number): number | string | string[] | boolean {
-  const trimmed = text.trim()
-  if (trimmed.startsWith("[")) return parseStringArray(trimmed, line)
-  if (trimmed === "true") return true
-  if (trimmed === "false") return false
-  if (/^-?\d+$/.test(trimmed)) return Number(trimmed)
-  return unquote(trimmed, line)
 }
 
 /**
@@ -190,7 +134,7 @@ export function parseAutonomyConfig(src: string): AutonomyConfig {
     if (values.has(key)) {
       throw new CodedError("E_AUTONOMY_CONFIG", `L${lineNo}: 重复键 ${key}`, 2)
     }
-    values.set(key, parseScalar(line.slice(eq + 1), lineNo))
+    values.set(key, parseTomlScalar(line.slice(eq + 1), lineNo, AUTONOMY_TOML_OPTIONS))
   })
 
   const missing = AUTONOMY_REQUIRED.filter((key) => !values.has(key))

@@ -829,6 +829,75 @@ describe("native harness plugin integration", () => {
             const projection = join(projectHarnessRoot(data, project), "workloop", "worktrees.md")
             expect(existsSync(projection)).toBe(true)
             expect(yield* Effect.promise(() => readFile(projection, "utf8"))).toContain("WTASK")
+            const before = capture.toolHooks.get("execute.before")!
+            const deniedOutside = yield* Effect.result(
+              before({
+                tool: "write",
+                input: { path: join(worktreePath!, "docs", "leak.md"), content: "x" },
+                sessionID: "ses_worktree",
+                agent: "build",
+                messageID: "m_wt_1",
+                id: "c_wt_1",
+                codemode: false,
+              }),
+            )
+            expect(Result.isFailure(deniedOutside)).toBe(true)
+            if (Result.isFailure(deniedOutside)) {
+              expect(String(deniedOutside.failure)).toContain("E_WORKTREE_OWNERSHIP")
+            }
+            const deniedMain = yield* Effect.result(
+              before({
+                tool: "write",
+                input: { path: join(project, "src", "a.ts"), content: "x" },
+                sessionID: "ses_worktree",
+                agent: "build",
+                messageID: "m_wt_2",
+                id: "c_wt_2",
+                codemode: false,
+              }),
+            )
+            expect(Result.isFailure(deniedMain)).toBe(true)
+            if (Result.isFailure(deniedMain)) {
+              expect(String(deniedMain.failure)).toContain("E_WORKTREE_PATH_ESCAPE")
+            }
+            const reviewPath = join(data, "harness", "workloop", "worktrees", "review-hook")
+            const reviewClaimed = openHarnessDbAt(data)
+            try {
+              expect(
+                reviewClaimed.worktrees.claim({
+                  id: "wt-review-hook",
+                  projectDirectory: project,
+                  taskId: "review-hook",
+                  taskCode: "review-hook",
+                  role: "reviewer",
+                  mode: "readonly-detached",
+                  path: reviewPath,
+                  baseCommit: "a".repeat(40),
+                  ownership: ["**"],
+                  status: "active",
+                  sessionId: "ses_review_hook",
+                  resourceNamespace: "review-hook",
+                  at: Date.now(),
+                }).ok,
+              ).toBe(true)
+            } finally {
+              reviewClaimed.close()
+            }
+            const deniedReview = yield* Effect.result(
+              before({
+                tool: "write",
+                input: { path: join(reviewPath, "src", "a.ts"), content: "x" },
+                sessionID: "ses_review_hook",
+                agent: "reviewer",
+                messageID: "m_rev_1",
+                id: "c_rev_1",
+                codemode: false,
+              }),
+            )
+            expect(Result.isFailure(deniedReview)).toBe(true)
+            if (Result.isFailure(deniedReview)) {
+              expect(String(deniedReview.failure)).toContain("E_WORKTREE_READONLY")
+            }
             const cancelled = yield* capture.rpcHandlers!.control!({ action: "cancel", code: "WTASK" })
             expect(cancelled).toMatchObject({ ok: true })
             yield* waitFor(() => {

@@ -48,6 +48,8 @@ export interface StageRunOptions {
   readonly projectRoot: string
   /** 任务隔离 worktree 路径；设置后阶段命令与断言产物在该目录执行，配置/日志仍按 projectRoot 解析。 */
   readonly workdir?: string
+  /** 当前 worktree 记录 ID；阶段 pass 证据绑定它，重试换 worktree 后旧 pass 自动失效。 */
+  readonly worktreeID?: string
   /** 阶段子进程附加环境变量（资源命名空间等），隔离测试端口/缓存/临时目录。 */
   readonly env?: Readonly<Record<string, string>>
   /** OpenCode 全局数据目录；设置后配置优先读全局抽取副本，日志也只写全局 data，不污染项目目录。 */
@@ -173,7 +175,14 @@ function prepareTaskStages(task: Task, options: StageRunOptions) {
   const root = resolve(options.workdir ?? options.projectRoot)
   const logs = runDirectory(options.projectRoot, options.dataDirectory)
   const prior = task.evidence ?? []
-  const passed = new Set(prior.filter((item) => item.verdict === "pass").map((item) => item.stage))
+  const passed = new Set(
+    prior
+      .filter(
+        (item) =>
+          item.verdict === "pass" && (options.worktreeID === undefined || item.worktreeID === options.worktreeID),
+      )
+      .map((item) => item.stage),
+  )
   const stages: PreparedStage[] = []
   for (const stage of pipeline.stages) {
     if (passed.has(stage.code)) continue
@@ -192,7 +201,7 @@ export function runTaskStages(task: Task, options: StageRunOptions, now = Date.n
   const { root, logs, stages } = prepareTaskStages(task, options)
   const evidence: StageEvidence[] = []
   for (const { stage, attempt } of stages) {
-    const done = runStageSync(stage, task, root, logs, attempt, now, options["env"])
+    const done = runStageSync(stage, task, root, logs, attempt, now, options["env"], options.worktreeID)
     evidence.push(done)
     if (done.verdict !== "pass") {
       return {
@@ -234,7 +243,7 @@ export async function runTaskStagesAsync(
   const evidence: StageEvidence[] = []
   try {
     for (const { stage, attempt } of stages) {
-      const done = await runStageAsync(stage, task, root, logs, attempt, now, options["env"])
+      const done = await runStageAsync(stage, task, root, logs, attempt, now, options["env"], options.worktreeID)
       evidence.push(done)
       if (done.verdict !== "pass") {
         return {
@@ -277,6 +286,7 @@ function buildStageEvidence(
   now: number,
   exitCode: number,
   log: string,
+  worktreeID?: string,
 ): StageEvidence {
   const artifacts = collectArtifactPaths(stage.assert)
     .map((path) => artifact(path, root))
@@ -309,6 +319,7 @@ function buildStageEvidence(
     logPath,
     logSha256: sha256(log),
     ...(detail ? { detail } : {}),
+    ...(worktreeID === undefined ? {} : { worktreeID }),
     at: now,
   }
 }
@@ -331,6 +342,7 @@ function runStageSync(
   attempt: number,
   now: number,
   extraEnv?: Readonly<Record<string, string>>,
+  worktreeID?: string,
 ): StageEvidence {
   const { runDir, logPath } = stagePaths(stage, task, logs, attempt)
   mkdirSync(runDir, { recursive: true })
@@ -351,7 +363,7 @@ function runStageSync(
   // spawnSync 超时/超限/启动失败时可能仍返回 status=0（例如子进程捕获 SIGTERM 后 exit 0），
   // 但 error 已存在；一律映射为非零退出码，不能把失败/超时误记为 pass。
   const exitCode = result.error !== undefined ? 127 : (result.status ?? 127)
-  return buildStageEvidence(stage, task, root, runDir, logPath, attempt, now, exitCode, log)
+  return buildStageEvidence(stage, task, root, runDir, logPath, attempt, now, exitCode, log, worktreeID)
 }
 
 /**
@@ -475,11 +487,12 @@ async function runStageAsync(
   attempt: number,
   now: number,
   extraEnv?: Readonly<Record<string, string>>,
+  worktreeID?: string,
 ): Promise<StageEvidence> {
   const { runDir, logPath } = stagePaths(stage, task, logs, attempt)
   await ensureRunDir(runDir)
   const result = await spawnStageAsync(stage, root, extraEnv)
   const log = formatStageLog(result)
   await writeFile(logPath, log, "utf8")
-  return buildStageEvidence(stage, task, root, runDir, logPath, attempt, now, result.status ?? 127, log)
+  return buildStageEvidence(stage, task, root, runDir, logPath, attempt, now, result.status ?? 127, log, worktreeID)
 }

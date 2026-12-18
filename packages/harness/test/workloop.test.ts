@@ -846,6 +846,40 @@ backoff_s = 10
     expect(config.stages.map((stage) => stage.code)).toEqual(["earlier", "later"])
     expect(config.stages[1]?.fallback_plan_json).toBe('{"action":"retry","note":"safe"}')
   })
+
+  test("preserves shared TOML scalar edge cases and E_CONFIG_* errors", () => {
+    const escaped = parsePipeline(
+      source('').replace('assert = ["exit == 0"]', 'assert = ["a\\nb\\"c\\\\d"]'),
+    )
+    expect(escaped.stages[0]?.assert).toEqual(['a\nb"c\\d'])
+    expect(parsePipeline(source("")).project_coupled_patterns).toEqual([])
+    expect(parsePipeline(source("").replace('assert = ["exit == 0"]', "assert = []")).stages[0]?.assert).toEqual([])
+
+    const withInline = parsePipeline(
+      source('fallback_plan_json = { "action" = "retry", note = "safe", }'),
+    )
+    expect(withInline.stages[0]?.fallback_plan_json).toBe('{"action":"retry","note":"safe"}')
+
+    // 流水线配置保留严格数组解析：尾逗号/空项不再被静默跳过，且内联表语法错误使用 E_CONFIG_SYNTAX。
+    expect(() =>
+      parsePipeline(source("").replace('cmd = ["sh", "-c", "true"]', 'cmd = ["sh",]')),
+    ).toThrow(/E_CONFIG_TYPE: L\d+: 字符串必须用双引号/)
+    expect(() =>
+      parsePipeline(source("").replace('cmd = ["sh", "-c", "true"]', 'cmd = ["sh",, "true"]')),
+    ).toThrow(/E_CONFIG_TYPE: L\d+: 字符串必须用双引号/)
+    expect(() =>
+      parsePipeline(source("").replace('cmd = ["sh", "-c", "true"]', 'cmd = ["sh]')),
+    ).toThrow(/E_CONFIG_TYPE: L\d+: 字符串未闭合/)
+    expect(() =>
+      parsePipeline(source("").replace('cmd = ["sh", "-c", "true"]', 'cmd = ["sh"')),
+    ).toThrow(/E_CONFIG_TYPE: L\d+: 需要字符串数组/)
+    expect(() => parsePipeline(source('fallback_plan_json = { action "retry" }'))).toThrow(
+      /E_CONFIG_SYNTAX: L\d+: 内联表缺 : 或 =/,
+    )
+    expect(() => parsePipeline(source('fallback_plan_json = { action = "retry"'))).toThrow(
+      /E_CONFIG_TYPE: L\d+: 字符串必须用双引号/,
+    )
+  })
 })
 
 describe("native workloop evidence pipeline", () => {
