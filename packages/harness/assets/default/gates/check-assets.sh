@@ -80,7 +80,7 @@ fi
 # 角色可调度性：agent 定义了但不在 Task 可调 subagent 列表 = 永远跑不了
 # 判据来源：harness-keeper.md 存在、frontmatter 合法、check-assets 通过，
 #           但 Task 工具的 subagent_type 列表里没有它 → 一次都没跑过
-DISPATCHABLE="architect-reviewer critic product-manager qa-reviewer senior-dev"
+DISPATCHABLE="architect-reviewer critic product-manager qa-reviewer senior-dev security-reviewer"
 for f in "$CFG"/agent/*.md; do
   [ -f "$f" ] || continue
   n=$(basename "$f" .md)

@@ -23,8 +23,11 @@
 ├── tools/                    多工具适配（文档；脚本在 scripts/）
 │   ├── REGISTRY.md
 │   └── LOADER-BEHAVIOR.md
-├── agents/                   工具特有的 subagent 定义（symlink 出去）
-├── skills/                   工具特有的 skill 定义（symlink 出去）
+├── shared/                   通用规范单一源（contract.md / reviewer-duty.md / reviewer-brief.md）
+├── agents/                   工具特有的 subagent 定义（6 评审专家，含 security-reviewer）
+├── skills/                   工具特有的 skill 定义（含 review-panel / evaluation / team / doc-freshness）
+├── team/                     团队角色模板、proof/ownership/预算模板、worktree helper
+├── specialties/              语言/框架/项目专项分层覆盖（项目实例在项目 harness specialties/）
 └── memory/
     ├── feedback/*.md         行为卡片（跨栈）
     ├── reference/            通用技术参考

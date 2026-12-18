@@ -71,6 +71,7 @@ today = datetime.date.today()
 MANAGED_GLOBAL = [
     "harness/*.md", "harness/**/*.md",
     "skills/*/SKILL.md", "skills/*/templates/*.md",
+    "shared/*.md", "team/**/*.md", "specialties/**/*.md",
     "stacks/*.md", "stacks/**/*.md",
     "tools/*.md",
     "MEMORY.md", "README.md", "SCHEMA.md",

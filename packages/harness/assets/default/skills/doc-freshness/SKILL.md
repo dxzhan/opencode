@@ -60,6 +60,10 @@ description: 文档保鲜体系：所有设计/规则/使用文档的新建、�
 - **其他 skill 产出文档**：MUST 在产出后调用本流程（`--sync` 登记 + 核实），
   并在自己的 SKILL.md 声明 `- **文档产出**：via doc-freshness`。
   不产出文档的写 `none`。这条由判据 F 机械判定。
+- **评审/团队/评估体系联动**：`review-panel` 的 `review-history.md`/`evidence/<round>/**`/研究摘要、
+  `team` 的 ownership/worktree-brief/proof-bundle/token-budget 与 dispatch-log、`evaluation` 的报告/基线/评分表、
+  以及 `shared/`/`team/`/`specialties/` 新资产，均为受管文档产出：按现实核实正文后同一轮 `--sync` 登记，
+  只追加 evidence/台账可在项目登记表标 `ledger`；不得另建平行登记或只改日期过门禁。
 - **收尾全清单**（测试 → 文档 → 提炼 → 索引）：`~/.ai/harness/closure.md`；
   本 skill 管其中「文档」的登记与保鲜。
 - **living 双视图**（需求/设计在项目内的落点）：`~/.ai/harness/openspec-native.md`。

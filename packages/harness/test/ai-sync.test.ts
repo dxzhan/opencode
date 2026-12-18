@@ -9,6 +9,7 @@ import {
   aiSyncPendingDir,
   doctorHarnessHome,
   harnessAiSyncStatus,
+  materializedDefaultFiles,
   resolveHarnessSyncConflict,
   restoreHarnessSyncedFile,
   syncHarnessHome,
@@ -44,7 +45,16 @@ describe("~/.ai sync / doctor / internalized default fallback", () => {
       expect(result.manifest.bundleVersion).toBe("test-1")
       expect(existsSync(join(root, "harness", "AGENTS.md"))).toBe(true)
       expect(existsSync(join(root, "agents", "critic.md"))).toBe(true)
+      expect(existsSync(join(root, "agents", "security-reviewer.md"))).toBe(true)
+      expect(existsSync(join(root, "shared", "contract.md"))).toBe(true)
+      expect(existsSync(join(root, "shared", "reviewer-duty.md"))).toBe(true)
+      expect(existsSync(join(root, "shared", "reviewer-brief.md"))).toBe(true)
+      expect(existsSync(join(root, "team", "roles", "worker.md"))).toBe(true)
+      expect(existsSync(join(root, "team", "scripts", "review-worktree.sh"))).toBe(true)
+      expect(existsSync(join(root, "specialties", "languages", "typescript.md"))).toBe(true)
       expect(existsSync(join(root, "skills", "review-panel", "SKILL.md"))).toBe(true)
+      expect(existsSync(join(root, "skills", "evaluation", "SKILL.md"))).toBe(true)
+      expect(existsSync(join(root, "skills", "team", "SKILL.md"))).toBe(true)
       // 旧可执行目录不再默认下沉，避免与新原生实现双真源。
       expect(existsSync(join(root, "scripts", "loop-tick.py"))).toBe(false)
       expect(existsSync(join(root, "gates", "check-loop-heartbeat.sh"))).toBe(false)
@@ -57,7 +67,35 @@ describe("~/.ai sync / doctor / internalized default fallback", () => {
       const agents = readHarnessAgents(join(base, "still-missing"), project)
       expect(skills.some((skill) => skill.id === "review-panel")).toBe(true)
       expect(agents.some((agent) => agent.id === "critic")).toBe(true)
+      expect(agents.some((agent) => agent.id === "security-reviewer")).toBe(true)
       expect(existsSync(join(base, "still-missing"))).toBe(false)
+    })
+  })
+
+  test("已有 ~/.ai 升级：自动补齐安全专家/shared/team/specialties 与评估技能，保留用户改动为 pending", async () => {
+    await withRoot(async (base) => {
+      const root = join(base, "ai")
+      const v1 = {
+        "agents/critic.md": "old critic default\n",
+        "agents/qa-reviewer.md": "old qa default\n",
+        "skills/review-panel/SKILL.md": "old panel\n",
+      }
+      await syncHarnessHome({ root, defaults: v1, now: 1_000, bundleVersion: "old" })
+      await writeFile(join(root, "agents", "qa-reviewer.md"), "user qa custom\n", "utf8")
+      const current = await materializedDefaultFiles()
+      const upgraded = await syncHarnessHome({ root, defaults: current, now: 2_000, bundleVersion: "new" })
+      expect(upgraded.updated).toContain("agents/critic.md")
+      expect(upgraded.updated).toContain("skills/review-panel/SKILL.md")
+      expect(upgraded.added).toContain("agents/security-reviewer.md")
+      expect(upgraded.added).toContain("shared/contract.md")
+      expect(upgraded.added).toContain("team/roles/worker.md")
+      expect(upgraded.added).toContain("specialties/languages/typescript.md")
+      expect(upgraded.added).toContain("skills/evaluation/SKILL.md")
+      expect(upgraded.added).toContain("skills/team/SKILL.md")
+      expect(upgraded.conflicts).toContain("agents/qa-reviewer.md")
+      expect(await readFile(join(root, "agents", "qa-reviewer.md"), "utf8")).toBe("user qa custom\n")
+      expect(await readFile(join(root, "agents", "security-reviewer.md"), "utf8")).toContain("你的唯一职责")
+      expect(await readFile(join(root, "shared", "contract.md"), "utf8")).toContain("PASS | FAIL | SKIP | UNKNOWN")
     })
   })
 

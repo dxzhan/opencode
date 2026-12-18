@@ -7,7 +7,7 @@ A="${AGENT_DIR:-$HOME/.config/opencode/agent}"
 fail=0
 echo "── 评审角色差异化 ──"
 TOTAL=0
-for f in "$A"/{critic,architect-reviewer,qa-reviewer,senior-dev,harness-keeper,product-manager}.md; do
+for f in "$A"/{critic,architect-reviewer,qa-reviewer,senior-dev,harness-keeper,product-manager,security-reviewer}.md; do
   [ -f "$f" ] || continue
   n=$(basename "$f" .md)
   # 必须有「唯一职责」段

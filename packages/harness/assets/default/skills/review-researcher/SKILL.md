@@ -5,7 +5,13 @@ description: 评审前置研究：联网搜最近 5 年的高赞文章、论文�
 
 # 评审研究型技能（Review Researcher）
 
-- **文档产出**：via doc-freshness（调研笔记与外部依据摘要属于文档，按它登记）
+- **文档产出**：via doc-freshness（调研笔记与外部依据摘要属于文档，按它登记；研究摘要与来源落盘 evidence/research.md
+  后经 `check-freshness.sh --sync` 登记）
+- **统一契约**：名称/枚举/证据等级按 `~/.ai/shared/contract.md`：
+  外部来源证据等级用 `SourceLevel`（`verified|single_sample|external|experience`）；本文件 A-D 仅为来源质量分级，
+  不得与 `SourceLevel` 混用。检索元数据未提供的 stars/引用数/作者 MUST 写「未取得」，严禁编造。
+- **检索范围（2026-12-18 用户要求）**：优先最近 5 年高赞文章、高引用/顶会论文、GitHub 相关 Top10 仓库；
+  每份研究摘要至少给出检索关键词/日期/可核对链接（或明确无网络时的降级说明）。
 在评审前进行外部最佳实践研究，确保评审建议基于行业最新共识而非纯经验判断。
 
 ## 触发条件

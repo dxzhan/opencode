@@ -7,8 +7,11 @@
 ## 1. 三层结构
 
 ```
+L0 通用规范   ~/.ai/shared/（contract / reviewer-duty / reviewer-brief）
 L1 全局内核   ~/.ai/harness/  ~/.ai/stacks/  ~/.ai/memory/feedback/
               与语言、框架、领域都无关的判据与纪律
+团队/专家     ~/.ai/agents/（6 评审 agent）· ~/.ai/skills/{review-panel,evaluation,team} · ~/.ai/team/
+专项覆盖层    ~/.ai/specialties/{languages,frameworks,projects}（项目专项落项目 harness specialties/）
 
 L2 技术栈层   ~/.ai/stacks/<stack>/STACK.md
               只在该栈成立的失效形态与环境事实

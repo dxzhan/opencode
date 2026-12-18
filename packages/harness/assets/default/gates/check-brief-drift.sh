@@ -3,7 +3,8 @@
 # 判据：摘要是"指针不是副本"（core-rules §四）—— 但摘要漏了动作就等于动作不存在
 set -uo pipefail
 # 契约（~/.ai/gates/CONTRACT.md）：check-brief-drift.sh｜无参数｜0=通过 1=有问题｜brief-drift: OK
-S="${SHARED_DIR:-$HOME/.config/opencode/shared}"
+S="${SHARED_DIR:-$HOME/.ai/shared}"
+if [ ! -f "$S/reviewer-duty.md" ] && [ -d "$HOME/.config/opencode/shared" ]; then S="$HOME/.config/opencode/shared"; fi
 fail=0
 echo "── 共享动作摘要一致性 ──"
 D="$S/reviewer-duty.md"; B="$S/reviewer-brief.md"

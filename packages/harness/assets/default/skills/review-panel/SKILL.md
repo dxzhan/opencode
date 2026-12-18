@@ -1,12 +1,32 @@
 ---
 name: review-panel
-description: 多专家评审小组：召集 5 个角色分维度挑错、去重裁决、统一修订、留痕并提炼进化。Use when the user asks for a review, a second opinion, a design critique, or a pre-archive check on specs/requirements/architecture/rules. Examples: "评审这个方案", "帮我挑挑毛病", "过一遍评审", "这个设计有没有问题", "归档前评审一下".
+description: 多专家评审小组：召集 6 个角色（含安全专家）在独立 worktree 分维度挑错、主持人/lead 统筹共识与单一源、去重裁决、评估与演化留痕。Use when the user asks for a review, a second opinion, a design critique, or a pre-archive check on specs/requirements/architecture/rules. Examples: "评审这个方案", "帮我挑挑毛病", "过一遍评审", "这个设计有没有问题", "归档前评审一下".
 ---
 
 # 评审小组（Review Panel）
 
-- **文档产出**：via doc-freshness（评审记录与修订留痕属于文档，按它登记）
-主 Agent 担任主持人，负责召集、去重、裁决与文档落地。角色定义位于 `.opencode/agent/`：`critic`（反对者）、`product-manager`（产品经理）、`architect-reviewer`（架构师）、`qa-reviewer`（QA）、`senior-dev`（高级开发）。
+- **文档产出**：via doc-freshness（评审记录、`review-history.md`、`evidence/<round>/**`、研究摘要、修订留痕
+  全部经它登记；收尾必须按现实核实后跑 `check-freshness.sh --sync` + 无参数门禁 0，不另建登记表）
+- **术语/枚举单一源**：`~/.ai/shared/contract.md`（角色 ID、`severity`、`evidence_status`、`Verdict` 等）；
+  全局要求/约束/最终裁决由主持人/lead 统筹共识后只落一份权威源，专家只提发现与证据。
+主 Agent 担任主持人（review chair / team lead），负责召集、去重、裁决、统一共识与文档落地。角色定义位于 `~/.ai/agents/`：`critic`（反对者）、`product-manager`（产品专家）、`architect-reviewer`（架构师）、`qa-reviewer`（QA）、`senior-dev`（高级开发）、`security-reviewer`（安全与逻辑专家）。
+
+## 固定体系与单一源（2026-12-18）
+
+- **通用规范**：`~/.ai/shared/reviewer-duty.md`（唯一原文）与 `~/.ai/shared/reviewer-brief.md`（受校验摘要）；
+  所有角色继承，MUST NOT 在各角色/prompt 复制正文造成漂移。
+- **角色专项**：`~/.ai/agents/*.md`（只写独占职责/专项清单/输出格式）。
+- **语言/框架/项目专项**：`~/.ai/specialties/{languages,frameworks,projects}/*.md` 与项目 harness
+  `specialties/*.md`（旧 `.ai` 只读回退）；主持人按 `STACKS.md`/依赖/文件语言注入命中项，未命中写「专项未覆盖」。
+- **团队与 worktree**：`~/.ai/skills/team/SKILL.md` + `~/.ai/team/README.md`。每个评审者在**独立只读
+  detached worktree**（同一冻结 base）评审、互不读取报告；worker 在独立 branch+worktree 按 ownership 实施；
+  verifier 独立证伪；清理/合并权唯一归 lead。
+- **全局要求/约束与共识单一源**：凡跨专家/跨文档的全局要求、约束、优先级、字段/接口口径与裁决结论，
+  由**主持人/team lead 统筹汇总各专家意见并要求形成共识**，最终只落一份权威源（`docs/reviews/review-history.md`/
+  规格/裁决文档/项目 decisions 等），评审输出只引用、不各写一份；有分歧必须显式列正反、裁决与未决项
+  （未决标 `UNKNOWN` + 下一步 owner），不能制造重复定义或含糊并存的多个口径。
+- **评估与成本**：评分/去偏/校准按 `~/.ai/skills/evaluation/SKILL.md`；token/预算与风险路由见「召集的 token 纪律」。
+  详细设计与外部证据见 `docs/design/team-review-system.md`。
 
 ## 重入协议（LLM 重入时必须执行）
 
@@ -135,8 +155,8 @@ description: 多专家评审小组：召集 5 个角色分维度挑错、去重�
 
 0. **重入检查（必须）**：阅读 `docs/reviews/review-history.md`，了解评审进展，确定本轮评审范围
 1. **召集前研究（强制）**：主持人根据评审领域，使用 websearch 搜索相关最佳实践，分析 GitHub Top 10 项目，生成研究摘要供各角色参考
-2. **召集（token 纪律）**：见下方「召集的 token 纪律」。**派发模式（并行/串行）MUST 先问用户，默认串行**；派出 SUBAGENT，prompt 中指明：评审对象文件路径（按上方文档地图选择）、本轮特别关注点、**研究摘要**、**已修复清单**（从 review-history.md 提取）、输出格式（编号发现 ≤8~10 条，每条含 位置/问题/外部最佳实践/建议修法）。
-   - **派发前先探活**（W 规则见 `~/.ai/memory/feedback/waste-prevention.md`）：先派 **1 个**角色，确认返回可用再并行其余；一次性派 5 个而端点不可用时 5 次全空转（2026-10-22 实际发生）。
+2. **召集（token 纪律）**：见下方「召集的 token 纪律」。默认串行；高价值高风险变更在预算允许时可在**各自独立只读 worktree** 中并行，**不反复询问用户选择派发模式**（只有需人类裁决/权限升级才问）。派出 SUBAGENT，prompt 中指明：冻结 base commit、独立 worktree 路径、评审对象文件路径/切片（按上方文档地图/专项选择）、本轮特别关注点、**研究摘要**、**已修复清单**（从 review-history.md 提取）、共享动作摘要、输出格式（编号发现 ≤8~10 条，每条含 位置/问题/证据状态/外部最佳实践/建议修法）。
+   - **派发前先探活**（W 规则见 `~/.ai/memory/feedback/waste-prevention.md`）：先派 **1 个**角色，确认返回可用再并行其余；一次性派 6 个而端点不可用时 6 次全空转（2026-10-22 实际发生）。按风险路由跳过无关角色时记录理由与覆盖缺口。
    - **每次派发 MUST 同时启动超时看门狗**（机械判据，见 `~/.ai/memory/feedback/subagent-dispatch-watchdog.md`）：
      `bash ~/.ai/scripts/subagent-watchdog.sh --dir <evidence轮目录> --role <角色名> --timeout-min <N>` 后台运行。
      角色原文落盘为成功（rc=0）；超时 rc=2 会写 `<role>.TIMEOUT`，失败 rc=3 读 `<role>.FAILED`。
@@ -151,20 +171,23 @@ description: 多专家评审小组：召集 5 个角色分维度挑错、去重�
      期间会话停住且无机械判据。超时/失败 ⇒ 记「未覆盖」、停止等待，最多串行重试 1 次；
      不得把「已派发」写成「已评审」。
    - **验证口径**：评审建议里要求「重跑全部测试/整轮构建」的，MUST 先按 W1–W6 判断是否为重复成本；缺判据支撑的全量重跑降级为「建议」，不进本轮执行清单。
-3. **裁决**：主持人对全部发现逐条去重后裁决——采纳 / 部分采纳 / 降级 / 驳回，并说明理由。冲突发现以"全局影响更大者"优先；**外部最佳实践支撑的发现优先采纳**。
+3. **裁决与共识**：主持人对全部发现逐条去重后裁决——采纳 / 部分采纳 / 降级 / 驳回，并说明理由；对全局要求/约束、跨文档口径与冲突项，主持人/team lead MUST 统筹各专家形成明确共识：列出分歧、证据与最终裁决，只写入**单一权威源**（评审记录/规格/decisions），避免重复定义、口径并存或含糊推回用户。冲突发现以"全局影响更大者"优先；**外部最佳实践支撑且证据可复验的发现优先采纳**；必要分歧可交独立 verifier 复核。
 
    **不同角色的发现不同权**（防止 token 成本最高的角色声音最大）：
 
    | 来源 | 裁决基准 |
    |---|---|
-   | 全部 5 个角色 | 判据 + 影响面；**涉及机制有效性的主张 MUST 附实测命令输出**，否则降级为「待验证」 |
+   | 全部 6 个角色 | 判据 + 影响面；**涉及机制有效性的主张 MUST 附实测命令输出**，否则降级为「待验证」 |
    | 任何角色 | **MUST 附可机械判定的判据**；无判据的意见 MUST 驳回 |
 
    > 角色不是权威。加了角色不等于加了判据 —— **无判据的意见仍然驳回**。
 4. **修订**：按裁决结果统一修订文档；跨文档引用规范为 `<文件名> §x.x`。
-5. **收敛复扫**：grep 复扫残留矛盾词、引用完整性。未收敛则回到第 1 步（最多 3 轮，仍不收敛则升级人工裁决）。
+5. **收敛复扫**：grep 复扫残留矛盾词、重复定义/近义枚举/引用完整性；按 `shared/contract.md` 对齐名称与枚举。
+   未收敛则回到第 1 步（最多 3 轮，仍不收敛则升级人工裁决）。
 6. **留痕**：重大分歧与驳回理由写入对应 change 的 `evidence/`（无活跃 change 时写入 `docs/reviews/`）；**研究来源与关键发现记入 evidence/research.md**。**各角色发现 MUST 在派发返回后立即落盘**（`evidence/` 或 `/tmp`，按角色分文件），MUST NOT 只留在 Task 返回里 —— 返回可截断，截断即发现丢失（本项目 2026-09-30 实际发生：5 份评审原文需从 opencode.db 找回）。
-7. **更新历史（必须）**：评审完成后更新 `docs/reviews/review-history.md`，记录本轮发现、修复状态、覆盖范围。
+7. **更新历史（必须）**：评审完成后更新 `docs/reviews/review-history.md`，记录本轮发现、修复状态、覆盖范围；
+   同步更新本轮文档登记（**文档保鲜联动**：逐份核实后 `bash ~/.ai/gates/check-freshness.sh --sync` + 无参数门禁 0；
+   证据/日志类可在项目 `docs/doc-registry.tsv` 标 `ledger`，其他文档按默认类别登记，MUST NOT 只刷日期或漏登）。
 8. **教训提炼（必须）**：见下方「教训提炼与进化」。
 9. **进化落位（必须）**：把上一步的产出按层归属写进 harness 或项目（见下方「进化落位」）。
 
@@ -186,17 +209,16 @@ description: 多专家评审小组：召集 5 个角色分维度挑错、去重�
 
 ## 召集的 token 纪律
 
-> **问题（实测）**：5 个角色各自读 `reviewer-duty.md` 89 行 = **445 行重复**，
+> **问题（实测）**：多个角色各自读 `reviewer-duty.md` 全文 = N 倍重复，
 > 占角色总成本的 50%。而这些内容对每个角色**完全相同**。
 
-### MUST：派发模式先问用户（默认串行）
+### MUST：派发模式由主持人按预算/风险自动决定（默认串行）
 
-- 派发前 MUST **询问用户**选：并行（快，但 5 并发会触发服务端限流）或**串行**（逐角色单发，可靠）。
-  **未问即并行 = 违规。**
-- 默认取**串行**。实测（2026-10-19）：5 角色并行**全部** `Rate limit exceeded`、0 产物；
-  改串行单发后 5/5 成功。
-- 单角色失败 MUST 串行重试；回执被中断但产物文件已落盘 ⇒ **以落盘内容为准**，MUST NOT 重派
-  （重派产生第二份产出；两份不一致时无法判定哪份有效）。
+- **不再就派发模式反复询问用户**：默认**串行**（逐角色单发，可靠）；仅当变更高风险且预算允许、
+  能保证每个评审者在独立只读 worktree 中互不影响时，才并行派发相关角色；跳过无关角色须记录理由/覆盖缺口。
+- 实测（2026-10-19）：多角色并行全部 `Rate limit exceeded`、0 产物；改串行单发后成功。
+- 单角色失败按预算串行重试（默认 ≤1 次）；回执被中断但产物文件已落盘 ⇒ **以落盘内容为准**，
+  MUST NOT 重派（重派产生第二份产出；两份不一致时无法判定哪份有效）。
 
 ### MUST：子代理模型顺序（free 优先 → DeepSeek 回落）
 
@@ -250,9 +272,9 @@ MUST NOT 回落到其它付费模型，MUST NOT 在额度不足时无限重试 f
   4. 本角色定义由平台自动注入，无需在 prompt 重复
 ```
 
-**MUST NOT** 在 prompt 里复制 `reviewer-duty.md` 全文 —— 5 份副本 = 漂移。
+**MUST NOT** 在 prompt 里复制 `reviewer-duty.md` 全文 —— 6 份副本 = 漂移。
 
-**MUST NOT** 让 5 个角色都读全部目标文档 —— 按维度切片：
+**MUST NOT** 让 6 个角色都读全部目标文档 —— 按维度切片：
 
 | 角色 | 该读什么 | 不该读什么 |
 |---|---|---|
@@ -261,6 +283,7 @@ MUST NOT 回落到其它付费模型，MUST NOT 在额度不足时无限重试 f
 | qa | 目标 change 的 spec + tasks + 判据条款 | 其他 change 的实现细节 |
 | senior-dev | 目标 change 的 tasks + 仓库实际状态 | 其他 change |
 | product-manager | 需求文档 + 目标 change 的 proposal | 架构实现细节 |
+| security-reviewer | 变更 diff + 信任边界/鉴权/数据处理/依赖/脚本路径 | 无关模块的业务背景 |
 
 **判据**：若一个角色读了 3 个 change 的全部文件，它大概率在做别人的活。
 
@@ -270,7 +293,7 @@ MUST NOT 回落到其它付费模型，MUST NOT 在额度不足时无限重试 f
 **漏派时 MUST 在 review-history 记录「本轮只派了 X，漏 Y，原因 Z」** ——
 MUST NOT 让「漏派」看起来像「评审完成」。
 
-> **实例（2026-09-29 真实发生）**：首轮评审有 5 个可调角色，实际只派了 2
+> **实例（2026-09-29 真实发生）**：首轮评审有多个可调角色，实际只派了 2
 > （QA + 架构师）。PM 的「用户价值/范围」维度 0 覆盖，架构师也自报
 > 「未覆盖 30/40/50/60 五份提案」。轮次却看起来完成了。
 
@@ -280,7 +303,7 @@ MUST NOT 让「漏派」看起来像「评审完成」。
 **agent 文件存在 + frontmatter 合法 ≠ 可调度**（本 harness 真实踩过：
 `harness-keeper.md` 两项都过，但一次都没跑起来）。
 
-当前可调列表：`architect-reviewer` `critic` `product-manager` `qa-reviewer` `senior-dev`
+当前可调列表：`architect-reviewer` `critic` `product-manager` `qa-reviewer` `senior-dev` `security-reviewer`
 （`~/.ai/gates/check-assets.sh` 会校验声明的角色是否在列表内）。
 
 ## 覆盖追踪（Coverage Tracking）
@@ -333,6 +356,7 @@ MUST NOT 让「漏派」看起来像「评审完成」。
 | `product-manager` 产品专家 | **用户价值 + 范围控制 + 需求扩展项** | 总是 | 竞品对比 + 6 条扩展项判据 |
 | `qa-reviewer` QA | **判据可判定性**：不可测指标、不可复验验收、组合爆炸、假通过路径、不可达分支 | 总是 | 可测性四问（定义/分子分母/数据源/自动测量） |
 | `senior-dev` 高级开发 | **明日开工卡点**：信息缺失、伪可实施、空转代码、与仓库冲突、工具链不匹配 | 总是 | `ls`/`grep` 核对仓库实际 |
+| `security-reviewer` 安全专家 | **安全与逻辑刚性边界**：信任边界/注入面/路径逃逸/鉴权口径/敏感数据/资源滥用 | 触碰代码、鉴权、数据处理、配置/依赖时必派 | 攻击者视角三层清单 + 反例/确定性扫描 |
 
 > **角色不是标签，是互斥的发现类型。** 若两个角色在同一份文档上会报出同一条发现，
 > 说明职责未分化 —— 主持人 MUST 合并或重写它们的「唯一职责」段。
@@ -343,7 +367,7 @@ MUST NOT 让「漏派」看起来像「评审完成」。
 
 ## 教训提炼与进化
 
-> **为什么多专家评审必须带这一步**：5 个角色从 5 个角度挑错，产出的是**被评审对象的缺陷**。
+> **为什么多专家评审必须带这一步**：6 个角色从 6 个角度挑错，产出的是**被评审对象的缺陷**。
 > 但评审过程本身也在暴露**我们评审机制的缺陷** —— 这次为什么没更早发现？是门禁缺失？
 > 是判据不明？还是层归属错了？**这部分产出不沉淀，下一轮还会犯同样的漏。**
 >
@@ -519,13 +543,11 @@ MUST NOT 让「漏派」看起来像「评审完成」。
 
 ### 首次使用
 
-1. 在项目根目录创建 `.opencode/agent/` 目录
-2. 复制或创建以下 agent 定义文件：
-   - `critic.md`（反对者）
-   - `product-manager.md`（产品经理）
-   - `architect-reviewer.md`（架构师）
-   - `qa-reviewer.md`（QA）
-   - `senior-dev.md`（高级开发）
+1. 新部署直接使用 workloop 默认资产同步到 `~/.ai/agents/`（`~/.config/opencode/agent` 指向该目录）；
+   老部署可由 `harness sync` 补齐或手动创建 `~/.ai/agents/`。
+2. 角色定义由默认资产提供：`critic.md`、`product-manager.md`、`architect-reviewer.md`、`qa-reviewer.md`、
+   `senior-dev.md`、`security-reviewer.md`；通用纪律在 `~/.ai/shared/reviewer-duty.md`，
+   语言/框架/项目专项在 `~/.ai/specialties/` 与项目 harness `specialties/`。
 3. 创建 `docs/reviews/` 目录用于存储评审历史
 4. 首次评审后，系统会自动创建 `review-history.md`
 
