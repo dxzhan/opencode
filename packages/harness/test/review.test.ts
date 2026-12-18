@@ -137,6 +137,8 @@ describe("native review roles and task split", () => {
       expect(all[0]!.prompt).toContain("Only the diff in packages/sync is in scope.")
       expect(all[0]!.prompt).toContain(join(globalHome, "agents", "critic.md"))
       expect(all.every((item) => item.prompt.includes("无发现"))).toBe(true)
+      expect(all.every((item) => item.prompt.includes("review-json"))).toBe(true)
+      expect(all.every((item) => item.prompt.includes("evidence_status"))).toBe(true)
 
       const selected = splitReviewTask({ roles, task: "Review", selected: ["qa-reviewer", "critic", "qa-reviewer"] })
       expect(selected.map((item) => item.role)).toEqual(["qa-reviewer", "critic"])

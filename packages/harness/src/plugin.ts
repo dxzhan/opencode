@@ -62,6 +62,7 @@ import { collectObservation, renderObservationMarkdown } from "./observe.js"
 import { readHarnessAgents, readHarnessSkills } from "./registry.js"
 import { redactSecrets } from "./redact.js"
 import { collectRoleConclusion, readReviewRoles, splitReviewTask } from "./review.js"
+import { parseReviewConclusion } from "./review-contract.js"
 import {
   autonomyConfigPath,
   autonomyStateKey,
@@ -1473,11 +1474,24 @@ export const Plugin = define({
                       if (wait) yield* ctx.session.wait({ sessionID })
                       const messages = yield* ctx.session.context({ sessionID })
                       const conclusion = collectRoleConclusion(messages)
+                      if (conclusion === undefined) {
+                        return { role: ref.role, sessionID: ref.sessionID, status: "empty" as const }
+                      }
+                      const parsed = parseReviewConclusion(conclusion)
+                      if (!parsed.ok) {
+                        return {
+                          role: ref.role,
+                          sessionID: ref.sessionID,
+                          status: "failed" as const,
+                          conclusion,
+                          error: `review contract invalid: ${parsed.error}`,
+                        }
+                      }
                       return {
                         role: ref.role,
                         sessionID: ref.sessionID,
-                        status: conclusion === undefined ? ("empty" as const) : ("completed" as const),
-                        ...(conclusion === undefined ? {} : { conclusion }),
+                        status: "completed" as const,
+                        conclusion,
                       }
                     }).pipe(
                       Effect.catchCause((cause) =>
@@ -1518,11 +1532,24 @@ export const Plugin = define({
                         yield* ctx.session.wait({ sessionID: created.id })
                         const messages = yield* ctx.session.context({ sessionID: created.id })
                         const conclusion = collectRoleConclusion(messages)
+                        if (conclusion === undefined) {
+                          return { role: assignment.role, sessionID: String(created.id), status: "empty" as const }
+                        }
+                        const parsed = parseReviewConclusion(conclusion)
+                        if (!parsed.ok) {
+                          return {
+                            role: assignment.role,
+                            sessionID: String(created.id),
+                            status: "failed" as const,
+                            conclusion,
+                            error: `review contract invalid: ${parsed.error}`,
+                          }
+                        }
                         return {
                           role: assignment.role,
                           sessionID: String(created.id),
-                          status: conclusion === undefined ? ("empty" as const) : ("completed" as const),
-                          ...(conclusion === undefined ? {} : { conclusion }),
+                          status: "completed" as const,
+                          conclusion,
                         }
                       }).pipe(
                         Effect.catchCause((cause) =>

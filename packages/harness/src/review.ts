@@ -82,6 +82,36 @@ function buildPrompt(role: ReviewRole, input: Pick<SplitReviewTaskInput, "task" 
     "- 有判据的发现附可复验命令/输出摘要或带证据等级的外部来源；没有发现时按三态写明已检查范围或未覆盖原因，明确写「无发现」时不得掩盖未检查。",
     "- 不得报告已修复的问题，不得虚构行号/命令输出/引用或问题凑数；全局要求/约束与最终共识由主持人（lead）汇总并落单一权威源。",
     "- 单份产出默认 ≤4KB（硬上限 8KB），不回抄源码/文档正文。",
+    "",
+    "## 结构化输出（MUST，机械校验）",
+    "最终回复末尾必须附 ```review-json 代码块，字段与枚举严格按 `~/.ai/shared/contract.md`：",
+    "```json",
+    JSON.stringify(
+      {
+        role: role.id,
+        findings: [
+          {
+            severity: "must_fix",
+            evidence_status: "confirmed",
+            location: "path/to/file.ts:12",
+            claim: "问题 + 全局影响",
+            counterexample: "可复现的输入/攻击反例",
+            evidence: "实际命令/输出摘要或来源+source_level",
+            recommendation: "一句根治修法",
+            overlap_roles: [],
+            source_level: "external",
+          },
+        ],
+        coverage: [{ dimension: "本角色负责维度", status: "PASS|FAIL|SKIP|UNKNOWN", reason: "证据或未覆盖原因" }],
+        verdict: "PASS|FAIL|SKIP|UNKNOWN",
+      },
+      null,
+      2,
+    ),
+    "```",
+    "- 无发现也要填 findings=[] 并在 coverage 声明已检查/未覆盖；verdict 必须与固定规则一致：",
+    "  有 confirmed/strongly_supported 的 blocker/must_fix 或 coverage FAIL → FAIL；有 UNKNOWN/insufficient_evidence → UNKNOWN；",
+    "  全部 SKIP → SKIP；其余 → PASS。缺字段/非法枚举/伪造 verdict 将被工具判为失败并要求重做。",
   )
   return sections.join("\n")
 }
