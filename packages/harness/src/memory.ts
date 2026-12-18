@@ -1,8 +1,14 @@
 import { createHash } from "node:crypto"
 import path from "node:path"
-import { projectHarnessRoot, projectMemoryName, projectMemoryRoot } from "./project-paths.js"
+import {
+  claimProjectMemoryOwner,
+  projectHarnessRoot,
+  projectMemoryKey,
+  projectMemoryName,
+  projectMemoryRoot,
+} from "./project-paths.js"
 
-export { projectMemoryName }
+export { claimProjectMemoryOwner, projectMemoryKey, projectMemoryName }
 
 /**
  * Native memory layout is intentionally aligned with OpenCode's existing personal workspace
@@ -26,7 +32,7 @@ export function memoryLayout(dataDirectory: string, projectDirectory: string): M
   const workspace = path.join(dataDirectory, "files")
   const memory = path.join(workspace, "memory")
   const projects = path.join(memory, "projects")
-  const projectName = projectMemoryName(projectDirectory)
+  const projectName = projectMemoryKey(dataDirectory, projectDirectory)
   const projectMemory = projectMemoryRoot(dataDirectory, projectDirectory)
   return {
     workspace,

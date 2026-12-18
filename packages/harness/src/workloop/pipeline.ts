@@ -31,8 +31,7 @@ import {
 } from "node:fs"
 import { writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
-import { projectMemoryName } from "../memory.js"
-import { projectHarnessRoot } from "../project-paths.js"
+import { projectHarnessRoot, projectMemoryKey } from "../project-paths.js"
 import { redactSecrets } from "../redact.js"
 import {
   collectArtifactPaths,
@@ -70,7 +69,7 @@ export function pipelinePath(projectRoot: string, dataDirectory?: string): strin
 
 export function runDirectory(projectRoot: string, dataDirectory?: string): string {
   if (dataDirectory) {
-    return join(resolve(dataDirectory), "harness", "workloop", "runs", projectMemoryName(projectRoot))
+    return join(resolve(dataDirectory), "harness", "workloop", "runs", projectMemoryKey(dataDirectory, projectRoot))
   }
   return join(resolve(projectRoot), ".ai", "state", "workloop", "runs")
 }
