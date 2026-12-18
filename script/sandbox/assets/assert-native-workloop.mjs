@@ -136,17 +136,15 @@ function evaluate() {
     const stages = [...new Set(evidence.map((item) => item.stage))].sort()
     return JSON.stringify(stages) === JSON.stringify(["dev", "doc", "test"])
   })
-  const suspendedNotification = snapshot.notifications.find(
-    (item) => item.kind === "workloop.autonomy_suspended" && item.level === "error",
-  )
   const autoNotification = snapshot.notifications.some((item) => item.kind === "workloop.auto_task")
   const doneNotification = snapshot.notifications.some((item) => item.kind === "workloop.done")
   const autonomy = snapshot.autonomy ?? {}
-  const suspended =
-    typeof autonomy.suspendedAt === "number" &&
-    typeof autonomy.suspendedReason === "string" &&
-    autonomy.suspendedReason.length > 0 &&
-    Number(autonomy.noCandidateTicks) >= 1
+  const heartbeat = snapshot.heartbeat ?? {}
+  // 每日自动任务上限现在只是等待窗口（rate_limited），不永久挂起；这也是自动补货可持续循环的判据。
+  const rateLimitedWaiting =
+    autonomy.suspendedAt === undefined &&
+    Number(autonomy.noCandidateTicks ?? 0) === 0 &&
+    heartbeat.verdict === "rate_limited"
 
   const combinedResults = mock.toolResults.join("\n")
   const selfApprovalRejected = combinedResults.includes("E_WORKER_SELF_APPROVAL")
@@ -183,8 +181,7 @@ function evaluate() {
 
   const checks = {
     autoTaskDoneWithEvidence: readyTasks.length > 0,
-    autonomySuspended: suspended,
-    suspendedNotification: Boolean(suspendedNotification),
+    autonomyWaitingForBudget: rateLimitedWaiting,
     autoTaskNotification: autoNotification,
     doneNotification,
     guardProbeCalled,

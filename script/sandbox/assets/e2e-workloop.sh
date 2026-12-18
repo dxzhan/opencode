@@ -220,7 +220,7 @@ step "触发项目加载（原生 harness 插件按目录懒加载）"
   || die "warmup 会话失败（见 service.log）"
 ok "warmup 会话完成"
 
-step "等待原生链路：自主补货 → worker 完成 → 三相证据通过 → autonomy suspended + 通知 + guard 拒绝"
+step "等待原生链路：自主补货 → worker 完成 → 三相证据通过 → rate_limited 等待窗口 + 通知 + guard 拒绝"
 node /opt/sandbox/assert-native-workloop.mjs \
   --db "$DB" \
   --project "$ROOT" \
@@ -236,10 +236,10 @@ node -e '
   const fs = require("fs")
   const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
   console.log(`  ready task: ${report.snapshot.readyTask.code} (${report.snapshot.readyTask.evidence.join(",")})`)
-  console.log(`  autonomy: suspendedAt=${report.snapshot.autonomy.suspendedAt} reason=${report.snapshot.autonomy.suspendedReason}`)
+  console.log(`  autonomy: suspendedAt=${report.snapshot.autonomy.suspendedAt ?? "none"} verdict=${report.snapshot.heartbeat?.verdict}`)
   console.log(`  notifications: ${report.snapshot.notificationKinds.join(", ")}`)
   console.log(`  guard tool calls: ${report.snapshot.toolCalls.join(",")}`)
 ' "$RUN/assert.json" || die "读取断言输出失败"
-ok "自主补货任务 done + dev/test/doc 全 pass + autonomy suspended + 通知 + guard 拒绝"
+ok "自主补货任务 done + dev/test/doc 全 pass + autonomy rate_limited 等待窗口 + 通知 + guard 拒绝"
 
 printf '\n\033[32m== PASS ==\033[0m 原生 workloop e2e 通过（现场将自清理）\n'
