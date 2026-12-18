@@ -100,7 +100,7 @@ S5 元评估与登记（对改进机制本身）
 - 角色差异/摘要漂移/角色可加载性的门禁脚本与测试资产。
 
 ### 仍是 prompt/流程约束（需优先代码化）
-1. **Team/Worktree 编排**：复核 `review`/`workloop` 是否统一走 `team/scripts/review-worktree.sh` 创建只读 detached worktree；workloop worker 已有任务级 branch+worktree、ownership 冲突拒绝与结果 schema/DB 记录，审查者/团队角色的跨工具统一编排仍需持续补齐。
+1. **Team/Worktree 编排**：workloop worker 与 `review start/run` 已接入任务级 branch+worktree / readonly-detached + `harness_worktree` 唯一真源 + ownership/并发写 guard；`review-worktree.sh` 仍作为仓库内 round-dir helper。待补齐：端口/缓存/fixture 自动隔离契约与团队编排器统一入口。
 2. **Token/预算强制**：token-budget 是模板，未按角色读入/产出/call 硬截断；review tool 无调用成本记录/上限熔断。
 3. **Doc Freshness / 评审留痕**：技能要求登记，但无 tool/hook 强制在关闭前检查 `check-freshness.sh`；evidence round/registry 联动未自动校验。
 4. **Gates 发布**：`AI_LEGACY_DEFAULT_PREFIXES` 仍排除 `gates/`；新部署无 shell gates，需把核心门禁迁为内置 TS 或选择物化最小门禁集。

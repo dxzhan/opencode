@@ -1,14 +1,16 @@
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync } from "node:fs"
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { Effect } from "effect"
 import { harnessDbPath, openHarnessDbAt } from "../src/db.js"
 import { defaultHarnessFilesSync } from "../src/bootstrap.js"
+import { projectHarnessRoot } from "../src/project-paths.js"
 import { guardConcurrentWorktreeWrite, guardWorkloopToolCall } from "../src/workloop/guard.js"
+import { runTaskStages } from "../src/workloop/pipeline.js"
 import {
   cleanupTaskWorktree,
   createGitWorktree,
@@ -525,6 +527,24 @@ describe("git worktree lifecycle", () => {
       expect(remove.status).toBe(0)
       expect(existsSync(target)).toBe(false)
       expect(isRegisteredWorktree(repo, target)).toBe(false)
+
+      const globAttempt = spawnSync("bash", [script, "create", "*", "reviewer-glob"], {
+        cwd: repo,
+        encoding: "utf8",
+      })
+      expect(globAttempt.status).not.toBe(0)
+      const outsideDir = join(root, "outside-worktrees")
+      await mkdir(outsideDir, { recursive: true })
+      const roundDir = join(repo, "docs", "reviews", "evidence", "round-2")
+      await mkdir(roundDir, { recursive: true })
+      await symlink(outsideDir, join(roundDir, "worktrees"))
+      const symlinked = spawnSync(
+        "bash",
+        [script, "create", "docs/reviews/evidence/round-2", "reviewer-sym"],
+        { cwd: repo, encoding: "utf8" },
+      )
+      expect(symlinked.status).not.toBe(0)
+      expect(existsSync(join(outsideDir, "reviewer-sym"))).toBe(false)
     })
   })
 
@@ -697,6 +717,110 @@ describe("git worktree lifecycle", () => {
         { cwd: repo, encoding: "utf8" },
       )
       expect(remove.status).toBe(0)
+    })
+  })
+
+  test("merge conflict aborts cleanly and leaves main tree unchanged", async () => {
+    await withTemp(async (root) => {
+      const repo = await makeRepo(root, { "src/conflict.ts": "base\n" })
+      const data = join(root, "data")
+      const info = detectGitRepo(repo)!
+      const worktreePath = taskWorktreePath({
+        dataDirectory: data,
+        projectDirectory: repo,
+        taskCode: "T5",
+        taskId: "ffffffff-uuid",
+      })
+      const branch = taskBranchName("T5", "ffffffff-uuid")
+      expect(
+        createGitWorktree({ repoRoot: repo, path: worktreePath, baseCommit: info.head, mode: "branch-write", branch }),
+      ).toEqual({ ok: true })
+      await writeFile(join(worktreePath, "src", "conflict.ts"), "branch\n", "utf8")
+      git(["add", "-A"], worktreePath)
+      git(["commit", "-m", "branch change"], worktreePath)
+      await writeFile(join(repo, "src", "conflict.ts"), "main\n", "utf8")
+      git(["add", "-A"], repo)
+      git(["commit", "-m", "main change"], repo)
+      const record = recordFor({
+        id: "wt-conflict",
+        projectDirectory: repo,
+        path: worktreePath,
+        branch,
+        baseCommit: info.head,
+        ownership: ["src/conflict.ts"],
+      })
+      const merged = mergeTaskWorktree({ repoRoot: repo, record })
+      expect(merged.ok).toBe(false)
+      expect(merged.merged).toBe(false)
+      const mergeHead = spawnSync("git", ["rev-parse", "-q", "--verify", "MERGE_HEAD"], {
+        cwd: repo,
+        encoding: "utf8",
+      })
+      expect(mergeHead.status).not.toBe(0)
+      expect(git(["status", "--porcelain"], repo)).toBe("")
+      expect(await readFile(join(repo, "src", "conflict.ts"), "utf8")).toBe("main\n")
+      const cleaned = cleanupTaskWorktree({
+        dataDirectory: data,
+        repoRoot: repo,
+        projectDirectory: repo,
+        record,
+        preserve: true,
+        now: 1_700_000_000_100,
+      })
+      expect(cleaned.removed).toBe(true)
+      expect(cleaned.preservedRef).toBeString()
+      expect(existsSync(worktreePath)).toBe(false)
+      expect(await readFile(join(repo, "src", "conflict.ts"), "utf8")).toBe("main\n")
+    })
+  })
+
+  test("cleanup aborts matching in-progress main merge and preserves conflicted branch", async () => {
+    await withTemp(async (root) => {
+      const repo = await makeRepo(root, { "src/conflict.ts": "base\n" })
+      const data = join(root, "data")
+      const info = detectGitRepo(repo)!
+      const worktreePath = taskWorktreePath({
+        dataDirectory: data,
+        projectDirectory: repo,
+        taskCode: "T6",
+        taskId: "11111111-uuid",
+      })
+      const branch = taskBranchName("T6", "11111111-uuid")
+      expect(
+        createGitWorktree({ repoRoot: repo, path: worktreePath, baseCommit: info.head, mode: "branch-write", branch }),
+      ).toEqual({ ok: true })
+      await writeFile(join(worktreePath, "src", "conflict.ts"), "branch\n", "utf8")
+      git(["add", "-A"], worktreePath)
+      git(["commit", "-m", "branch change"], worktreePath)
+      await writeFile(join(repo, "src", "conflict.ts"), "main\n", "utf8")
+      git(["add", "-A"], repo)
+      git(["commit", "-m", "main change"], repo)
+      const started = spawnSync("git", ["merge", "--no-commit", branch], { cwd: repo, encoding: "utf8" })
+      expect(started.status).not.toBe(0)
+      expect(spawnSync("git", ["rev-parse", "-q", "--verify", "MERGE_HEAD"], { cwd: repo }).status).toBe(0)
+      const record = recordFor({
+        id: "wt-merge-abort",
+        projectDirectory: repo,
+        path: worktreePath,
+        branch,
+        baseCommit: info.head,
+        ownership: ["src/conflict.ts"],
+        status: "merging",
+      })
+      const cleaned = cleanupTaskWorktree({
+        dataDirectory: data,
+        repoRoot: repo,
+        projectDirectory: repo,
+        record,
+        preserve: true,
+        now: 1_700_000_000_101,
+      })
+      expect(cleaned.removed).toBe(true)
+      expect(cleaned.preservedRef).toBeString()
+      expect(spawnSync("git", ["rev-parse", "-q", "--verify", "MERGE_HEAD"], { cwd: repo }).status).not.toBe(0)
+      expect(git(["status", "--porcelain"], repo)).toBe("")
+      expect(await readFile(join(repo, "src", "conflict.ts"), "utf8")).toBe("main\n")
+      expect(existsSync(worktreePath)).toBe(false)
     })
   })
 
@@ -952,6 +1076,64 @@ describe("git worktree lifecycle", () => {
       } finally {
         db.close()
       }
+    })
+  })
+
+  test("pass evidence is bound to worktreeID so a fresh worktree reruns earlier stages", async () => {
+    await withTemp(async (root) => {
+      const project = join(root, "project")
+      const data = join(root, "data")
+      const firstTree = join(root, "wt-a")
+      const secondTree = join(root, "wt-b")
+      await mkdir(project, { recursive: true })
+      await mkdir(firstTree, { recursive: true })
+      await mkdir(secondTree, { recursive: true })
+      const configDir = join(projectHarnessRoot(data, project), "superagent")
+      await mkdir(configDir, { recursive: true })
+      await writeFile(
+        join(configDir, "pipeline.toml"),
+        `schema_version = 1
+project_coupled_patterns = []
+[stage.dev]
+order_no = 1
+timeout_ms = 60000
+silence_timeout_ms = 30000
+cmd = ["sh", "-c", "echo dev-ok"]
+assert = ["exit == 0"]
+n_min = 0
+max_attempts = 2
+backoff_s = 30
+`,
+        "utf8",
+      )
+      const task = {
+        id: "t1",
+        code: "T1",
+        title: "T1",
+        brief: "do T1",
+        directory: project,
+        status: "running" as const,
+        priority: 50,
+        dependsOn: [],
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }
+      const first = runTaskStages(task, {
+        projectRoot: project,
+        dataDirectory: data,
+        workdir: firstTree,
+        worktreeID: "wt-a",
+      })
+      expect(first.ok).toBe(true)
+      expect(first.evidence[0]).toMatchObject({ stage: "dev", verdict: "pass", worktreeID: "wt-a" })
+      const second = runTaskStages(
+        { ...task, evidence: [...first.evidence] },
+        { projectRoot: project, dataDirectory: data, workdir: secondTree, worktreeID: "wt-b" },
+      )
+      expect(second.ok).toBe(true)
+      expect(second.evidence.map((item) => `${item.stage}:${item.worktreeID}`)).toEqual(["dev:wt-b"])
     })
   })
 

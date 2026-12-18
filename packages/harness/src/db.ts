@@ -1918,7 +1918,9 @@ export function openHarnessDb(path: string, options: HarnessDbOptions = {}): Har
           params.push(options.status)
         }
         if (options.activeOnly === true) {
-          clauses.push("status IN ('creating','active','merging')")
+          const activeStatuses = [...ACTIVE_WORKTREE_STATUSES]
+          clauses.push(`status IN (${activeStatuses.map(() => "?").join(",")})`)
+          params.push(...activeStatuses)
         }
         const limit = Math.max(1, Math.min(2_000, Math.floor(options.limit ?? 500)))
         const rows = current.db

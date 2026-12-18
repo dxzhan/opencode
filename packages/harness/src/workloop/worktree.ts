@@ -964,6 +964,7 @@ export function isWorktreeRetainedForTask(
   // 仅 active 且同会话仍在运行的 worktree 可续作；creating/merging/failed/merged 都是中断态，
   // 必须清理（merging 先 abort 主树半合并）或保留改动，不能把半成品继续交给 worker。
   if (record.status !== "active") return false
+  if (!existsSync(record.path)) return false
   return task.status === "running" && task.sessionID !== undefined
 }
 
