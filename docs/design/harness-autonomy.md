@@ -68,13 +68,17 @@ S2 提案（workloop 自动补货生成任务/变更候选 diff）
   ← 仅允许在白名单资产面（skills/agents/contracts 文档草稿、specialties、tests、经验库、默认资产）
   ← 受保护面（core-rules、safety/approval guard、验证器/评估基线、workloop 核心不变量）需人裁决
         ↓ 每个候选必须带：证据/预期收益/验收判据/回滚/影响面/成本预算
-S3 评估（独立验证，不自我打分）
+S3 评估（独立验证 + 多专家评审，不自我打分）
   ← 硬门禁（typecheck/test/e2e/安全对抗样本）+ 独立 verifier（尽量不同模型）+ 离线基线对比
-  ← 固定规则 verdict（PASS/FAIL/UNKNOWN）：无正向证据、未覆盖、超预算、安全回归 => 拒绝
+  ← **Harness 自进化/重大变动/架构变动 MUST 多专家评审**（`review-policy.md` T7）：
+     架构/核心/安全/评估器/契约/基线 = full_panel（6 专家 + verifier + lead + 人裁决）；
+     其他自进化 = multi_expert（≥3 独立专家 + lead + verifier）；被优化者不得自批或跳过评审
+  ← 固定规则 verdict（PASS/FAIL/UNKNOWN）：无正向证据、未覆盖、超预算、安全回归、评审未过 => 拒绝
         ↓
 S4 更新（受控合入）
   ← 默认在独立 worktree/branch 形成 diff；feature flag/灰度/备份可回滚
-  ← 自动合入仅限低风险白名单且 all gates pass；其余交用户审批（集中裁决）
+  ← 自动合入仅限**多专家评审 PASS + 硬门禁全绿 + 独立 verifier 通过**的低风险非核心资产白名单；
+     核心/架构/安全/契约/评估器变动一律交用户集中裁决，MUST NOT 自动合入
         ↓
 S5 元评估与登记（对改进机制本身）
   ← 注入坏样本/已知回归/注入攻击确认评审与评估仍能抓到（防假通过）
@@ -114,8 +118,8 @@ S5 元评估与登记（对改进机制本身）
 
 | 决策点 | 用户裁决 | 落地约束 |
 |---|---|---|
-| RSI 自动可改范围 | **低风险自动 + 核心人批** | `skills`/`specialties`/文档草稿/测试类低风险资产在硬门禁+独立 verifier 通过后可自动合入或生成候选；**workloop 核心/guard/审批/评估器/基线/core-rules 必须人裁决**，不得由被优化者自批 |
-| 团队评审入口 | **按风险分级触发** | 命中 T1–T6/`REVIEW` 或触碰安全/契约/核心时自动召集 6 专家团队；`DIRECT` 仅跑确定性门禁并记录理由/覆盖缺口，省 token |
+| RSI 自动可改范围 | **低风险自动 + 核心人批** | `skills`/`specialties`/文档草稿/测试类低风险资产在**多专家评审 PASS（multi_expert）+ 硬门禁 + 独立 verifier** 通过后才可自动合入/生成候选；**workloop 核心/guard/审批/评估器/基线/core-rules/架构变动必须 full_panel 多专家评审 + 人裁决**，不得由被优化者自批；任何 Harness 自进化/重大/架构变动不可跳过评审/豁免 |
+| 团队评审入口 | **按风险分级触发 + 自进化/重大/架构强制多专家** | 常规小改按风险触发（命中 T1–T7/`REVIEW` 或触碰安全/契约/核心自动召集）；**Harness 自进化、重大变动、架构变动 MUST 多专家评审**（T7，不可 DIRECT/豁免；架构/核心/安全/评估器 `full_panel` 全 6 专家+独立 verifier+人裁决，其余自进化 `multi_expert` ≥3 专家+lead+verifier）；`DIRECT` 仅跑确定性门禁并记录理由/覆盖缺口 |
 | 外部事件 Trigger | **先本地自循环** | 先完善 workloop tick/审批/失败/评估/本地事件与引用图/看板；外部 GitHub/CI/IM 适配器后续独立切片，保持离线与隐私默认 |
 | 默认并发与成本 | **项目串行 + 预算内并行** | 单项目任务默认串行；评审/独立 worker 在预算、风险、隔离 worktree 允许时并行；超预算熔断并如实报告未覆盖 |
 | 自进化节奏 | **自动循环 + 周期人审** | 无用户任务时 workloop 自动补货诊断→提案→独立验证候选；每日/阈值汇总集中人裁决；受停止开关/预算/安全边界控制 |

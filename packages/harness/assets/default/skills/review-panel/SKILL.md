@@ -5,6 +5,9 @@ description: 多专家评审小组：召集 6 个角色（含安全专家）在�
 
 # 评审小组（Review Panel）
 
+> 强制门禁：**Harness 自进化、重大变动、架构变动等 MUST 多专家评审**（见 `~/.ai/harness/review-policy.md` T7 与
+> `~/.ai/shared/contract.md` §3.7 `review_depth`；不可被 worker/模型自批，不适用低风险豁免）。
+
 - **文档产出**：via doc-freshness（评审记录、`review-history.md`、`evidence/<round>/**`、研究摘要、修订留痕
   全部经它登记；收尾必须按现实核实后跑 `check-freshness.sh --sync` + 无参数门禁 0，不另建登记表）
 - **术语/枚举单一源**：`~/.ai/shared/contract.md`（角色 ID、`severity`、`evidence_status`、`Verdict` 等）；
@@ -526,7 +529,7 @@ MUST NOT 让「漏派」看起来像「评审完成」。
 
 ## 触发时机
 
-**分级权威 = `~/.ai/harness/review-policy.md`**（T1–T6 判据与 `DIRECT`/`REVIEW`/`UNKNOWN` 封闭输出集）。
+**分级权威 = `~/.ai/harness/review-policy.md`**（T1–T7 判据与 `DIRECT`/`REVIEW`/`UNKNOWN` 封闭输出集）。
 本节只列触发场景与豁免形态；**MUST NOT 在本 SKILL 内自立分级判据**（双源 = 漂移）。每改动判级写
 `~/.ai/memory/grading.jsonl`（台账 schema 见 review-policy）。
 
@@ -534,10 +537,13 @@ MUST NOT 让「漏派」看起来像「评审完成」。
 - **OpenSpec proposal 定稿前**——触及契约/隐私/本体/公共文档或中高险必送评
 - 中高风险 OpenSpec proposal 定稿前
 - 用户明确要求评审
-- **规则体系本身发生实质变更**（新增/删除/改写 `core-rules.md` 条款、门禁、卡片、栈条目、topics）→ **必须让 critic 跑共享动作 7（实测门禁）**
-
-豁免：低风险自动归档项（对应 review-policy 的 `DIRECT`，T 集不放宽）；但同一能力连续两次劣化后恢复送审。
-**规则体系变更不适用低风险豁免** —— L1 条款是启动必读，一处写错影响所有项目。
+- **Harness 自进化 / 重大变动 / 架构变动（T7）** → **MUST 多专家评审**（`REVIEW` 前后双评审，不可 `DIRECT`、不可豁免）：
+  - 架构/workloop 核心/调度/状态机、guard/审批/安全边界、契约/枚举/目录、评估器与基线、默认资产同步/回滚：
+    `review_depth=full_panel`（全部 6 专家 + 独立 verifier + lead 共识 + 人裁决）；
+  - 其他 Harness 自进化/重大变动：`review_depth=multi_expert`（≥3 个独立专家角色 + lead + verifier；
+    按风险路由并记录覆盖/跳过理由）；被优化对象/worker 不得自批或跳过评审自动合入。
+- **规则体系本身发生实质变更**（新增/删除/改写 `core-rules.md` 条款、门禁、卡片、栈条目、topics）→ 走上述 T7 多专家评审，
+  **必须让 critic 跑共享动作 7（实测门禁）** 且不能被被优化者自批。
 
 ## 项目适配指南
 

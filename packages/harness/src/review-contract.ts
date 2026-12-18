@@ -42,6 +42,15 @@ export type TaskOutcome = (typeof TASK_OUTCOMES)[number]
 export const WORKTREE_MODES = ["readonly-detached", "branch-write"] as const
 export type WorktreeMode = (typeof WORKTREE_MODES)[number]
 
+export const REVIEW_DEPTHS = ["multi_expert", "full_panel"] as const
+export type ReviewDepth = (typeof REVIEW_DEPTHS)[number]
+
+/** 机械阈值：自进化/重大变动至少 multi_expert（≥3 独立专家）；架构/核心/安全/评估器必须 full_panel（6 专家全员）。 */
+export const MIN_REVIEW_ROLES_BY_DEPTH: Readonly<Record<ReviewDepth, number>> = {
+  multi_expert: 3,
+  full_panel: REVIEW_ROLE_IDS.length,
+}
+
 export interface ReviewFinding {
   readonly id?: string
   readonly severity: FindingSeverity
@@ -174,6 +183,41 @@ export function validateReviewReport(raw: unknown): ParseResult<ReviewReport> {
  * 从最终回复提取 ```review-json 代码块（或整段 JSON）并按契约校验。
  * 未找到/非法 JSON => 返回错误，调用方必须把评审结果视为未完成而不是"无发现/成功"。
  */
+/**
+ * 多专家评审面板机械校验（供 Harness 自进化/重大/架构变动门禁使用）：
+ * - 角色必须是契约固定 ID、不得重复/冒名；
+ * - multi_expert 至少 3 个独立专家；full_panel 必须 6 个专家全部覆盖；
+ * - 汇总 verdict 固定规则：任一 FAIL => FAIL；否则任一 UNKNOWN => UNKNOWN；全 SKIP => SKIP；否则 PASS。
+ * 未达人数/缺角色/重复角色/非法报告直接拒绝，不把单人或不足覆盖伪装为多专家评审。
+ */
+export function validateReviewPanel(
+  reports: ReadonlyArray<ReviewReport>,
+  depth: ReviewDepth,
+): ParseResult<{ readonly depth: ReviewDepth; readonly roles: ReadonlyArray<ReviewRoleId>; readonly verdict: Verdict }> {
+  if (!inSet(REVIEW_DEPTHS, depth)) return { ok: false, error: `review_depth 非法：${String(depth)}` }
+  const roles: ReviewRoleId[] = []
+  for (const report of reports) {
+    if (!inSet(REVIEW_ROLE_IDS, report.role)) return { ok: false, error: `未知评审角色：${report.role}` }
+    if (roles.includes(report.role)) return { ok: false, error: `评审角色重复：${report.role}` }
+    roles.push(report.role)
+  }
+  const required = MIN_REVIEW_ROLES_BY_DEPTH[depth]
+  if (roles.length < required) {
+    return { ok: false, error: `review_depth=${depth} 至少需要 ${required} 个独立评审专家，当前 ${roles.length}` }
+  }
+  if (depth === "full_panel" && !REVIEW_ROLE_IDS.every((role) => roles.includes(role))) {
+    return { ok: false, error: `full_panel 必须覆盖全部角色：${REVIEW_ROLE_IDS.join(", ")}` }
+  }
+  const verdict: Verdict = reports.some((report) => report.verdict === "FAIL")
+    ? "FAIL"
+    : reports.some((report) => report.verdict === "UNKNOWN")
+      ? "UNKNOWN"
+      : reports.every((report) => report.verdict === "SKIP")
+        ? "SKIP"
+        : "PASS"
+  return { ok: true, value: { depth, roles, verdict } }
+}
+
 export function parseReviewConclusion(text: string): ParseResult<ReviewReport> {
   const trimmed = text.trim()
   const match = /```(?:review-json|json)\s*\n([\s\S]*?)\n```/i.exec(trimmed)

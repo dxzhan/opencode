@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import {
   deriveReviewVerdict,
   parseReviewConclusion,
+  validateReviewPanel,
   validateReviewReport,
   type ReviewFinding,
   type ReviewReport,
@@ -81,6 +82,43 @@ describe("mechanical review contract", () => {
     expect(
       deriveReviewVerdict([finding({ severity: "blocker", evidence_status: "rejected" })], [{ status: "PASS" }]),
     ).toBe("PASS")
+  })
+
+  test("multi-expert panel validation rejects single expert / duplicate roles / missing full panel", () => {
+    const role = (name: ReviewReport["role"], verdict: ReviewReport["verdict"] = "PASS"): ReviewReport =>
+      baseReport({ role: name, verdict, findings: verdict === "FAIL" ? [finding()] : [] })
+    expect(validateReviewPanel([role("critic")], "multi_expert").ok).toBe(false)
+    expect(validateReviewPanel([role("critic"), role("critic"), role("qa-reviewer")], "multi_expert").ok).toBe(false)
+    expect(
+      validateReviewPanel(
+        [role("critic"), role("qa-reviewer"), role("security-reviewer")],
+        "multi_expert",
+      ),
+    ).toMatchObject({ ok: true, value: { verdict: "PASS" } })
+    expect(
+      validateReviewPanel(
+        [role("critic"), role("qa-reviewer"), role("security-reviewer")],
+        "full_panel",
+      ).ok,
+    ).toBe(false)
+    const full = [
+      "critic",
+      "architect-reviewer",
+      "product-manager",
+      "qa-reviewer",
+      "senior-dev",
+      "security-reviewer",
+    ] as const
+    expect(validateReviewPanel(full.map((item) => role(item)), "full_panel")).toMatchObject({
+      ok: true,
+      value: { verdict: "PASS" },
+    })
+    expect(
+      validateReviewPanel([...full.map((item) => role(item, item === "security-reviewer" ? "UNKNOWN" : "PASS"))], "full_panel"),
+    ).toMatchObject({ ok: true, value: { verdict: "UNKNOWN" } })
+    expect(
+      validateReviewPanel([...full.map((item) => role(item, item === "architect-reviewer" ? "FAIL" : "PASS"))], "full_panel"),
+    ).toMatchObject({ ok: true, value: { verdict: "FAIL" } })
   })
 
   test("accepts whole JSON without fence and normalizes trimmed fields", () => {
