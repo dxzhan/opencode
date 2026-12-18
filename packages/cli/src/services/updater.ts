@@ -22,6 +22,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs"
@@ -102,10 +103,65 @@ function fileSha256(file: string): Promise<string> {
 type AutoUpdateState = {
   readonly version: string
   readonly pid?: number
-  readonly status: "running" | "failed"
+  readonly status: "running" | "failed" | "succeeded"
   readonly startedAt: string
+  readonly updatedAt?: string
   readonly log: string
+  readonly attempts?: number
   readonly error?: string
+  readonly nextRetryAt?: string
+  readonly exitCode?: number | null
+  readonly signal?: string | null
+}
+
+const AUTO_UPDATE_MAX_ATTEMPTS = 3
+const AUTO_UPDATE_RETRY_DELAY_MS = 10 * 60 * 1000
+const AUTO_UPDATE_LOCK_STALE_MS = 60 * 1000
+
+/** 本地自动更新子进程固定参数：`--standalone` 使用私有 server，避免主 service 重启/停止时 ECONNRESET 打断合并构建。 */
+export function localAutomationArgs(prompt: string): string[] {
+  return ["--standalone", "run", prompt]
+}
+
+/**
+ * 自动更新状态机（纯函数便于单测）：
+ * - 同官方版本正在跑且 pid 存活 -> already-running；
+ * - 已完成 -> already-succeeded；
+ * - 进程已死但状态仍 running（父进程/service 被杀/崩溃遗留）按失败回收，允许在次数上限内重试；
+ * - 失败后遵守 nextRetryAt 冷却，超过最大尝试次数不再无限重试（防刷屏）。
+ */
+export function localAutomationDecision(input: {
+  readonly existing: AutoUpdateState | undefined
+  readonly alive: boolean
+  readonly now: number
+  readonly officialVersion: string
+  readonly maxAttempts?: number
+}): { readonly action: "start"; readonly attempts: number } | { readonly action: "skip"; readonly reason: string; readonly staleFailure?: boolean } {
+  const maxAttempts = Math.max(1, input.maxAttempts ?? AUTO_UPDATE_MAX_ATTEMPTS)
+  const existing = input.existing
+  if (existing === undefined || existing.version !== input.officialVersion) {
+    return { action: "start", attempts: 1 }
+  }
+  if (existing.status === "succeeded") return { action: "skip", reason: "already-succeeded" }
+  if (existing.status === "running" && input.alive) return { action: "skip", reason: "already-running" }
+  const staleFailure = existing.status === "running" && !input.alive
+  const attempts = existing.attempts ?? 1
+  if (attempts >= maxAttempts) return { action: "skip", reason: "previous-failed", ...(staleFailure ? { staleFailure: true } : {}) }
+  if (existing.nextRetryAt !== undefined) {
+    const retryAt = Date.parse(existing.nextRetryAt)
+    if (Number.isFinite(retryAt) && retryAt > input.now)
+      return { action: "skip", reason: "retry-cooldown", ...(staleFailure ? { staleFailure: true } : {}) }
+  }
+  return { action: "start", attempts: attempts + 1 }
+}
+
+function manifestAdvanced(dir: string, localVersion: string): boolean {
+  try {
+    const manifest = JSON.parse(readFileSync(path.join(dir, "manifest.json"), "utf8")) as { version?: unknown }
+    return typeof manifest.version === "string" && localStagedAvailable(manifest.version, localVersion)
+  } catch {
+    return false
+  }
 }
 
 function readAutoUpdateState(dir: string): AutoUpdateState | undefined {
@@ -181,27 +237,59 @@ function startLocalAutomation(input: {
   const existing = readAutoUpdateState(input.dir)
   if (existing?.version === input.officialVersion) {
     const alive = processAlive(existing.pid)
-    return {
-      status: "skipped",
-      reason: alive ? "already-running" : existing.status === "failed" ? "previous-failed" : "already-attempted",
-      pid: existing.pid,
-      log: existing.log,
+    const decision = localAutomationDecision({
+      existing,
+      alive,
+      now: Date.now(),
+      officialVersion: input.officialVersion,
+    })
+    if (decision.action === "skip") {
+      // 陈旧 running 状态（进程已死）顺手回收为 failed，避免状态文件永远停在 running 误导排查。
+      if (decision.staleFailure) {
+        try {
+          writeAutoUpdateState(input.dir, {
+            ...existing,
+            status: "failed",
+            updatedAt: new Date().toISOString(),
+            error: existing.error ?? "previous automation process exited without updating state",
+            nextRetryAt: new Date(Date.now() + AUTO_UPDATE_RETRY_DELAY_MS).toISOString(),
+          })
+        } catch {}
+      }
+      return { status: "skipped", reason: decision.reason, pid: existing.pid, log: existing.log }
     }
   }
   const lockPath = path.join(input.dir, "auto.lock")
   try {
     mkdirSync(input.dir, { recursive: true })
-    const fd = openSync(lockPath, "wx")
-    closeSync(fd)
+    try {
+      const fd = openSync(lockPath, "wx")
+      closeSync(fd)
+    } catch (error) {
+      // 清理明显陈旧的崩溃残留锁（正常情况下锁仅在 spawn 瞬间持有）。
+      const stat = statSync(lockPath)
+      if (Date.now() - stat.mtimeMs < AUTO_UPDATE_LOCK_STALE_MS) throw error
+      unlinkSync(lockPath)
+      const fd = openSync(lockPath, "wx")
+      closeSync(fd)
+    }
   } catch {
     return { status: "skipped", reason: "locked" }
   }
   const logPath = path.join(input.dir, `auto-update-${safeFilePart(input.officialVersion)}.log`)
   try {
     const raced = readAutoUpdateState(input.dir)
-    if (raced?.version === input.officialVersion) {
-      return { status: "skipped", reason: "already-attempted", pid: raced.pid, log: raced.log }
+    const decision = localAutomationDecision({
+      existing: raced,
+      alive: processAlive(raced?.pid),
+      now: Date.now(),
+      officialVersion: input.officialVersion,
+    })
+    if (decision.action === "skip") {
+      return { status: "skipped", reason: decision.reason, ...(raced?.pid === undefined ? {} : { pid: raced.pid }), ...(raced?.log === undefined ? {} : { log: raced.log }) }
     }
+    const attempts = decision.attempts
+    const startedAt = new Date().toISOString()
     const prompt = buildLocalAutomationPrompt({
       sourceDir: input.sourceDir,
       localVersion: input.localVersion,
@@ -212,32 +300,87 @@ function startLocalAutomation(input: {
     const logFd = openSync(logPath, "a")
     let child
     try {
-      child = spawn(process.execPath, ["run", prompt], {
+      writeFileSync(
+        logFd,
+        `\n=== local update automation attempt ${attempts} started ${startedAt} (standalone) ===\n`,
+        { encoding: "utf8" },
+      )
+      child = spawn(process.execPath, localAutomationArgs(prompt), {
         cwd: input.sourceDir,
         detached: true,
         stdio: ["ignore", logFd, logFd],
-        env: { ...process.env, OPENCODE_LOCAL_UPDATE_AUTOMATION_CHILD: "1" },
+        env: {
+          ...process.env,
+          OPENCODE_LOCAL_UPDATE_AUTOMATION_CHILD: "1",
+          // 子进程独立运行，不再触发其它自动更新检查。
+          OPENCODE_DISABLE_AUTOUPDATE: "1",
+        },
       })
     } finally {
       closeSync(logFd)
     }
-    child.unref()
-    writeAutoUpdateState(input.dir, {
+    const childPid = child.pid
+    const persist = (state: AutoUpdateState) => {
+      try {
+        writeAutoUpdateState(input.dir, state)
+      } catch {}
+    }
+    const runningState: AutoUpdateState = {
       version: input.officialVersion,
-      pid: child.pid,
+      ...(childPid === undefined ? {} : { pid: childPid }),
       status: "running",
-      startedAt: new Date().toISOString(),
+      startedAt,
+      updatedAt: startedAt,
       log: logPath,
+      attempts,
+    }
+    persist(runningState)
+    // 父进程存活时监听子进程退出并落地最终状态；父进程重启后下一次检查会按 dead pid 收口并允许重试。
+    child.once("error", (error) => {
+      persist({
+        ...runningState,
+        status: "failed",
+        updatedAt: new Date().toISOString(),
+        error: `spawn failed: ${error.message}`,
+        nextRetryAt: new Date(Date.now() + AUTO_UPDATE_RETRY_DELAY_MS).toISOString(),
+      })
     })
-    return { status: "started", pid: child.pid, log: logPath }
+    child.once("exit", (code, signal) => {
+      const success = manifestAdvanced(input.dir, input.localVersion)
+      const updatedAt = new Date().toISOString()
+      persist(
+        success
+          ? {
+              ...runningState,
+              status: "succeeded",
+              updatedAt,
+              exitCode: code,
+              signal,
+            }
+          : {
+              ...runningState,
+              status: "failed",
+              updatedAt,
+              exitCode: code,
+              signal,
+              error: `automation exited without staging a newer manifest (exit=${code ?? "null"}, signal=${signal ?? "null"}); see ${logPath}`,
+              nextRetryAt: new Date(Date.now() + AUTO_UPDATE_RETRY_DELAY_MS).toISOString(),
+            },
+      )
+    })
+    child.unref()
+    return { status: "started", ...(childPid === undefined ? {} : { pid: childPid }), log: logPath }
   } catch (error) {
     try {
       writeAutoUpdateState(input.dir, {
         version: input.officialVersion,
         status: "failed",
         startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
         log: logPath,
         error: errorMessage(error),
+        ...(existing?.attempts === undefined ? {} : { attempts: existing.attempts }),
+        nextRetryAt: new Date(Date.now() + AUTO_UPDATE_RETRY_DELAY_MS).toISOString(),
       })
     } catch {}
     return { status: "failed", reason: errorMessage(error) }

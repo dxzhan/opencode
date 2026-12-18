@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test"
 import { action } from "./updater-action"
-import { buildLocalAutomationPrompt, decodePolicy, localStagedAvailable, localUpdateAction } from "./updater"
+import {
+  buildLocalAutomationPrompt,
+  decodePolicy,
+  localAutomationArgs,
+  localAutomationDecision,
+  localStagedAvailable,
+  localUpdateAction,
+} from "./updater"
 
 describe("updater", () => {
   test("reads update policy from JSONC", () => {
@@ -71,6 +78,60 @@ describe("updater", () => {
     expect(prompt).toContain("stage --dir /state/local-update")
     expect(prompt).toContain("禁止运行 sandbox.sh deploy")
     expect(prompt).toContain("2.5.2")
+  })
+
+  test("local automation uses an isolated standalone server and retries stale/failed runs within bounds", () => {
+    expect(localAutomationArgs("do work")).toEqual(["--standalone", "run", "do work"])
+    const base = {
+      version: "2.6.3",
+      status: "running" as const,
+      startedAt: "2026-12-18T00:00:00.000Z",
+      log: "/tmp/auto.log",
+    }
+    expect(
+      localAutomationDecision({ existing: undefined, alive: false, now: 1_000, officialVersion: "2.6.3" }),
+    ).toEqual({ action: "start", attempts: 1 })
+    expect(
+      localAutomationDecision({
+        existing: { ...base, pid: 10, attempts: 1 },
+        alive: true,
+        now: 1_000,
+        officialVersion: "2.6.3",
+      }),
+    ).toEqual({ action: "skip", reason: "already-running" })
+    // 进程已死但状态仍 running（service 重启/被终止残留）：按失败回收并允许重试
+    expect(
+      localAutomationDecision({
+        existing: { ...base, pid: 10, attempts: 1 },
+        alive: false,
+        now: 1_000,
+        officialVersion: "2.6.3",
+      }),
+    ).toEqual({ action: "start", attempts: 2 })
+    expect(
+      localAutomationDecision({
+        existing: { ...base, status: "failed", attempts: 1, nextRetryAt: "2026-12-18T00:10:00.000Z" },
+        alive: false,
+        now: Date.parse("2026-12-18T00:05:00.000Z"),
+        officialVersion: "2.6.3",
+      }),
+    ).toEqual({ action: "skip", reason: "retry-cooldown" })
+    expect(
+      localAutomationDecision({
+        existing: { ...base, status: "failed", attempts: 3, nextRetryAt: "2026-12-18T00:00:00.000Z" },
+        alive: false,
+        now: Date.parse("2026-12-18T01:00:00.000Z"),
+        officialVersion: "2.6.3",
+      }),
+    ).toEqual({ action: "skip", reason: "previous-failed" })
+    expect(
+      localAutomationDecision({
+        existing: { ...base, status: "succeeded" },
+        alive: false,
+        now: 1_000,
+        officialVersion: "2.6.3",
+      }),
+    ).toEqual({ action: "skip", reason: "already-succeeded" })
   })
 
   test("reports when latest is lower (rollback)", () => {
