@@ -1,5 +1,11 @@
-# 评审 / 团队 / 评估统一契约（名称、目录、枚举单一源）
+# Harness / Workloop / 评审 / 团队 / 评估统一契约（名称、目录、枚举单一源）
 
+> **系统口径（2026-12-18 统一）**：
+> - **Harness**：我们在开发的整套系统（资产同步/规则/记忆 + Workloop 核心 + 评审/团队/评估 + guard/审批/观测/UI）。
+> - **Workloop**：Harness 的核心自主执行/调度引擎（任务 DAG、tick 调度、worker、证据结算、自动补货、监控重入、经验闭环）。
+> - **Agent/Team/Review Panel/Evaluation**：Harness 中被调度/围绕 Workloop 的角色与子系统；不得把 review/team 当作独立于 Harness 的另一套产品。
+> - 设计总览见仓内 `docs/design/harness-autonomy.md`；本文件仍是术语/目录/枚举的唯一权威源。
+>
 > 本文件是术语、角色 ID、证据状态、结果枚举、严重度、目录与文件命名的**唯一权威定义**。
 > 其他 agent/skill/team/评估文档只引用本文件，MUST NOT 各自发明近义名称或另一套枚举。
 > 发现歧义时先改本文件，再同步引用方；不得在局部偷偷新增/改名枚举值。

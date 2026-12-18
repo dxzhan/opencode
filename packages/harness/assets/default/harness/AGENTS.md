@@ -90,6 +90,7 @@
 | 团队角色、独立 worktree 与 worker 编排 | `~/.ai/skills/team/SKILL.md` · `~/.ai/team/README.md` |
 | 评审/评估方法论（含 LLM-as-judge 去偏与元评估） | `~/.ai/skills/review-panel/SKILL.md` · `~/.ai/skills/evaluation/SKILL.md` |
 | 多专家完整设计与外部证据对标 | 项目/仓内 `docs/design/team-review-system.md` |
+| Harness/Workloop 自主架构（Superagent/RSI、边界与演化） | 项目/仓内 `docs/design/harness-autonomy.md` |
 | OpenSpec 原生工作流与 living 双视图 | `~/.ai/harness/openspec-native.md` |
 | 执行前四元组怎么写、怎么对齐 OpenSpec | `~/.ai/harness/execution-brief.md` |
 | 指标/阈值怎么迭代（M 表与状态） | `~/.ai/harness/criteria-evolution.md` |
