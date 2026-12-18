@@ -1290,6 +1290,8 @@ export const Plugin = define({
       )
 
     const HARNESS_TOOLS = new Set(["workloop", "memory", "review", "harness_docs", "approval", "notify", "observe", "harness"])
+    // 审批闸门只检查真正会执行命令的工具；edit/write 的内容只是待写入文本，静态关键词不得等同于执行危险命令。
+    const COMMAND_TOOLS = new Set(["bash", "shell", "execute", "terminal", "run_command"])
     const commandText = (value: unknown): string | undefined => {
       if (typeof value === "string") return value
       if (Array.isArray(value) && value.every((item) => typeof item === "string")) return value.join(" ")
@@ -1297,7 +1299,7 @@ export const Plugin = define({
     }
     const gateText = (tool: string, input: unknown): string => {
       const obj = input !== null && typeof input === "object" ? (input as Record<string, unknown>) : {}
-      if (tool === "bash" || tool === "shell" || tool === "execute" || tool === "terminal" || tool === "run_command") {
+      if (COMMAND_TOOLS.has(tool)) {
         const command = commandText(obj.command ?? obj.cmd ?? obj.script)
         if (command !== undefined) return command
       }
@@ -1338,7 +1340,8 @@ export const Plugin = define({
      * 工具执行前物理闸门（顺序很重要）：
      * 1) 若调用方是 running workloop worker 会话（含其派生的子 agent 祖先链），先过 guardWorkloopToolCall：
      *    禁止自批审批、禁止改受保护门禁配置；bail 时返回 ToolFailure，不进入实际执行。
-     * 2) 非 harness 元工具再按文本匹配审批类别；命中且无 approved ⇒ 建/复用 pending 并阻断。
+     * 2) 仅命令执行类工具（shell/bash/execute/terminal/run_command）按实际命令文本匹配审批类别；
+     *    edit/write 的静态内容不执行，不参与审批匹配，避免关键词误报。命中且无 approved ⇒ 建/复用 pending 并阻断。
      * 性能边界：worker guard 读取持久化 running 索引（写任务时同步维护，首次懒回填旧记录），
      * 避免每次工具调用都全量解码/排序任务池；审批闸门单次扫描同时完成过期结算、approved 查询与
      * pending 复用/新建，不缓存授权状态，跨进程变更仍即时可见。
@@ -1436,6 +1439,8 @@ export const Plugin = define({
           }
         }
         if (HARNESS_TOOLS.has(event.tool)) return
+        // 只有命令执行工具触发审批闸门：edit/write 等写入内容不执行，避免静态文本关键词误报阻断。
+        if (!COMMAND_TOOLS.has(event.tool)) return
         const text = gateText(event.tool, event.input)
         const kind = detectApprovalGate(text)
         if (kind === undefined) return
@@ -2946,6 +2951,11 @@ export const Plugin = define({
             yield* Effect.logWarning("harness workloop reconciled stale pending tasks", {
               codes: reconciled.skipped.map((item) => item.code),
               reasons: reconciled.skipped.map((item) => item.blockedReason),
+            })
+          }
+          if (reconciled.restored.length > 0) {
+            yield* Effect.logInfo("harness workloop restored skipped tasks after upstream recovery", {
+              codes: reconciled.restored.map((item) => item.code),
             })
           }
           if (reconciled.invalidKeys.length > 0) {

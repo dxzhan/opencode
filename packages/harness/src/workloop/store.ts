@@ -157,10 +157,35 @@ export function findUpstreamSkips(tasks: ReadonlyArray<Task>, now: number): Task
   return skipped
 }
 
+/**
+ * 纯函数：上游恢复为 done 后，找出可自动解除 `upstream_failed:*` 的 skipped 任务。
+ * 边界：只恢复因上游失败被机械跳过、且所有 dependsOn 均存在并已 done 的任务；
+ * 其它原因 skipped（或上游仍失败/仅 pending/running）绝不自动恢复；恢复后状态回到 pending、revision+1，
+ * 清除 blockedReason/finishedAt/nextAutoAt，保证下游仍等待其真正完成而不是跳过它。
+ */
+export function findUpstreamRestores(tasks: ReadonlyArray<Task>, now: number): Task[] {
+  const statusByCode = new Map(tasks.map((task) => [task.code, task.status] as const))
+  const restored: Task[] = []
+  for (const task of tasks) {
+    if (task.status !== "skipped" || task.blockedReason?.startsWith("upstream_failed:") !== true) continue
+    if (task.dependsOn.length === 0) continue
+    if (!task.dependsOn.every((dep) => statusByCode.get(dep) === "done")) continue
+    restored.push({
+      ...drop(task, "blockedReason", "finishedAt", "nextAutoAt"),
+      status: "pending",
+      revision: revisionOf(task) + 1,
+      updatedAt: now,
+    })
+  }
+  return restored
+}
+
 export interface WorkloopReconcileResult {
-  /** 修正上游失败传播后的完整任务快照（含本次新标 skipped 的任务），可直接供 tick 使用。 */
+  /** 修正上游失败传播/恢复后的完整任务快照（含本次新标 skipped 与恢复 pending 的任务），可直接供 tick 使用。 */
   readonly tasks: Task[]
   readonly skipped: Task[]
+  /** 上游恢复为 done 后自动解除 upstream_failed.skip 的任务（revision+1，清 blockedReason/finishedAt）。 */
+  readonly restored: Task[]
   /** 无法解码或目录不匹配的 task key：显式暴露给调用方告警，不静默当作不存在。 */
   readonly invalidKeys: string[]
 }
@@ -492,9 +517,30 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
       const snapshot = yield* inspect()
       const skipped = yield* propagateSkips(snapshot.tasks, now)
       const skippedById = new Map(skipped.map((task) => [task.id, task] as const))
+      const afterSkips = snapshot.tasks.map((task) => skippedById.get(task.id) ?? task)
+      const restored = findUpstreamRestores(afterSkips, now)
+      for (const task of restored) {
+        const stored = yield* readStoredTask(task.id)
+        // 与失败传播一致：写前确认持久化记录仍是同一 skipped 源快照，避免旧快照覆盖并发 retry/cancel。
+        if (
+          stored === undefined ||
+          stored.status !== "skipped" ||
+          revisionOf(stored) + 1 !== revisionOf(task)
+        )
+          return yield* Effect.fail(
+            new CodedError(
+              "E_WORKLOOP_STALE",
+              `任务状态已变化，放弃写入上游恢复：${task.code}`,
+              1,
+            ),
+          )
+        yield* write(task, stored)
+      }
+      const restoredById = new Map(restored.map((task) => [task.id, task] as const))
       return {
-        tasks: snapshot.tasks.map((task) => skippedById.get(task.id) ?? task),
+        tasks: afterSkips.map((task) => restoredById.get(task.id) ?? task),
         skipped,
+        restored,
         invalidKeys: snapshot.invalidKeys,
       } satisfies WorkloopReconcileResult
     })

@@ -102,6 +102,55 @@ describe("workloop crash and partial-write recovery", () => {
     expect(second.tasks.map((task) => task.code).sort()).toEqual(["A", "B", "C", "D"])
   })
 
+  test("上游任务恢复 done 后 reconcile 自动解除直接下游 skipped，并等待其自身完成后再放行更深下游", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    const root = await run(store.add({ code: "ROOT", brief: "root" }))
+    await run(store.add({ code: "CHILD", brief: "child", dependsOn: ["ROOT"] }))
+    await run(store.add({ code: "GRAND", brief: "grand", dependsOn: ["CHILD"] }))
+    await run(store.add({ code: "SIBLING", brief: "sibling", dependsOn: ["ROOT"] }))
+
+    await run(store.blockTask(root, "boom", { now: 1_000 }))
+    expect((await run(store.byCode("CHILD"))).status).toBe("skipped")
+    expect((await run(store.byCode("GRAND"))).status).toBe("skipped")
+    expect((await run(store.byCode("SIBLING"))).status).toBe("skipped")
+    const childBefore = await run(store.byCode("CHILD"))
+
+    await run(store.retry("ROOT"))
+    // 上游回到 pending 尚未完成时，skipped 下游不得提前恢复。
+    expect((await run(store.reconcile(1_100))).restored).toEqual([])
+    expect((await run(store.byCode("CHILD"))).status).toBe("skipped")
+
+    const claimedRoot = await run(store.claimNext(1_200, 500))
+    expect(claimedRoot?.code).toBe("ROOT")
+    await run(store.update(claimedRoot!, { status: "done", finishedAt: 1_300 }))
+    const first = await run(store.reconcile(1_400))
+    expect(first.restored.map((task) => task.code).sort()).toEqual(["CHILD", "SIBLING"])
+    const child = first.tasks.find((task) => task.code === "CHILD")!
+    expect(child).toMatchObject({ status: "pending" })
+    expect(child.revision).toBe((childBefore.revision ?? 0) + 1)
+    expect(child.blockedReason).toBeUndefined()
+    expect(child.finishedAt).toBeUndefined()
+    expect(first.tasks.find((task) => task.code === "SIBLING")?.status).toBe("pending")
+    // 更深下游仍依赖 CHILD 自身 done，不能一并恢复。
+    expect(first.tasks.find((task) => task.code === "GRAND")).toMatchObject({
+      status: "skipped",
+      blockedReason: "upstream_failed:CHILD",
+    })
+    expect((await run(store.ready(1_500))).map((task) => task.code).sort()).toEqual(["CHILD", "SIBLING"])
+
+    const claimedFirst = await run(store.claimNext(1_600, 500))
+    expect(["CHILD", "SIBLING"]).toContain(claimedFirst?.code ?? "")
+    await run(store.update(claimedFirst!, { status: "done", finishedAt: 1_700 }))
+    const claimedSecond = await run(store.claimNext(1_750, 500))
+    expect(["CHILD", "SIBLING"]).toContain(claimedSecond?.code ?? "")
+    expect(claimedSecond?.code).not.toBe(claimedFirst?.code)
+    await run(store.update(claimedSecond!, { status: "done", finishedAt: 1_800 }))
+    const second = await run(store.reconcile(1_900))
+    expect(second.restored.map((task) => task.code)).toEqual(["GRAND"])
+    expect((await run(store.byCode("GRAND"))).status).toBe("pending")
+  })
+
   test("自动重试累计阶段证据，不覆盖旧失败历史，阶段 max_attempts 到期即拒绝继续重试", async () => {
     const { storage } = memoryStorage()
     const store = createWorkloopStore(storage, "/project")

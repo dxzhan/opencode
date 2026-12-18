@@ -395,6 +395,39 @@ describe("native harness plugin integration", () => {
             const secondGateMessage = Result.isFailure(secondGate) ? String(secondGate.failure) : ""
             expect(secondGateMessage.match(/requires approval ([0-9a-f-]+)/)?.[1]).toBe(firstGateId)
 
+            // 反向样本：edit/write 只是写入静态文本，不执行命令，包含危险关键词也不得触发审批闸门。
+            const staticEdit = yield* Effect.result(
+              before!({
+                tool: "edit",
+                input: {
+                  path: "/project/example.txt",
+                  oldString: "git push origin main && rm -rf build && restore backup.tar",
+                  newString: "token=secret npm install left-pad",
+                },
+                sessionID: "ses_user",
+                agent: "build",
+                messageID: "msg_gate_edit",
+                id: "call_gate_edit",
+                codemode: false,
+              }),
+            )
+            expect(Result.isSuccess(staticEdit)).toBe(true)
+            const staticWrite = yield* Effect.result(
+              before!({
+                tool: "write",
+                input: {
+                  path: "/project/example.sh",
+                  content: "#!/bin/sh\ngit push origin main\nrm -rf /tmp/build\npassword=secret\n",
+                },
+                sessionID: "ses_user",
+                agent: "build",
+                messageID: "msg_gate_write",
+                id: "call_gate_write",
+                codemode: false,
+              }),
+            )
+            expect(Result.isSuccess(staticWrite)).toBe(true)
+
             // 至少跑过一拍：租约已持久化持有、心跳已写入。
             const lease = loopLeaseKey(project)
             yield* waitFor(() => {
@@ -750,8 +783,9 @@ describe("native harness plugin integration", () => {
       const seed = openHarnessDbAt(data)
       try {
         const store = createWorkloopStore(seed.storage, project)
-        await Effect.runPromise(store.add({ code: "WTASK", brief: "worktree task", ownership: ["src/**"] }))
-        await Effect.runPromise(store.add({ code: "WTASK2", brief: "second task", ownership: ["docs/**"] }))
+        // 显式区分优先级，避免同一毫秒 createdAt 下按随机 UUID 打破平局导致认领顺序抖动。
+        await Effect.runPromise(store.add({ code: "WTASK", brief: "worktree task", ownership: ["src/**"], priority: 60 }))
+        await Effect.runPromise(store.add({ code: "WTASK2", brief: "second task", ownership: ["docs/**"], priority: 50 }))
       } finally {
         seed.close()
       }
