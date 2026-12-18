@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test"
-import { decideWorkerMonitor, isLeaseExpiredWorkerBlock, needsReentryRecovery } from "../src/workloop/monitor.js"
+import {
+  decideWorkerMonitor,
+  isLeaseExpiredWorkerBlock,
+  isSessionCreateRecoverableBlock,
+  needsReentryRecovery,
+} from "../src/workloop/monitor.js"
 import type { Task } from "../src/workloop/model.js"
 
 /**
@@ -153,6 +158,20 @@ describe("worker monitor decisions", () => {
     ).toBe(false)
     expect(
       isLeaseExpiredWorkerBlock({ status: "blocked", blockedKind: "worker", blockedReason: "租约过期" }),
+    ).toBe(false)
+    expect(
+      isSessionCreateRecoverableBlock({
+        status: "blocked",
+        blockedKind: "worker",
+        blockedReason: "session create failed: session create timeout",
+      }),
+    ).toBe(true)
+    expect(
+      isSessionCreateRecoverableBlock({
+        status: "blocked",
+        blockedKind: "environment",
+        blockedReason: "session create failed",
+      }),
     ).toBe(false)
   })
 

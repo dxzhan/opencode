@@ -39,6 +39,7 @@ describe("failure classification and blocked environment retry", () => {
   test("模型路由/环境错误归 environment，pipeline/内容失败归 task，worker/审批可区分", () => {
     expect(classifyFailure({ reason: "execution failed: OpenCode Go is active. Switch to an OpenCode Go model to keep going." })).toBe("environment")
     expect(classifyFailure({ reason: "prompt failed: provider credential unauthorized" })).toBe("environment")
+    expect(classifyFailure({ reason: "session create failed: session create timeout" })).toBe("environment")
     expect(classifyFailure({ reason: "dev:fail:exit == 0", hasFailedEvidence: true })).toBe("task")
     expect(classifyFailure({ reason: "pipeline:stage exited", hasFailedEvidence: true })).toBe("task")
     expect(classifyFailure({ reason: "worker lease expired (deadline=1)" })).toBe("worker")

@@ -45,7 +45,7 @@ export function classifyFailure(input: FailureClassificationInput): FailureKind 
   }
   if (/approval[_ -]?(denied|expired|cancelled)|held_quota|审批/i.test(text)) return "approval"
   if (
-    /OpenCode Go is active|Switch to an OpenCode Go model|FreeLimitGoActiveError|FreeUsageLimitError|GoUsageLimitError|BudgetLimitError|Free usage limit reached|go-active|go-limit|switch to a .* model|model[_ -]?(not|missing|unavailable|not selected)|provider|credential|unauthori[sz]ed|forbidden|api[_ -]?key|rate[_ -]?limit|too many requests|quota|billing|overloaded|service unavailable|fetch failed|ECONN|ENOTFOUND|ETIMEDOUT|network|connect.*failed|请求.*超时/i.test(
+    /OpenCode Go is active|Switch to an OpenCode Go model|FreeLimitGoActiveError|FreeUsageLimitError|GoUsageLimitError|BudgetLimitError|Free usage limit reached|go-active|go-limit|switch to a .* model|model[_ -]?(not|missing|unavailable|not selected)|provider|credential|unauthori[sz]ed|forbidden|api[_ -]?key|rate[_ -]?limit|too many requests|quota|billing|overloaded|service unavailable|fetch failed|ECONN|ENOTFOUND|ETIMEDOUT|network|connect.*failed|session create (?:failed|timeout)|请求.*超时/i.test(
       text,
     )
   ) {

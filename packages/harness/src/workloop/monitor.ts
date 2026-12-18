@@ -58,6 +58,20 @@ export function isLeaseExpiredWorkerBlock(
   )
 }
 
+/**
+ * 服务重启/宿主忙时 `session create failed/timeout` 导致的 blocked（无流水线失败证据）：
+ * 属于执行环境故障而非任务内容失败，允许 blocked monitor 自动重新排队，不要求人工 retry。
+ */
+export function isSessionCreateRecoverableBlock(
+  task: Pick<Task, "status" | "blockedKind" | "blockedReason">,
+): boolean {
+  return (
+    task.status === "blocked" &&
+    task.blockedKind !== "environment" &&
+    /session create (?:failed|timeout)/i.test(task.blockedReason ?? "")
+  )
+}
+
 /** 自动拉起 blocked 任务的最大次数（独立环境计数，避免服务反复重启导致无限重开/刷屏）。 */
 export const MAX_LEASE_EXPIRED_REOPENS = 3
 

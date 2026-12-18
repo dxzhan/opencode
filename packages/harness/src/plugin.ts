@@ -90,6 +90,7 @@ import {
   decideWorkerMonitor,
   isExpectedRecoveryInterrupt,
   isLeaseExpiredWorkerBlock,
+  isSessionCreateRecoverableBlock,
   MAX_LEASE_EXPIRED_REOPENS,
   needsReentryRecovery,
   type WorkerMonitorNotice,
@@ -2637,8 +2638,10 @@ export const Plugin = define({
             if (!loopLease.verify(nowBlocked)) return
             // 故障恢复：服务重启/监控中断导致 worker 租约过期而被旧逻辑标 blocked 的任务，
             // 自动拉起并优先同会话断点续作（会话不可用才重新排队）；用 infraFailures 限次避免无限重开。
+            const leaseRecoverable = isLeaseExpiredWorkerBlock(blocked)
+            const sessionRecoverable = isSessionCreateRecoverableBlock(blocked)
             if (
-              isLeaseExpiredWorkerBlock(blocked) &&
+              (leaseRecoverable || sessionRecoverable) &&
               running.length === 0 &&
               !active &&
               (blocked.infraFailures ?? 0) < MAX_LEASE_EXPIRED_REOPENS
@@ -2646,6 +2649,29 @@ export const Plugin = define({
               // 本项目串行：只有当前没有任何 running 任务时才把 blocked 任务重新拉起为 running；
               // 拉起后置 active=true，阻止同拍继续扫描/认领第二个任务（避免双 worker 并发改同一工作树）。
               active = true
+              if (blocked.sessionID === undefined) {
+                // 无会话（例如重启期间 session create 超时）：重新排队为 pending，由下一拍按用户优先级认领新会话。
+                const retried = yield* store.retry(blocked.code)
+                const reopened = yield* store.update(retried, {
+                  infraFailures: (blocked.infraFailures ?? 0) + 1,
+                  nextAutoAt: nowBlocked,
+                  lastRecoveryAction: sessionRecoverable ? "session_create_requeued" : "lease_expired_requeued",
+                  lastRecoveryAt: nowBlocked,
+                })
+                yield* notifyBestEffort({
+                  level: "warning",
+                  kind: sessionRecoverable ? "workloop.session_create_requeued" : "workloop.worker_lease_requeued",
+                  title: `Workloop blocked task requeued: ${blocked.code}`,
+                  body: `${blocked.code} 因服务重启/会话创建失败阻塞（无失败证据），已自动重新排队派发新 worker。`,
+                  taskCode: blocked.code,
+                })
+                yield* Effect.logWarning("blocked task requeued after restart/session creation failure", {
+                  code: reopened.code,
+                  infraFailures: reopened.infraFailures,
+                  action: reopened.lastRecoveryAction,
+                })
+                continue
+              }
               const sessionID = blocked.sessionID as never
               const probe = yield* probeWorker(sessionID)
               if (probe.kind === "unavailable") {
@@ -2653,7 +2679,7 @@ export const Plugin = define({
                 const reopened = yield* store.update(retried, {
                   infraFailures: (blocked.infraFailures ?? 0) + 1,
                   nextAutoAt: nowBlocked,
-                  lastRecoveryAction: "lease_expired_requeued",
+                  lastRecoveryAction: sessionRecoverable ? "session_create_requeued" : "lease_expired_requeued",
                   lastRecoveryAt: nowBlocked,
                 })
                 yield* notifyBestEffort({
