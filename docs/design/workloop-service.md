@@ -7,6 +7,8 @@
 - 新增独立的 workloop Web 管理台服务，随 `opencode service` 启动、重启、停止。
 - 详细观测与操作迁移到 Web：DAG 交互图、任务详情与流水线证据日志、自主循环/心跳/事件/指标趋势、审批/通知、评估报告、配置编辑与写操作控制台。
 - **TUI 与 Web 功能对等（2026-12-17 用户更正）**：TUI 是日常主入口，不再精简为仅基本状态；`/workloop` 提供 Tasks/Live/Approvals/Events/Config 视图与写操作控制，Web 为互补/可视化增强。
+- **内置使用说明与国际化**：`packages/harness/src/workloop/guide.ts` 统一维护运行原理/快捷键/Web 说明，TUI 按 `?`、Web 点“使用说明”或按 `?` 打开快速帮助；仓内文档 `docs/guide/workloop-guide.md`。新增 TUI/Web 文案默认中文，`OPENCODE_WORKLOOP_LOCALE`/`OPENCODE_LOCALE` 可切换英文。
+- **重入恢复**：running 任务记录 `monitorOwner`；服务重启后 owner 变化触发同会话断点续作，续作看门狗在续作后无新进度（idle 旧指纹或 60s 无进展）时及时进入 stalled/再干预；原会话不可用才按有界重试重派。
 - **实时模型交互输出**：Web/TUI 都展示会话消息与工具调用（类 TUI 时间线，工具默认折叠摘要、可展开完整并自动脱敏），支持流式增量、历史回放/分页加载、自动滚动与暂停、单条截断展开、`本机查看原文` 二次确认。数据经主 opencode server API/events SSE 读取，不复制进 `harness.db`。
 - **Workloop 开关键（防无限运行）**：全局与项目级 `enabled | paused | stopped` 状态存 harness.db KV，取最严格生效；`paused` 停止新派发与自主补货（运行中 worker 允许收尾结算），`stopped` 停止并中断运行中 worker、任务退回 pending。CLI `opencode workloop control --mode ... [--global]`、Web 顶部徽标与自主循环页开关、TUI `h/s/y`（项目）/`shift+h/s/y`（全局）以及 RPC `control action=set_control` 全部走同一状态；`OPENCODE_WORKLOOP_DISABLED=1` 可作环境级兜底。损坏控制状态按 paused 安全侧处理。
 - **同源入口**：`opencode serve` 将 `/workloop` 同源反代到独立工作台服务（保留 SSE/CSRF/Origin 校验并重写 Host/Origin/HTML 路径），独立端口 `49375` 仍可直连兜底。
@@ -68,7 +70,7 @@
 
 ## 6. Web 页面信息架构（首版 + 实时会话）
 
-顶部：项目切换（所有发现项目，严格分区）、主服务在线/降级只读徽标、版本、刷新、新建任务。
+顶部：项目切换（所有发现项目，严格分区）、主服务在线/降级只读徽标、版本、刷新、新建任务、使用说明（`?` 快捷键）。
 导航页签：
 1. **DAG 总览**：轻量 SVG 拓扑图（依赖分层、贝塞尔边、状态颜色、点击节点/列表选中、缩放/拖拽/重置、搜索、状态过滤）；执行中/阻塞/未开始/完成分组摘要；右侧任务详情（brief、依赖、attempts、session、blocked/retry、证据列表、日志查看、retry/cancel/edit）。
 2. **实时会话**：会话下拉（Workloop workers + 最近活跃根会话，显示运行状态/模型/任务映射）；时间线展示用户/助手/推理/工具调用，工具默认折叠摘要、点击展开输入/输出/错误；长文本折叠可展开；流式增量面板与完成边界后自动合并；支持自动滚动/暂停滚动、加载更早消息、单条截断提示与“本机查看原文（需确认）”；默认全部自动脱敏。

@@ -54,6 +54,24 @@ describe("native workloop task store", () => {
     expect((await run(store.claimNext()))?.code).toBe("B")
   })
 
+  test("用户任务永远优先于自动补货任务（即使自动任务 priority 更高）", async () => {
+    const { storage } = memoryStorage()
+    const store = createWorkloopStore(storage, "/project")
+    await run(
+      store.add({
+        code: "WL-GATE-X",
+        brief: "auto gate",
+        origin: "workloop:check:typecheck",
+        priority: 95,
+        candidate: { evidence: "e", acceptance: "a", impact: "i", fingerprint: "f" },
+      }),
+    )
+    await run(store.add({ code: "WL-USER-1", brief: "user task", origin: "tui", priority: 50 }))
+    const ready = await run(store.ready())
+    expect(ready.map((task) => task.code)).toEqual(["WL-USER-1", "WL-GATE-X"])
+    expect((await run(store.claimNext()))?.code).toBe("WL-USER-1")
+  })
+
   test("上游 blocked/cancelled/skipped 时机械传播 skipped，不阻塞其他分支，并可手动 retry", async () => {
     const { storage } = memoryStorage()
     const store = createWorkloopStore(storage, "/project")

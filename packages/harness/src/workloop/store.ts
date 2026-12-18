@@ -2,7 +2,7 @@ import type { StorageDomain } from "@opencode/plugin/effect/storage"
 import { Effect } from "effect"
 import { CodedError } from "./errors.js"
 import { DEFAULT_WORKER_LEASE_MS } from "./lease.js"
-import { decodeTask, type Candidate, type StageEvidence, type Task, type TaskStatus } from "./model.js"
+import { decodeTask, isAutoTaskOrigin, type Candidate, type StageEvidence, type Task, type TaskStatus } from "./model.js"
 
 /**
  * 原生 workloop 任务存储（基于 StorageDomain 的 KV 语义，落在 harness.db 的 harness_state）。
@@ -62,18 +62,27 @@ const terminalStatuses = new Set<TaskStatus>(["done", "cancelled", "skipped"])
 const revisionOf = (task: Pick<Task, "revision">): number => task.revision ?? 0
 
 /**
- * 纯函数：从任务快照选出 ready 任务（priority desc、createdAt asc、id 字典序）。
+ * 纯函数：从任务快照选出 ready 任务。
+ * 排序强约束：**用户任务永远优先于自动补货任务**（`workloop:*`），同类内再按
+ * priority desc、createdAt asc、id 字典序；避免自动门禁任务 priority=95 抢占用户亲手提交的任务。
  * 依赖状态映射只构建一次，避免原来在 filter 内为每个任务重复建 Map 的 O(n²) 开销。
  */
 export function selectReadyTasks(tasks: ReadonlyArray<Task>, now = Date.now()): Task[] {
   const byCode = new Map(tasks.map((task) => [task.code, task] as const))
+  const classRank = (task: Pick<Task, "origin">) => (isAutoTaskOrigin(task.origin) ? 1 : 0)
   return tasks
     .filter((task) => {
       if (task.status !== "pending") return false
       if (task.nextAutoAt !== undefined && task.nextAutoAt > now) return false
       return task.dependsOn.every((dep) => byCode.get(dep)?.status === "done")
     })
-    .sort((a, b) => b.priority - a.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+    .sort(
+      (a, b) =>
+        classRank(a) - classRank(b) ||
+        b.priority - a.priority ||
+        a.createdAt - b.createdAt ||
+        a.id.localeCompare(b.id),
+    )
 }
 
 /**
@@ -645,6 +654,7 @@ export function createWorkloopStore(storage: StorageDomain, directory: string) {
           "stalledSince",
           "lastProgressKey",
           "recoveryInterruptAt",
+          "monitorOwner",
         ),
         status: "running",
         attempts: next.attempts + 1,

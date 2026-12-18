@@ -14,6 +14,7 @@ import {
   syncHarnessHome,
 } from "./ai-sync.js"
 import { ensureHarnessHome, harnessHome, resolveHarnessRoots } from "./bootstrap.js"
+import { claimProjectMemoryOwner } from "./project-paths.js"
 import { harnessFlagEnabled } from "./flags.js"
 import {
   Approval,
@@ -88,6 +89,9 @@ import { createLoopLeaseController } from "./workloop/loop-lease.js"
 import {
   decideWorkerMonitor,
   isExpectedRecoveryInterrupt,
+  isLeaseExpiredWorkerBlock,
+  MAX_LEASE_EXPIRED_REOPENS,
+  needsReentryRecovery,
   type WorkerMonitorNotice,
   type WorkerProbe,
 } from "./workloop/monitor.js"
@@ -413,6 +417,14 @@ export const Plugin = define({
       if (boot?.created) yield* Effect.logInfo("native harness initialized", { root: boot.root, files: boot.files })
     }
 
+    // 先占用/解析项目记忆归属（同名 basename 冲突时用 hash 后缀隔离），再抽取旧 .ai 与注册覆盖层。
+    yield* Effect.sync(() => {
+      try {
+        claimProjectMemoryOwner(global.data, directory)
+      } catch {
+        // 只读/权限受限时保持只读解析，不阻塞插件启动。
+      }
+    })
     // 抽取旧项目 .ai 到全局个人工作区：只复制/生成 manifest，不删除、不写项目目录（旧 .ai 保持只读）。
     yield* Effect.promise(() =>
       extractProjectAiMemory({ dataDirectory: global.data, projectDirectory: directory }).catch(() => undefined),
@@ -2172,11 +2184,11 @@ export const Plugin = define({
     const probeWorker = (sessionID: never): Effect.Effect<WorkerProbe> =>
       ctx.session.context({ sessionID }).pipe(
         Effect.map((messages): WorkerProbe => {
-          if (messages.at(-1)?.type === "idle") return { kind: "idle" }
           const last = messages.at(-1)
           // 进度指纹包含消息数量/最后消息类型与其序列化长度，能够区分“新步骤/新输出在推进”和
           // “session 仍 active 但上下文完全没有变化”的僵死循环；不保存消息正文避免泄露。
           const progressKey = `${messages.length}:${last?.type ?? "none"}:${JSON.stringify(last ?? "").length}`
+          if (last?.type === "idle") return { kind: "idle", progressKey }
           return { kind: "active", progressKey }
         }),
         Effect.catchCause((cause) => Effect.succeed<WorkerProbe>({ kind: "unavailable", reason: Cause.pretty(cause) })),
@@ -2344,6 +2356,20 @@ export const Plugin = define({
         "完成判据仍由流水线 dev/test/doc 证据机械判定；最终回复列出实际命令与结果，不得自称完成。",
       ].join("\n")
 
+    /**
+     * 服务/进程重入（重启/租约接管）后的断点续作 prompt：
+     * 不新建会话、不清空历史，要求 worker 先核对已有进度/工作树/测试结果再从断点继续；
+     * 若实际已完成则直接核对证据，后续由流水线机械结算。
+     */
+    const reentryPrompt = (task: Task, probe: WorkerProbe) =>
+      [
+        `[服务重入恢复] 任务 ${task.code} 检测到服务/进程重入，之前的执行链路可能已中断。`,
+        `探测结果：${probe.kind}${"reason" in probe && probe.reason !== undefined ? `（${probe.reason}）` : ""}。`,
+        "请先检查当前会话已有进度、工作树改动与测试结果，从断点继续完成剩余步骤，绝不重复已经完成的改动/命令。",
+        `原始任务目标：${task.brief}`,
+        "若任务实际上已经完成，请核对流水线 dev/test/doc 所需产物并直接给出简短核对结果；完成判据仍由流水线证据机械判定，不得自称完成。",
+      ].join("\n")
+
     const tick = Effect.fn("HarnessPlugin.tick")(function* () {
       // 跨进程租约入口：ensure 会续期自己持有的租约；若被其他活跃实例持有则本拍直接跳过，
       // 防止多个服务进程/插件重入同时扫描和认领。旧实例假死被接管后 epoch 不匹配，ensure 会失败。
@@ -2457,6 +2483,7 @@ export const Plugin = define({
             return
           }
           let active = false
+          const monitorOwner = loopLease.owner
           for (const task of running) {
             // 每个 running worker 都必须经过探测和状态机，不允许 tick 无限等 worker 返回。
             if (!loopLease.verify(Date.now())) return
@@ -2465,6 +2492,81 @@ export const Plugin = define({
               continue
             }
             const sessionID = task.sessionID as never
+            // 重入健壮性（服务/进程重启）：monitorOwner 不是当前 loop 实例 ⇒ 旧执行链路已中断。
+            // 不能直接 settle（会把未完成工作当失败）也不能放任不管：先探测会话，可用则原会话断点续作，
+            // 不可用才按有界重试重派；续作后由 monitor 的 resuming 看门狗继续监督是否真的推进。
+            if (needsReentryRecovery(task, monitorOwner)) {
+              active = true
+              if (control.effective !== "enabled") continue
+              if (!loopLease.verify(Date.now())) return
+              const now = Date.now()
+              const probe = yield* probeWorker(sessionID)
+              if (probe.kind === "unavailable") {
+                const updated = yield* store.update(task, {
+                  workerPhase: "redispatched",
+                  lastRecoveryAction: "reentry_redispatched",
+                  lastRecoveryAt: now,
+                  lastProbeAt: now,
+                  monitorOwner,
+                  stalledSince: task.stalledSince ?? now,
+                })
+                yield* notifyMonitor(
+                  {
+                    level: "warning",
+                    kind: "workloop.worker_reentry_redispatched",
+                    title: `Workloop reentry session unavailable: ${task.code}`,
+                    body: `${task.code} 服务重入后原会话不可用（${probe.reason}），无法断点续作，按有界重试重新排队派发新 worker。`,
+                  },
+                  updated,
+                )
+                const interruption = yield* interruptWorker(sessionID)
+                const redispatched = yield* markExpectedRecoveryInterrupt(updated, interruption)
+                yield* failTask(redispatched, `worker reentry unavailable: ${probe.reason}`)
+                continue
+              }
+              const baselineKey =
+                probe.kind === "active" || probe.kind === "idle" ? probe.progressKey : undefined
+              const updated = yield* store.update(task, {
+                workerPhase: "resuming",
+                lastRecoveryAction: "reentry_resume",
+                lastRecoveryAt: now,
+                lastProbeAt: now,
+                monitorOwner,
+                leaseExpiresAt: now + roundDeadlineMs,
+                heartbeatAt: now,
+                stalledSince: undefined,
+                probeFailures: 0,
+                lastProgressAt: now,
+                ...(baselineKey === undefined ? {} : { lastProgressKey: baselineKey }),
+              })
+              yield* notifyMonitor(
+                {
+                  level: "warning",
+                  kind: "workloop.worker_reentry_resumed",
+                  title: `Workloop worker reentry resumed: ${task.code}`,
+                  body: `${task.code} 服务重入后保持原会话 ${task.sessionID ?? "?"} 断点续作，并由 monitor 看门狗验证是否真正推进。`,
+                },
+                updated,
+              )
+              const interruption = yield* interruptWorker(sessionID)
+              const resumed = yield* markExpectedRecoveryInterrupt(updated, interruption)
+              const promptResult = yield* ctx.session
+                .prompt({ sessionID, text: reentryPrompt(resumed, probe) })
+                .pipe(
+                  Effect.as({ ok: true as const }),
+                  Effect.catchCause((cause) =>
+                    Effect.succeed({ ok: false as const, cause: Cause.pretty(cause) }),
+                  ),
+                  Effect.timeoutOption(WORKER_CONTROL_TIMEOUT),
+                  Effect.map((result) =>
+                    Option.isSome(result) ? result.value : ({ ok: false as const, cause: "reentry prompt timeout" }),
+                  ),
+                )
+              if (!promptResult.ok) {
+                yield* failTask(resumed, `worker reentry resume failed: ${promptResult.cause}`)
+              }
+              continue
+            }
             const probe = yield* probeWorker(sessionID)
             const decision = decideWorkerMonitor({
               task,
@@ -2479,13 +2581,13 @@ export const Plugin = define({
             }
             if (decision.action === "active") {
               active = true
-              yield* store.update(task, decision.patch)
+              yield* store.update(task, { ...decision.patch, monitorOwner })
               if (decision.notice !== undefined) yield* notifyMonitor(decision.notice, task)
               continue
             }
             if (decision.action === "probe_failed") {
               active = true
-              yield* store.update(task, decision.patch)
+              yield* store.update(task, { ...decision.patch, monitorOwner })
               if (decision.notice !== undefined) yield* notifyMonitor(decision.notice, task)
               continue
             }
@@ -2494,7 +2596,7 @@ export const Plugin = define({
               // 暂停状态下只观测/结算，不自动续作或重派新 session。
               if (control.effective !== "enabled") continue
               if (!loopLease.verify(Date.now())) return
-              const updated = yield* store.update(task, decision.patch)
+              const updated = yield* store.update(task, { ...decision.patch, monitorOwner })
               yield* notifyMonitor(decision.notice, updated)
               const interruption = yield* interruptWorker(sessionID)
               const resumed = yield* markExpectedRecoveryInterrupt(updated, interruption)
@@ -2519,7 +2621,7 @@ export const Plugin = define({
             active = true
             if (control.effective !== "enabled") continue
             if (!loopLease.verify(Date.now())) return
-            const updated = yield* store.update(task, decision.patch)
+            const updated = yield* store.update(task, { ...decision.patch, monitorOwner })
             yield* notifyMonitor(decision.notice, updated)
             const interruption = yield* interruptWorker(sessionID)
             const redispatched = yield* markExpectedRecoveryInterrupt(updated, interruption)
@@ -2533,6 +2635,83 @@ export const Plugin = define({
           const nowBlocked = Date.now()
           for (const blocked of tasks.filter((item) => item.status === "blocked")) {
             if (!loopLease.verify(nowBlocked)) return
+            // 故障恢复：服务重启/监控中断导致 worker 租约过期而被旧逻辑标 blocked 的任务，
+            // 自动拉起并优先同会话断点续作（会话不可用才重新排队）；用 infraFailures 限次避免无限重开。
+            if (
+              isLeaseExpiredWorkerBlock(blocked) &&
+              (blocked.infraFailures ?? 0) < MAX_LEASE_EXPIRED_REOPENS
+            ) {
+              const sessionID = blocked.sessionID as never
+              const probe = yield* probeWorker(sessionID)
+              if (probe.kind === "unavailable") {
+                const retried = yield* store.retry(blocked.code)
+                const reopened = yield* store.update(retried, {
+                  infraFailures: (blocked.infraFailures ?? 0) + 1,
+                  nextAutoAt: nowBlocked,
+                  lastRecoveryAction: "lease_expired_requeued",
+                  lastRecoveryAt: nowBlocked,
+                })
+                yield* notifyBestEffort({
+                  level: "warning",
+                  kind: "workloop.worker_lease_requeued",
+                  title: `Workloop lease-expired task requeued: ${blocked.code}`,
+                  body: `${blocked.code} 因服务重启/租约过期阻塞，原会话不可用（${probe.reason}），已重新排队派发新 worker。`,
+                  taskCode: blocked.code,
+                })
+                yield* Effect.logWarning("lease-expired blocked task requeued after restart", {
+                  code: reopened.code,
+                  infraFailures: reopened.infraFailures,
+                })
+                continue
+              }
+              const baselineKey =
+                probe.kind === "active" || probe.kind === "idle" ? probe.progressKey : undefined
+              const resumedTask = yield* store.update(blocked, {
+                status: "running",
+                workerPhase: "resuming",
+                lastRecoveryAction: "lease_expired_resume",
+                lastRecoveryAt: nowBlocked,
+                lastProbeAt: nowBlocked,
+                monitorOwner: loopLease.owner,
+                leaseExpiresAt: nowBlocked + roundDeadlineMs,
+                heartbeatAt: nowBlocked,
+                stalledSince: undefined,
+                probeFailures: 0,
+                lastProgressAt: nowBlocked,
+                infraFailures: (blocked.infraFailures ?? 0) + 1,
+                blockedReason: undefined,
+                blockedKind: undefined,
+                blockedRetryAt: undefined,
+                finishedAt: undefined,
+                ...(baselineKey === undefined ? {} : { lastProgressKey: baselineKey }),
+              })
+              yield* notifyBestEffort({
+                level: "warning",
+                kind: "workloop.worker_lease_reopened",
+                title: `Workloop lease-expired task reopened: ${blocked.code}`,
+                body: `${blocked.code} 因服务重启/租约过期阻塞，已原会话断点续作并交回 monitor 看门狗监督。`,
+                taskCode: blocked.code,
+                sessionID: String(sessionID),
+              })
+              const interruption = yield* interruptWorker(sessionID)
+              const resumed = yield* markExpectedRecoveryInterrupt(resumedTask, interruption)
+              const promptResult = yield* ctx.session
+                .prompt({ sessionID, text: reentryPrompt(resumed, probe) })
+                .pipe(
+                  Effect.as({ ok: true as const }),
+                  Effect.catchCause((cause) =>
+                    Effect.succeed({ ok: false as const, cause: Cause.pretty(cause) }),
+                  ),
+                  Effect.timeoutOption(WORKER_CONTROL_TIMEOUT),
+                  Effect.map((result) =>
+                    Option.isSome(result) ? result.value : ({ ok: false as const, cause: "lease reopen prompt timeout" }),
+                  ),
+                )
+              if (!promptResult.ok) {
+                yield* failTask(resumed, `worker lease-expired reopen failed: ${promptResult.cause}`)
+              }
+              continue
+            }
             if (blocked.blockedKind === undefined) {
               const kind = classifyFailure({ reason: blocked.blockedReason ?? "" })
               if (kind === "environment") {
@@ -2628,6 +2807,7 @@ export const Plugin = define({
           const withSession = yield* store.update(task, {
             sessionID: String(created.session.id),
             workerPhase: "running",
+            monitorOwner: loopLease.owner,
             lastProbeAt: Date.now(),
           })
           // 派发 prompt 与恢复/中断一样必须有硬超时：宿主 prompt RPC 卡住时不能让 tick fiber

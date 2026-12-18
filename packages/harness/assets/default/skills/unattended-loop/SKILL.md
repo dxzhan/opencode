@@ -72,14 +72,17 @@ description: 无人值守工作循环（原生 workloop）：插件内确定性 
 
 ## 4. 补货（发现即补，不等水位）
 
-只在池中无 `pending/running` 且 `status=active` 时补货：
-- 先跑 `check_command`（超时杀进程组返回 124）：失败按 `✗/❌` 或 `name: FAIL` 解析为 `WL-GATE-*` 修复任务，
-  同 `origin/fingerprint` 未完成去重，完成后复发生成 `-R2` 回归任务。
-- check 通过且 `self_improve=true` 时按 `focus_cycle` 轮转生成 `WL-SELF-*`（least count/oldest，受 focus_cooldown 与 daily_task_limit 约束）。
+用户任务（非 `workloop:*` origin）永远优先于自动任务；只在池中无 `pending/running` 且 `status=active` 时补货：
+- 先跑 `check_command`（超时杀进程组返回 124）：失败按 `✗/❌` 或 `name: FAIL` 解析为 `WL-GATE-*-<N>` 修复任务，
+  同 `origin/fingerprint` 未完成去重，完成后复发沿用递增序号。
+- check 通过且 `self_improve=true` 时按 `focus_cycle` 轮转生成 `WL-SELF-*-<N>`（least count/oldest，受 focus_cooldown 与 daily_task_limit 约束）；
+  `<N>` 为项目级单调递增序号（任务总数与历史最大数字后缀的较大值 + 1），新任务编号后缀始终带数字，从编号即可看出累计任务数。
 - **候选准入四要素**机械强制：`candidate = {evidence, acceptance, impact, fingerprint}`；`origin` 以 `workloop:` 开头时缺任一直接 `E_WORKLOOP_INPUT` 拒绝。
 - **SAFE 模式与停机**：连续无候选达到 `no_candidate_limit - 1`（至少 1）进入 SAFE 模式并 warning 通知（暂停自我迭代，只保留门禁修复）；
-  达到 `no_candidate_limit` 自动挂起并 error 通知。配置指纹变化或 `workloop action=autonomy reset=true` 清除 SAFE/挂起；
-  `draft/paused` 不检查不建任务。每日自动上限由项目锚点 `daily_task_limit` 配置（项目裁决），不是硬编码总预算。
+  达到 `no_candidate_limit` 自动挂起并 error 通知，等待用户新需求；新增/重试用户任务会自动唤醒并在用户任务完成后继续补货。
+  配置指纹变化或 `workloop action=autonomy reset=true` 清除 SAFE/挂起；`draft/paused` 不检查不建任务。
+  每日自动上限由项目锚点 `daily_task_limit` 配置（项目裁决），达到上限只是 `rate_limited` 等待窗口，窗口滚动后自动继续，不会永久挂起。
+- **重入恢复**：服务重启后 running 任务按 `monitorOwner` 变化触发同会话断点续作；续作看门狗发现无进度（idle 旧指纹或 60s 无进展）及时干预/有界重派。
 
 ## 5. 单轮硬上限
 

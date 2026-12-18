@@ -11,7 +11,7 @@
  * - 状态机关键分支：
  *   1) status != active / 已 suspended ⇒ 只返回状态，不跑 check 不建任务；
  *   2) 池中已有 pending/running ⇒ busy，不调模型/不调 check；
- *   3) 池空且 check 到期 ⇒ runShellCheck（超时杀进程组返回 124）→ 失败解析成 WL-GATE-*（去重/回归 R2）；
+ *   3) 池空且 check 到期 ⇒ runShellCheck（超时杀进程组返回 124）→ 失败解析成 WL-GATE-*-<N>（去重/回归递增序号）；
  *   4) check 通过且 self_improve ⇒ nextSelfDraft 按 focus_cycle 轮转 WL-SELF-*（冷却/每日上限）；
  *   5) 无候选分级升级：noCandidateTicks 达到 limit-1 进 SAFE 模式（暂停 self，只留门禁修复）并 warning，
  *      达到 limit 自动 suspended 并 error；配置指纹变化或 reset 清除 SAFE/挂起。SAFE/suspended 状态
@@ -35,7 +35,7 @@ import type { StorageDomain } from "@opencode/plugin/effect/storage"
 import { Effect, Schema, type Semaphore } from "effect"
 import { projectHarnessRoot } from "../project-paths.js"
 import { CodedError } from "./errors.js"
-import type { Task } from "./model.js"
+import { isAutoTaskOrigin, type Task } from "./model.js"
 import type { AddTaskInput, WorkloopStore } from "./store.js"
 
 const AUTONOMY_SCHEMA_VERSION = 1
@@ -615,12 +615,20 @@ const FOCUS_GUIDANCE: Record<string, FocusGuidance> = {
       "为发现的问题补回归测试，并加入反向样本证明违规输入会被拒绝。",
     ],
   },
+  refactor: {
+    label: "重构清理",
+    objective: "审查产品实现的结构、重复逻辑、耦合与可维护性，落地行为等价且可验证的重构。",
+    steps: [
+      "梳理重复实现、过深分支、职责混杂与难以测试的边界，优先重构高风险或后续迭代会持续碰到的部分。",
+      "保持对外协议/行为不变，补足重构前后的回归测试并证明可维护性/复杂度切实改善，不做纯改名式空转。",
+    ],
+  },
   performance: {
     label: "性能优化",
     objective: "定位原生 workloop 的热点与无效开销，完成有证据支撑的性能优化。",
     steps: [
       "检查重复全量扫描、O(n^2) 路径、同步阻塞事件循环、子进程与日志 IO、无界缓存/内存增长。",
-      "优化必须保持语义不变，补测试证明正确性；可加入基准/计数断言证明开销下降，不要无依据微调。",
+      "先建立可复现 before 基线，再实施优化并证明 after 正向（默认 0% 劣化）；优化必须保持语义不变，补测试证明正确性，不要无依据微调。",
     ],
   },
   security: {
@@ -704,8 +712,9 @@ function autoTaskBrief(input: {
     "",
     "必做步骤：",
     ...guide.steps.map((step, index) => `${index + 1}. ${step}`),
-    `${guide.steps.length + 1}. 至少落地一项真实、可验证的改进，并补相应测试/基准；在最终回复中说明改了什么、为什么、验证命令与输出。`,
-    `${guide.steps.length + 2}. 若发现超出本任务的后续改进，完成最高优先级一项后可用 workloop add 创建不超过 3 个后续任务：写明证据、验收判据、优先级与 dependsOn（依赖本任务时写 ${input.code}），不要创建重复任务。`,
+    `${guide.steps.length + 1}. 至少落地一项真实、可验证的重构/性能/安全/可靠性等改进，并补相应测试/基准；实施后先跑受影响测试集，通过后再跑全量相关检查，在最终回复中说明改了什么、为什么、验证命令与输出。`,
+    `${guide.steps.length + 2}. 若发现超出本任务的后续问题或改进点，完成最高优先级一项后可用 workloop add 创建不超过 3 个后续任务：写明证据、验收判据、优先级与 dependsOn（依赖本任务时写 ${input.code}），不要创建重复任务，形成持续补货循环。`,
+    `${guide.steps.length + 3}. 如果检查后确认当前维度确实没有值得做且可验证的改进，不要为凑任务做无意义改动；在最终回复中如实说明已检查且无需改动，保持工作树干净。`,
     "",
     "规则：",
     ...scopeRules.map((rule) => `- ${rule}`),
@@ -722,13 +731,35 @@ function workerFields(config: AutonomyConfig): Pick<AddTaskInput, "agent" | "mod
   }
 }
 
-function nextCode(base: string, first: boolean, sequence: number, tasks: readonly Task[]): string {
-  if (first && !tasks.some((task) => task.code === base)) return base
-  let next = Math.max(2, sequence)
-  let code = `${base}-R${next}`
+/** 从任务 code 末尾解析数字后缀（历史 `-R2` 等非纯数字结尾返回 0，避免误读旧轮次）。 */
+function trailingSequence(code: string): number {
+  const match = /-(\d+)$/.exec(code)
+  if (!match) return 0
+  const value = Number(match[1])
+  return Number.isSafeInteger(value) && value > 0 ? value : 0
+}
+
+/**
+ * 下一个项目级任务序号：取“任务总数”和“已存在的最大数字后缀”的较大值 + 1。
+ * 目的：新任务 code 统一以 `-<序号>` 结尾，序号随任务池单调递增，从编号即可看出项目累计任务数。
+ * 历史任务 code（无后缀/旧 `-R<n>`）仍计入 tasks.length，因此新序号承接历史任务数；
+ * 取 max 同时防止任务裁剪后序号回退；若计算出的 code 已被手工占用则继续递增，避免覆盖。
+ */
+export function nextTaskSequence(tasks: readonly Task[]): number {
+  const maxSuffix = tasks.reduce((max, task) => Math.max(max, trailingSequence(task.code)), 0)
+  return Math.max(tasks.length, maxSuffix) + 1
+}
+
+/**
+ * 生成自动补货任务 code：`<base>-<项目级序号>`。
+ * 旧版本首轮无后缀、回归 `-R2/-R3...`；新版本统一使用全局递增数字后缀，便于从编号直接读出任务总数。
+ */
+function nextCode(base: string, tasks: readonly Task[]): string {
+  let sequence = nextTaskSequence(tasks)
+  let code = `${base}-${sequence}`
   while (tasks.some((task) => task.code === code)) {
-    next += 1
-    code = `${base}-R${next}`
+    sequence += 1
+    code = `${base}-${sequence}`
   }
   return code
 }
@@ -736,7 +767,7 @@ function nextCode(base: string, first: boolean, sequence: number, tasks: readonl
 /**
  * 根据 check 结果规划门禁修复任务（纯函数，便于测试）。
  * 去重边界：按 `origin=workloop:check:<failure>` 找到同因任务；只要存在非终态（非 done/cancelled/skipped）
- * 就不新建；若历史已完成则生成 `-R2/-R3...` 回归任务，避免覆盖旧证据。候选四要素一并生成并交给
+ * 就不新建；若历史已完成则生成带递增项目级数字后缀的回归任务（如 `...-<N>`），避免覆盖旧证据。候选四要素一并生成并交给
  * store.add 做二次机械校验。
  */
 export function planCheckDrafts(
@@ -756,7 +787,7 @@ export function planCheckDrafts(
     const existing = known.filter((task) => task.origin === origin)
     if (existing.some((task) => task.status !== "done" && task.status !== "cancelled" && task.status !== "skipped")) continue
     const base = `${config.taskCodePrefix}-GATE-${sanitizeTag(failure.name)}`
-    const code = nextCode(base, existing.length === 0, existing.length + 1, known)
+    const code = nextCode(base, known)
     const regression = existing.some((task) => task.status === "done")
     const draft: AddTaskInput = {
       code,
@@ -808,7 +839,7 @@ export type SelfDraftDecision =
   | { readonly kind: "disabled" }
   | { readonly kind: "safe_mode" }
   | { readonly kind: "cooldown"; readonly nextAt: number }
-  | { readonly kind: "rate_limited"; readonly count: number }
+  | { readonly kind: "rate_limited"; readonly count: number; readonly nextAt: number }
 
 /**
  * 选择下一项自我迭代 focus（纯函数）。
@@ -830,7 +861,8 @@ export function nextSelfDraft(
       task.createdAt > input.now - DAY_MS,
   )
   if (recentAuto.length >= config.dailyTaskLimit) {
-    return { kind: "rate_limited", count: recentAuto.length }
+    const oldest = recentAuto.reduce((min, task) => Math.min(min, task.createdAt), input.now)
+    return { kind: "rate_limited", count: recentAuto.length, nextAt: oldest + DAY_MS }
   }
   const stats = config.focusCycle.map((focus, index) => {
     const own = tasks.filter((task) => task.origin === `workloop:self:${focus}`)
@@ -860,7 +892,7 @@ export function nextSelfDraft(
   const guide = focusGuidance(chosen.focus)
   const iteration = chosen.count + 1
   const base = `${config.taskCodePrefix}-SELF-${sanitizeTag(chosen.focus)}`
-  const code = nextCode(base, iteration === 1, iteration, tasks)
+  const code = nextCode(base, tasks)
   const draft: AddTaskInput = {
     code,
     title: `自主迭代：${guide.label}`,
@@ -985,6 +1017,20 @@ function escalateNoCandidate(
 
 function resetEmptyState(state: AutonomyState): AutonomyState {
   return { ...clearSuspension(state), noCandidateTicks: 0 }
+}
+
+/**
+ * 新用户需求唤醒自动挂起：自动补货因无候选挂起后，用户新增/重试了非自动任务（用户任务）
+ * 视为新的明确指示；等用户任务完成后应自动重新进入自动补货，而不是要求手工 resume。
+ * 边界：只清自动 suspended/SAFE/计数；manualPaused 与 stateCorrupt 仍由人工透明处理，不被自动清除。
+ */
+function wakeFromUserTask(state: AutonomyState, tasks: readonly Task[]): AutonomyState {
+  if (state.suspendedAt === undefined || state.stateCorrupt === true) return state
+  const suspendedAt = state.suspendedAt
+  const hasNewUserTask = tasks.some(
+    (task) => !isAutoTaskOrigin(task.origin) && Math.max(task.createdAt, task.updatedAt) > suspendedAt,
+  )
+  return hasNewUserTask ? resetEmptyState(state) : state
 }
 
 function normalizeState(
@@ -1168,21 +1214,14 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
           return emptyResult("cooldown", state)
         }
         if (decision.kind === "rate_limited") {
-          const escalated = escalateNoCandidate(
-            state,
-            config,
-            now,
-            `达到每日自动任务上限 ${config.dailyTaskLimit}`,
-          )
+          // 每日自动任务上限是预算护栏，不是永久停机：保持 enabled/waiting 状态，窗口自然滚动后自动继续补货；
+          // 不进入 suspended/SAFE（避免“昨天达到上限，今天仍永久挂起”把自动补货卡死）。
+          const steady = state.noCandidateTicks === 0 ? state : { ...state, noCandidateTicks: 0 }
           if (fenced()) return fencedResult()
-          yield* writeAutonomyState(storage, directory, escalated.state)
-          const status =
-            escalated.state.suspendedAt !== undefined
-              ? ("suspended" as const)
-              : escalated.state.safeMode === true
-                ? ("safe_mode" as const)
-                : ("rate_limited" as const)
-          return { status, created: [], state: escalated.state, notices: escalated.notices }
+          if (normalized.changed || check !== undefined || steady !== state) {
+            yield* writeAutonomyState(storage, directory, steady)
+          }
+          return emptyResult("rate_limited", steady)
         }
       }
       const reason = checkFailed
@@ -1222,11 +1261,17 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
           if (normalized.changed) yield* writeAutonomyState(storage, directory, normalized.state)
           return { kind: "return" as const, result: emptyResult("paused", normalized.state) }
         }
+        const tasks = yield* store.list()
+        // 新用户需求（挂起后新增/重试的非自动任务）自动唤醒自动挂起；等用户任务全部完成后自动补货。
+        const woken = wakeFromUserTask(normalized.state, tasks)
+        if (woken !== normalized.state) {
+          normalized.state = woken
+          normalized.changed = true
+        }
         if (normalized.state.suspendedAt !== undefined) {
           if (normalized.changed) yield* writeAutonomyState(storage, directory, normalized.state)
           return { kind: "return" as const, result: emptyResult("suspended", normalized.state) }
         }
-        const tasks = yield* store.list()
         if (tasks.some((task) => task.status === "pending" || task.status === "running")) {
           const reset =
             normalized.state.noCandidateTicks === 0 && normalized.state.safeMode !== true
@@ -1279,15 +1324,23 @@ export function replenishAutonomy(options: ReplenishOptions): Effect.Effect<Repl
           if (normalized.changed) yield* writeAutonomyState(storage, directory, state)
           return emptyResult("paused", state)
         }
-        if (state.suspendedAt !== undefined) {
-          if (normalized.changed) yield* writeAutonomyState(storage, directory, state)
-          return emptyResult("suspended", state)
-        }
         const tasks = yield* store.list()
+        const woken = wakeFromUserTask(state, tasks)
+        if (woken !== state) {
+          normalized.state = woken
+          normalized.changed = true
+        }
+        if (normalized.state.suspendedAt !== undefined) {
+          if (normalized.changed) yield* writeAutonomyState(storage, directory, normalized.state)
+          return emptyResult("suspended", normalized.state)
+        }
         if (tasks.some((task) => task.status === "pending" || task.status === "running")) {
           const reset =
-            state.noCandidateTicks === 0 && state.safeMode !== true ? state : resetEmptyState(state)
-          if (normalized.changed || reset !== state) yield* writeAutonomyState(storage, directory, reset)
+            normalized.state.noCandidateTicks === 0 && normalized.state.safeMode !== true
+              ? normalized.state
+              : resetEmptyState(normalized.state)
+          if (normalized.changed || reset !== normalized.state)
+            yield* writeAutonomyState(storage, directory, reset)
           return emptyResult("busy", reset)
         }
         return yield* commit({ config, normalized, tasks, check, now })

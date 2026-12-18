@@ -97,6 +97,7 @@ export function projectTaskDetail(task: Task, now = Date.now()): TaskDetail {
     ...(task.leaseExpiresAt === undefined ? {} : { leaseExpiresAt: task.leaseExpiresAt }),
     ...(task.heartbeatAt === undefined ? {} : { heartbeatAt: task.heartbeatAt }),
     ...(task.workerPhase === undefined ? {} : { workerPhase: task.workerPhase }),
+    ...(task.monitorOwner === undefined ? {} : { monitorOwner: task.monitorOwner }),
     ...(task.lastProbeAt === undefined ? {} : { lastProbeAt: task.lastProbeAt }),
     ...(task.probeFailures === undefined ? {} : { probeFailures: task.probeFailures }),
     ...(task.stalledSince === undefined ? {} : { stalledSince: task.stalledSince }),

@@ -198,6 +198,7 @@ export const TaskDetail = Schema.Struct({
   leaseExpiresAt: Schema.optionalKey(Schema.Finite),
   heartbeatAt: Schema.optionalKey(Schema.Finite),
   workerPhase: Schema.optionalKey(Schema.String),
+  monitorOwner: Schema.optionalKey(Schema.String),
   lastProbeAt: Schema.optionalKey(Schema.Finite),
   probeFailures: Schema.optionalKey(Schema.Finite),
   stalledSince: Schema.optionalKey(Schema.Finite),

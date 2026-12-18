@@ -22,6 +22,15 @@ export const TaskStatus = Schema.Literals(["pending", "running", "done", "blocke
 export type TaskStatus = typeof TaskStatus.Type
 
 /**
+ * 自动补货任务判定：`origin` 以 `workloop:` 开头的是系统自动生成（门禁修复/自我迭代），
+ * 其余（用户 TUI/Web/工具/人工创建）都视为用户任务。调度排序必须让用户任务先于自动任务，
+ * 自动补货只有在用户任务全部完成、任务池空闲时才进入下一轮。
+ */
+export function isAutoTaskOrigin(origin: string | undefined): boolean {
+  return origin?.startsWith("workloop:") === true
+}
+
+/**
  * 阶段证据三值判定：pass 才允许任务完成；unknown 表示判据不可得（不伪装成 fail/success）。
  */
 export const Verdict = Schema.Literals(["pass", "fail", "unknown"])
@@ -98,6 +107,11 @@ export const Task = Schema.Struct({
   // lastProbeAt：最近一次监控探测时间；probeFailures：连续探测失败次数；
   // stalledSince：首次判定停滞的起始时间；recoveryAttempts/lastRecoveryAction/lastRecoveryAt：续作/重派审计记录。
   workerPhase: Schema.optionalKey(Schema.String),
+  /**
+   * 最近一次监控该 running 任务的 loop 实例 owner；服务/进程重启后 owner 变化，
+   * tick 据此识别“旧执行已中断”并触发同会话断点续作与续作看门狗，而不是直接结算或丢会话。
+   */
+  monitorOwner: Schema.optionalKey(Schema.String),
   lastProbeAt: Schema.optionalKey(Schema.Finite),
   probeFailures: Schema.optionalKey(Schema.Finite),
   stalledSince: Schema.optionalKey(Schema.Finite),

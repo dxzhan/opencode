@@ -9,7 +9,7 @@ schema_version = 1
 status = "draft"                     # draft=拒跑；paused=暂停；active=允许 tick
 task_code_prefix = "WL"
 self_improve = true                  # check 通过且池空时是否按 focus_cycle 生成 WL-SELF-* 自我迭代任务
-focus_cycle = ["correctness", "performance", "security", "reliability", "integration"]
+focus_cycle = ["correctness", "refactor", "performance", "security", "reliability", "integration"]
 focus_cooldown_ms = 0                # 同一 focus 两次自动任务的最小间隔；<=0 不冷却
 daily_task_limit = 20                # 项目裁决的每日自动任务上限（不是协议硬编码总预算）
 

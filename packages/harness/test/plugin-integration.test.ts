@@ -461,6 +461,175 @@ describe("native harness plugin integration", () => {
     }
   })
 
+  test("服务重入后 running 任务在原会话断点续作，不新建会话并更新 monitorOwner", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-harness-reentry-"))
+    const home = join(root, "home")
+    const data = join(root, "data")
+    const state = join(root, "state")
+    const project = join(root, "project")
+    const capture: Capture = {
+      tools: new Map(),
+      toolHooks: new Map(),
+      rpcEvents: [],
+      permissionCalls: [],
+    }
+    let prompted = ""
+    try {
+      await mkdir(join(home, ".ai"), { recursive: true })
+      await mkdir(project, { recursive: true })
+      const seed = openHarnessDbAt(data)
+      try {
+        const store = createWorkloopStore(seed.storage, project)
+        const added = await Effect.runPromise(store.add({ code: "REENTRY", brief: "continue work", maxAttempts: 2 }))
+        const claimed = await Effect.runPromise(store.claimNext(Date.now(), 45 * 60_000))
+        await Effect.runPromise(
+          store.update(claimed ?? added, {
+            sessionID: "ses_reentry",
+            workerPhase: "active",
+            monitorOwner: "old-server-owner",
+            lastProgressKey: "1:assistant:4",
+            lastProgressAt: Date.now(),
+          }),
+        )
+      } finally {
+        seed.close()
+      }
+      const globalService = Global.Service.of({
+        home,
+        data,
+        cache: join(root, "cache"),
+        config: join(root, "config"),
+        state,
+        tmp: join(root, "tmp"),
+        bin: join(root, "bin"),
+        log: join(root, "log"),
+        repos: join(root, "repos"),
+      })
+      const base = makeContext(project, capture)
+      const baseSession = (base as unknown as { session: Record<string, unknown> }).session
+      const context = {
+        ...base,
+        session: {
+          ...baseSession,
+          context: () => Effect.succeed([{ type: "assistant" }]),
+          prompt: (input: { text: string }) =>
+            Effect.sync(() => {
+              prompted = input.text
+              return {}
+            }),
+          create: () => Effect.die("reentry must not create a new session"),
+        },
+      } as unknown as PluginContext
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* Effect.forkScoped(Plugin.effect(context))
+            yield* waitFor(() => prompted.includes("服务重入恢复"), 5_000)
+            const probe = openHarnessDbAt(data)
+            try {
+              const task = Effect.runSync(createWorkloopStore(probe.storage, project).byCode("REENTRY"))
+              expect(task.sessionID).toBe("ses_reentry")
+              expect(task.workerPhase).toBe("resuming")
+              expect(task.lastRecoveryAction).toBe("reentry_resume")
+              expect(task.monitorOwner).toBeDefined()
+              expect(task.monitorOwner).not.toBe("old-server-owner")
+            } finally {
+              probe.close()
+            }
+          }),
+        ).pipe(Effect.provideService(Global.Service, globalService)),
+      )
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 12_000)
+
+  test("服务重启导致 worker 租约过期进入 blocked 的旧任务会自动拉起同会话断点续作", async () => {
+    const root = await mkdtemp(join(tmpdir(), "opencode-harness-lease-reopen-"))
+    const home = join(root, "home")
+    const data = join(root, "data")
+    const state = join(root, "state")
+    const project = join(root, "project")
+    const capture: Capture = {
+      tools: new Map(),
+      toolHooks: new Map(),
+      rpcEvents: [],
+      permissionCalls: [],
+    }
+    let prompted = ""
+    try {
+      await mkdir(join(home, ".ai"), { recursive: true })
+      await mkdir(project, { recursive: true })
+      const seed = openHarnessDbAt(data)
+      try {
+        const store = createWorkloopStore(seed.storage, project)
+        const added = await Effect.runPromise(store.add({ code: "LEASE", brief: "lease recover", maxAttempts: 2 }))
+        const claimed = await Effect.runPromise(store.claimNext(Date.now(), 45 * 60_000))
+        const running = await Effect.runPromise(
+          store.update(claimed ?? added, {
+            sessionID: "ses_lease",
+            workerPhase: "active",
+            blockedKind: "worker",
+          }),
+        )
+        await Effect.runPromise(
+          store.blockTask(running, "worker 租约过期 (deadline=1)", { now: Date.now() }),
+        )
+      } finally {
+        seed.close()
+      }
+      const globalService = Global.Service.of({
+        home,
+        data,
+        cache: join(root, "cache"),
+        config: join(root, "config"),
+        state,
+        tmp: join(root, "tmp"),
+        bin: join(root, "bin"),
+        log: join(root, "log"),
+        repos: join(root, "repos"),
+      })
+      const base = makeContext(project, capture)
+      const baseSession = (base as unknown as { session: Record<string, unknown> }).session
+      const context = {
+        ...base,
+        session: {
+          ...baseSession,
+          context: () => Effect.succeed([{ type: "assistant" }]),
+          prompt: (input: { text: string }) =>
+            Effect.sync(() => {
+              prompted = input.text
+              return {}
+            }),
+          create: () => Effect.die("lease reopen must resume the existing session"),
+        },
+      } as unknown as PluginContext
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* Effect.forkScoped(Plugin.effect(context))
+            yield* waitFor(() => prompted.includes("服务重入恢复"), 5_000)
+            const probe = openHarnessDbAt(data)
+            try {
+              const task = Effect.runSync(createWorkloopStore(probe.storage, project).byCode("LEASE"))
+              expect(task.status).toBe("running")
+              expect(task.sessionID).toBe("ses_lease")
+              expect(task.lastRecoveryAction).toBe("lease_expired_resume")
+              expect(task.monitorOwner).toBeDefined()
+              expect(task.infraFailures).toBe(1)
+            } finally {
+              probe.close()
+            }
+          }),
+        ).pipe(Effect.provideService(Global.Service, globalService)),
+      )
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 12_000)
+
   test("dispatch prompt 卡死会超时并按失败重排任务，tick 不永久卡在锁内", async () => {
     const root = await mkdtemp(join(tmpdir(), "opencode-harness-dispatch-timeout-"))
     const home = join(root, "home")

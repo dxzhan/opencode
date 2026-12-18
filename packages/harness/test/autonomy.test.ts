@@ -162,7 +162,7 @@ describe("native autonomy candidate planning", () => {
     const first = planCheckDrafts(config, [], failing, { directory: "/project", now: 1_000 })
     expect(first).toHaveLength(1)
     expect(first[0]).toMatchObject({
-      code: "WL-GATE-TYPECHECK",
+      code: "WL-GATE-TYPECHECK-1",
       origin: "workloop:check:typecheck",
       priority: 95,
       dependsOn: [],
@@ -197,7 +197,7 @@ describe("native autonomy candidate planning", () => {
     const done = pending.map((task) => ({ ...task, status: "done" as const }))
     const regression = planCheckDrafts(config, done, failing, { directory: "/project", now: 3_000 })
     expect(regression[0]).toMatchObject({
-      code: "WL-GATE-TYPECHECK-R2",
+      code: "WL-GATE-TYPECHECK-2",
       title: "门禁回归修复：typecheck",
     })
 
@@ -207,7 +207,7 @@ describe("native autonomy candidate planning", () => {
       { exitCode: 124, output: "", timedOut: true },
       { directory: "/project", now: 4_000 },
     )
-    expect(timeout[0]).toMatchObject({ code: "WL-GATE-CHECK-TIMEOUT", origin: "workloop:check:check-timeout" })
+    expect(timeout[0]).toMatchObject({ code: "WL-GATE-CHECK-TIMEOUT-2", origin: "workloop:check:check-timeout" })
     expect(planCheckDrafts(config, [], { exitCode: 0, output: "ok", timedOut: false }, { directory: "/p", now: 1 })).toEqual([])
   })
 
@@ -217,7 +217,7 @@ describe("native autonomy candidate planning", () => {
     expect(first.kind).toBe("task")
     if (first.kind !== "task") throw new Error("expected task")
     expect(first.draft).toMatchObject({
-      code: "WL-SELF-CORRECTNESS",
+      code: "WL-SELF-CORRECTNESS-1",
       origin: "workloop:self:correctness",
       candidate: { evidence: "self:correctness:iteration=1", fingerprint: "self:correctness:1" },
     })
@@ -257,13 +257,13 @@ describe("native autonomy candidate planning", () => {
       [task("A", "correctness", 50_000), task("B", "performance", 50_100)],
       { directory: "/project", now: 50_200 },
     )
-    expect(limited).toEqual({ kind: "rate_limited", count: 2 })
+    expect(limited).toMatchObject({ kind: "rate_limited", count: 2, nextAt: 50_000 + 24 * 60 * 60 * 1000 })
     const atLimit = nextSelfDraft(
       config,
       [task("A", "correctness", 50_000), task("B", "performance", 50_001), task("C", "correctness", 50_002)],
       { directory: "/project", now: 50_003 },
     )
-    expect(atLimit).toEqual({ kind: "rate_limited", count: 3 })
+    expect(atLimit).toMatchObject({ kind: "rate_limited", count: 3, nextAt: 50_000 + 24 * 60 * 60 * 1000 })
     expect(nextSelfDraft(baseConfig({ selfImprove: false }), [], { directory: "/p", now: 1 }).kind).toBe("disabled")
     expect(
       nextSelfDraft(baseConfig(), [], { directory: "/p", now: 1, safeMode: true }),
@@ -404,8 +404,8 @@ describe("native autonomy replenish loop", () => {
       }
       const first = await env.replenish({ now: 1_000, runCheck: failing })
       expect(first.status).toBe("created_check")
-      expect(first.created.map((task) => task.code)).toEqual(["WL-GATE-SECURITY-SCAN"])
-      expect(first.notices[0]?.taskCode).toBe("WL-GATE-SECURITY-SCAN")
+      expect(first.created.map((task) => task.code)).toEqual(["WL-GATE-SECURITY-SCAN-1"])
+      expect(first.notices[0]?.taskCode).toBe("WL-GATE-SECURITY-SCAN-1")
       expect(first.state).toMatchObject({ lastCheckAt: 1_000, lastCheckExit: 1, lastCheckFailures: ["security-scan"] })
 
       const busy = await env.replenish({ now: 2_000, runCheck: failing })
@@ -472,22 +472,22 @@ describe("native autonomy replenish loop", () => {
       }
       const first = await env.replenish({ now: 1_000, runCheck: passing })
       expect(first.status).toBe("created_self")
-      expect(first.created[0]).toMatchObject({ code: "WL-SELF-CORRECTNESS", origin: "workloop:self:correctness" })
-      expect(first.state).toMatchObject({ lastCheckAt: 1_000, lastCheckExit: 0, lastAutoCode: "WL-SELF-CORRECTNESS" })
+      expect(first.created[0]).toMatchObject({ code: "WL-SELF-CORRECTNESS-1", origin: "workloop:self:correctness" })
+      expect(first.state).toMatchObject({ lastCheckAt: 1_000, lastCheckExit: 0, lastAutoCode: "WL-SELF-CORRECTNESS-1" })
       expect(runs).toBe(1)
 
-      const task = await run(env.store.byCode("WL-SELF-CORRECTNESS"))
+      const task = await run(env.store.byCode("WL-SELF-CORRECTNESS-1"))
       await run(env.store.update(task, { status: "done", finishedAt: 1_500 }))
       const second = await env.replenish({ now: 2_000, runCheck: passing })
       expect(second.status).toBe("created_self")
-      expect(second.created[0]).toMatchObject({ code: "WL-SELF-PERFORMANCE", origin: "workloop:self:performance" })
+      expect(second.created[0]).toMatchObject({ code: "WL-SELF-PERFORMANCE-2", origin: "workloop:self:performance" })
       expect(runs).toBe(1)
 
-      const secondTask = await run(env.store.byCode("WL-SELF-PERFORMANCE"))
+      const secondTask = await run(env.store.byCode("WL-SELF-PERFORMANCE-2"))
       await run(env.store.update(secondTask, { status: "done", finishedAt: 2_500 }))
       const third = await env.replenish({ now: 61_000, runCheck: passing })
       expect(third.status).toBe("created_self")
-      expect(third.created[0].code).toBe("WL-SELF-CORRECTNESS-R2")
+      expect(third.created[0].code).toBe("WL-SELF-CORRECTNESS-3")
       expect(runs).toBe(2)
     } finally {
       await env.cleanup()
@@ -689,6 +689,61 @@ describe("native autonomy replenish loop", () => {
       const resumed = await env.replenish({ now: 4_000, runCheck: passing })
       expect(resumed.status).toBe("created_self")
       expect(checks).toBe(1)
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test("new user task wakes auto-suspension and auto replenish resumes after user task finishes", async () => {
+    const env = await setup(
+      configSource({ check_command: '"true"', check_interval_ms: "60000", focus_cycle: '["correctness"]' }),
+    )
+    try {
+      const passing: CheckRunner = async () => ({ exitCode: 0, output: "ok", timedOut: false })
+      await run(
+        writeAutonomyState(env.storage, env.work, {
+          ...initialAutonomyState(),
+          noCandidateTicks: 2,
+          safeMode: true,
+          suspendedAt: 1,
+          suspendedReason: "no candidates",
+        }),
+      )
+      const userTask = await run(env.store.add({ code: "WL-USER-1", brief: "user requirement", origin: "tui" }))
+      // 用户任务存在时优先做用户任务，不补货。
+      const busy = await env.replenish({ now: Date.now() + 1_000, runCheck: passing })
+      expect(busy.status).toBe("busy")
+      await run(env.store.update(userTask, { status: "done", finishedAt: Date.now() + 1_500 }))
+      // 用户任务完成后自动进入自动补货（新用户任务已清除自动挂起/SAFE/计数）。
+      const resumed = await env.replenish({ now: Date.now() + 2_000, runCheck: passing })
+      expect(resumed.status).toBe("created_self")
+      expect(resumed.created[0]?.origin).toBe("workloop:self:correctness")
+      expect(resumed.state.suspendedAt).toBeUndefined()
+      expect(resumed.state.safeMode).toBeUndefined()
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test("daily auto-task limit is a temporary waiting gate, not permanent suspension", async () => {
+    const env = await setup(
+      configSource({ check_command: '"none"', self_improve: "true", focus_cycle: '["correctness"]', daily_task_limit: "1" }),
+    )
+    try {
+      const auto = await run(
+        env.store.add({
+          code: "WL-SELF-CORRECTNESS-1",
+          brief: "old auto",
+          origin: "workloop:self:correctness",
+          candidate: { evidence: "self:old", acceptance: "a", impact: "i", fingerprint: "self:old" },
+        }),
+      )
+      await run(env.store.update(auto, { status: "done", finishedAt: Date.now() }))
+      const limited = await env.replenish({ now: Date.now() + 1_000 })
+      expect(limited.status).toBe("rate_limited")
+      expect(limited.state.suspendedAt).toBeUndefined()
+      expect(limited.state.safeMode).toBeUndefined()
+      expect(limited.state.noCandidateTicks).toBe(0)
     } finally {
       await env.cleanup()
     }

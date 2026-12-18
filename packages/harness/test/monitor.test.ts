@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { decideWorkerMonitor } from "../src/workloop/monitor.js"
+import { decideWorkerMonitor, isLeaseExpiredWorkerBlock, needsReentryRecovery } from "../src/workloop/monitor.js"
 import type { Task } from "../src/workloop/model.js"
 
 /**
@@ -85,6 +85,66 @@ describe("worker monitor decisions", () => {
       patch: { workerPhase: "redispatched", recoveryAttempts: 2, lastRecoveryAction: "redispatched" },
       notice: { kind: "workloop.worker_redispatched" },
     })
+  })
+
+  test("续作看门狗：续作后 idle 仍停留在旧进度指纹或 60s 无进展时及时干预，而不是直接结算/长等", () => {
+    const resuming = runningTask({
+      workerPhase: "resuming",
+      lastProgressKey: "2:assistant:10",
+      lastProgressAt: 2_000,
+      probeFailures: 0,
+    })
+    // 续作 prompt 后没有任何新消息（idle 仍在同一进度指纹）：不能 settle，按无进展进入 stalled 干预。
+    const noProgress = decideWorkerMonitor({
+      task: resuming,
+      probe: { kind: "idle", progressKey: "2:assistant:10" },
+      now: 3_000,
+    })
+    expect(noProgress).toMatchObject({
+      action: "probe_failed",
+      patch: { workerPhase: "stalled", probeFailures: 1 },
+    })
+    // 已有新消息（进度指纹变化）的 idle 仍正常结算。
+    expect(
+      decideWorkerMonitor({
+        task: resuming,
+        probe: { kind: "idle", progressKey: "3:assistant:20" },
+        now: 3_000,
+      }),
+    ).toMatchObject({ action: "settle" })
+    // active 但进度指纹未变化超过续作看门狗窗口（60s）即判超时，不等普通 15 分钟阈值。
+    const activeStale = decideWorkerMonitor({
+      task: resuming,
+      probe: { kind: "active", progressKey: "2:assistant:10" },
+      now: 2_000 + 61_000,
+    })
+    expect(activeStale).toMatchObject({ action: "probe_failed", patch: { workerPhase: "stalled" } })
+  })
+
+  test("重入检测按 monitorOwner 变化识别旧执行，旧数据缺 owner 也保守触发恢复", () => {
+    expect(needsReentryRecovery(runningTask({ monitorOwner: "old-owner" }), "new-owner")).toBe(true)
+    expect(needsReentryRecovery(runningTask({ monitorOwner: undefined }), "new-owner")).toBe(true)
+    expect(needsReentryRecovery(runningTask({ monitorOwner: "new-owner" }), "new-owner")).toBe(false)
+    expect(needsReentryRecovery(runningTask({ status: "done", monitorOwner: "old" }), "new-owner")).toBe(false)
+    expect(
+      isLeaseExpiredWorkerBlock({
+        status: "blocked",
+        blockedKind: "worker",
+        blockedReason: "worker worker 租约过期 (deadline=1)",
+        sessionID: "ses_worker",
+      }),
+    ).toBe(true)
+    expect(
+      isLeaseExpiredWorkerBlock({
+        status: "blocked",
+        blockedKind: "task",
+        blockedReason: "worker 租约过期",
+        sessionID: "ses_worker",
+      }),
+    ).toBe(false)
+    expect(
+      isLeaseExpiredWorkerBlock({ status: "blocked", blockedKind: "worker", blockedReason: "租约过期" }),
+    ).toBe(false)
   })
 
   test("租约过期触发恢复；会话 unavailable 直接重派，不尝试对死会话续作", () => {

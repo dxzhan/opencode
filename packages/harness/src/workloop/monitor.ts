@@ -24,10 +24,39 @@ import { isLeaseExpired } from "./lease.js"
  * - 本文件只产出决策，不写 DB、不调用 session；plugin 负责执行动作并在落库前检查 loop lease fence。
  */
 export type WorkerProbe =
-  | { readonly kind: "idle" }
+  | { readonly kind: "idle"; readonly progressKey?: string }
   | { readonly kind: "active"; readonly progressKey?: string }
   | { readonly kind: "timeout"; readonly reason?: string }
   | { readonly kind: "unavailable"; readonly reason: string }
+
+/** 续作态（含重入断点续作）：看门狗窗口应显著短于普通运行，及时发现“没有真正续作”。 */
+export function isResumingTask(task: Pick<Task, "workerPhase">): boolean {
+  return task.workerPhase === "resuming" || task.workerPhase === "reentry_resuming"
+}
+
+/**
+ * 重入判定：running 任务记录的监控 owner 不是当前 loop 实例 ⇒ 服务/进程已重入，
+ * 原执行链路可能已中断。调用方必须走同会话断点续作流程并继续交给 monitor 看护。
+ * 旧数据没有 monitorOwner 时按重入处理（保守恢复而不是直接结算/丢进度）。
+ */
+export function needsReentryRecovery(task: Pick<Task, "status" | "monitorOwner">, owner: string): boolean {
+  return task.status === "running" && task.monitorOwner !== owner
+}
+
+/** worker 租约过期导致的历史 blocked（多为服务重启/监控中断）：允许 blocked monitor 自动拉起断点续作。 */
+export function isLeaseExpiredWorkerBlock(
+  task: Pick<Task, "status" | "blockedKind" | "blockedReason" | "sessionID">,
+): boolean {
+  return (
+    task.status === "blocked" &&
+    task.blockedKind === "worker" &&
+    task.sessionID !== undefined &&
+    /租约过期|lease expired/i.test(task.blockedReason ?? "")
+  )
+}
+
+/** 自动拉起 blocked 任务的最大次数（独立环境计数，避免服务反复重启导致无限重开/刷屏）。 */
+export const MAX_LEASE_EXPIRED_REOPENS = 3
 
 export interface WorkerMonitorInput {
   readonly task: Task
@@ -93,12 +122,25 @@ export function decideWorkerMonitor(input: WorkerMonitorInput): WorkerMonitorDec
   if (task.status !== "running") return { action: "settle", reason: "task is not running" }
 
   // 先看最终状态：worker 已经 idle 说明本轮已结束，必须进入证据结算，不能误判为卡死。
-  if (rawProbe.kind === "idle") return { action: "settle", reason: "worker session idle" }
+  // 例外：刚发起续作（resuming/reentry_resuming）后会话仍停在完全相同的进度指纹（没有产生任何新消息），
+  // 说明续作 prompt 没有真正驱动执行，不能直接结算（会跑流水线失败并丢掉断点），要交给恢复看门狗及时干预。
+  if (rawProbe.kind === "idle") {
+    const noResumeProgress =
+      isResumingTask(task) &&
+      rawProbe.progressKey !== undefined &&
+      task.lastProgressKey !== undefined &&
+      rawProbe.progressKey === task.lastProgressKey
+    if (!noResumeProgress) return { action: "settle", reason: "worker session idle" }
+  }
 
   const maxProbeFailures = Math.max(1, input.maxProbeFailures ?? DEFAULT_MAX_PROBE_FAILURES)
   const maxResumes = Math.max(0, input.maxResumes ?? DEFAULT_MAX_RESUMES)
   const leaseMs = Math.max(1, input.leaseMs ?? DEFAULT_RECOVERY_LEASE_MS)
   const progressStallMs = Math.max(1, input.progressStallMs ?? DEFAULT_WORKER_PROGRESS_STALL_MS)
+  const resuming = isResumingTask(task)
+  // 续作看门狗：续作/重入续作后必须在较短窗口内出现实质进度，否则及时进入 stalled/再干预，
+  // 而不是沿用普通运行的 15 分钟阈值让断点续作静默卡住。
+  const effectiveStallMs = resuming ? Math.min(progressStallMs, 60_000) : progressStallMs
   const leaseExpired = isLeaseExpired(task, now, leaseMs)
   const previousFailures = task.probeFailures ?? 0
   const recoveryAttempts = task.recoveryAttempts ?? 0
@@ -108,12 +150,16 @@ export function decideWorkerMonitor(input: WorkerMonitorInput): WorkerMonitorDec
   // 避免单次 RPC 抖动或新会话初始阶段误杀正常执行。
   let probe: WorkerProbe = rawProbe
   let progressPatch: Partial<Task> | undefined
+  if (rawProbe.kind === "idle") {
+    // 只有“续作后仍停留在旧进度指纹”才会走到这里；按无进展超时进入恢复状态机。
+    probe = { kind: "timeout", reason: "resume produced no progress" }
+  }
   if (rawProbe.kind === "active") {
     const key = rawProbe.progressKey ?? "active"
     const progressed = task.lastProgressKey !== key
     const lastProgressAt = progressed ? now : (task.lastProgressAt ?? task.startedAt ?? now)
     progressPatch = { lastProgressAt, lastProgressKey: key }
-    if (!progressed && now - lastProgressAt >= progressStallMs && !leaseExpired) {
+    if (!progressed && now - lastProgressAt >= effectiveStallMs && !leaseExpired) {
       probe = { kind: "timeout", reason: `no progress for ${Math.round((now - lastProgressAt) / 1000)}s` }
     }
   }
