@@ -2,12 +2,14 @@ import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import type { Locale } from "@opencode/harness/i18n"
 import {
   readWorkloopServiceState,
   WORKLOOP_SERVICE_DEFAULT_PORT,
   workloopServiceStatePath,
   workloopServiceURL,
 } from "@opencode/harness/service/state"
+import { currentWorkloopLocale, workloopTuiText } from "./workloop-i18n"
 
 /**
  * TUI 打开 Web 管理台的唯一入口（与 `opencode workloop open` 共享状态文件契约）。
@@ -29,11 +31,13 @@ export interface OpenWorkloopWebOptions {
   readonly probe?: (url: string, timeoutMs?: number) => Promise<{ readonly ok: boolean; readonly error?: string; readonly status?: number }>
   readonly opener?: (url: string) => void
   readonly timeoutMs?: number
+  readonly locale?: Locale
 }
 
 export function defaultWorkloopStateDirectory(): string {
-  if (process.env.OPENCODE_WORKLOOP_STATE_DIR) return process.env.OPENCODE_WORKLOOP_STATE_DIR
-  const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state")
+  const environment = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.["env"] ?? {}
+  if (environment.OPENCODE_WORKLOOP_STATE_DIR) return environment.OPENCODE_WORKLOOP_STATE_DIR
+  const stateHome = environment.XDG_STATE_HOME || join(homedir(), ".local", "state")
   return join(stateHome, "opencode")
 }
 
@@ -76,13 +80,14 @@ function readState(stateDirectory: string):
 }
 
 export async function openWorkloopWeb(options: OpenWorkloopWebOptions = {}): Promise<OpenWorkloopWebResult> {
+  const locale = currentWorkloopLocale(options.locale)
   const probe = options.probe ?? defaultProbe
   const stateDirectory = options.stateDirectory ?? defaultWorkloopStateDirectory()
   const stateFile = readState(stateDirectory)
   if (stateFile.kind === "invalid") {
     return {
       ok: false,
-      message: `workloop 管理台状态文件无效（${stateFile.path}）；先运行 opencode service 重新注册状态`,
+      message: workloopTuiText(locale, "open.invalid", { path: stateFile.path }),
     }
   }
   const stateUrl = stateFile.kind === "ready" ? stateFile.url : undefined
@@ -97,14 +102,25 @@ export async function openWorkloopWeb(options: OpenWorkloopWebOptions = {}): Pro
     try {
       ;(options.opener ?? defaultOpener)(url)
     } catch (error) {
-      return { ok: true, url, message: `workloop 管理台地址：${url}（打开浏览器失败：${error instanceof Error ? error.message : String(error)}）` }
+      return {
+        ok: true,
+        url,
+        message: workloopTuiText(locale, "open.openerFailed", {
+          url,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      }
     }
-    return { ok: true, url, message: `已打开 workloop 管理台：${url}` }
+    return { ok: true, url, message: workloopTuiText(locale, "open.opened", { url }) }
   }
   return {
     ok: false,
-    message: stateUrl === undefined
-      ? `workloop 管理台未运行（状态文件 ${stateFile.path} 不存在；先启动 opencode service）`
-      : `workloop 管理台不可用（${stateUrl}：${lastError ?? "unknown"}）`,
+    message:
+      stateUrl === undefined
+        ? workloopTuiText(locale, "open.notRunning", { path: stateFile.path })
+        : workloopTuiText(locale, "open.unavailable", {
+            url: stateUrl,
+            error: lastError ?? workloopTuiText(locale, "open.unknown"),
+          }),
   }
 }

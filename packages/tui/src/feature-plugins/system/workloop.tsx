@@ -8,11 +8,13 @@ import {
   type TimelineMessage,
   type TimelineToolCall,
 } from "@opencode/harness/service/session-timeline"
+import type { Locale } from "@opencode/harness/i18n"
+import { workloopGuide, workloopGuideCloseHint, workloopGuideTitle } from "@opencode/harness/workloop/guide"
 import {
   autonomySummary,
   buildWorkloopDag,
   dagNodeStatus,
-  EMPTY_STATE_HINT,
+  emptyStateHint,
   emptyStateMessage,
   emptyStats,
   evidenceLabel,
@@ -24,10 +26,12 @@ import {
   pendingApprovals,
   sortTasks,
   statsEntries,
+  statusLabel,
   statusMarker,
   unreadNotifications,
 } from "./workloop-data"
 import { createWorkloopFeed, type WorkloopFeed } from "./workloop-feed"
+import { currentWorkloopLocale, workloopTuiText, type WorkloopTuiKey } from "./workloop-i18n"
 import { openWorkloopWeb } from "./workloop-open"
 
 type Theme = Plugin.Context["theme"]
@@ -74,9 +78,9 @@ function openWorkloop(context: Plugin.Context) {
   context.keymap.dispatch("workloop.open")
 }
 
-function formatTime(value: number | undefined): string {
+function formatTime(value: number | undefined, locale: Locale): string {
   if (value === undefined || !Number.isFinite(value)) return "—"
-  return new Date(value).toLocaleTimeString("zh-CN", { hour12: false })
+  return new Date(value).toLocaleTimeString(locale, { hour12: false })
 }
 
 function parseNumber(value: string | undefined, fallback: number): number {
@@ -92,12 +96,16 @@ function splitCodes(value: string | undefined): string[] {
 }
 
 /** 读取本地 evidence 日志末尾（只读、有上限；失败返回显式错误文本，不伪装空日志）。 */
-async function readEvidenceTail(path: string): Promise<string> {
+async function readEvidenceTail(path: string, locale: Locale): Promise<string> {
   try {
     const content = await readFile(path, "utf8")
-    return content.length > LOG_TAIL_BYTES ? `…[truncated]\n${content.slice(-LOG_TAIL_BYTES)}` : content
+    return content.length > LOG_TAIL_BYTES
+      ? `${workloopTuiText(locale, "log.truncated")}\n${content.slice(-LOG_TAIL_BYTES)}`
+      : content
   } catch (error) {
-    return `无法读取日志：${error instanceof Error ? error.message : String(error)}`
+    return workloopTuiText(locale, "log.readFailed", {
+      error: error instanceof Error ? error.message : String(error),
+    })
   }
 }
 
@@ -121,7 +129,11 @@ export function WorkloopPage(props: {
   onClose: () => void
   pollMs?: number
   feed?: WorkloopFeed
+  locale?: Locale
 }) {
+  const locale = currentWorkloopLocale(props.locale)
+  const tr = (key: WorkloopTuiKey, params?: Parameters<typeof workloopTuiText>[2]) =>
+    workloopTuiText(locale, key, params)
   const theme = () => props.context.theme
   const feed = props.feed ?? createWorkloopFeed(props.context, { pollMs: props.pollMs })
   const snapshot = feed.snapshot
@@ -143,6 +155,7 @@ export function WorkloopPage(props: {
   const [sessions, setSessions] = createSignal<SessionRow[]>([])
   const [sessionError, setSessionError] = createSignal<string>()
   const [showToolDetails, setShowToolDetails] = createSignal(false)
+  const [showHelp, setShowHelp] = createSignal(false)
   const [logText, setLogText] = createSignal<string>()
   const [logPath, setLogPath] = createSignal<string>()
   const [refreshing, setRefreshing] = createSignal(false)
@@ -151,7 +164,7 @@ export function WorkloopPage(props: {
   const tasks = createMemo(() => sortTasks(snapshot()?.tasks ?? []))
   const dag = createMemo(() => buildWorkloopDag(snapshot()?.tasks ?? []))
   const autonomy = createMemo(() => snapshot()?.autonomy)
-  const autonomyInfo = createMemo(() => autonomySummary(autonomy()))
+  const autonomyInfo = createMemo(() => autonomySummary(autonomy(), locale))
   const control = createMemo(() => snapshot()?.autonomy?.control)
   const unread = createMemo(() => unreadNotifications(snapshot()))
   const approvals = createMemo(() => pendingApprovals(snapshot()))
@@ -352,8 +365,8 @@ export function WorkloopPage(props: {
   }
 
   const openWeb = async () => {
-    const result = await openWorkloopWeb()
-    toast("Workloop Web 管理台", result.message, result.ok ? "info" : "warning")
+    const result = await openWorkloopWeb({ locale })
+    toast(tr("toast.webTitle"), result.message, result.ok ? "info" : "warning")
   }
 
   const moveTask = (delta: number) => {
@@ -387,24 +400,24 @@ export function WorkloopPage(props: {
   const retrySelected = async () => {
     const task = selectedTask()
     if (task === undefined) return
-    if (!(await confirm(`Retry ${task.code}?`, "Resets attempts and re-queues this task."))) return
+    if (!(await confirm(tr("confirm.retryTitle", { code: task.code }), tr("confirm.retryMessage")))) return
     const result = await feed.control({ action: "retry", code: task.code })
     toast("Workloop", result.message, result.ok ? "success" : "error")
   }
   const cancelSelected = async () => {
     const task = selectedTask()
     if (task === undefined) return
-    if (!(await confirm(`Cancel ${task.code}?`, "Running workers will be interrupted."))) return
+    if (!(await confirm(tr("confirm.cancelTitle", { code: task.code }), tr("confirm.cancelMessage")))) return
     const result = await feed.control({ action: "cancel", code: task.code })
     toast("Workloop", result.message, result.ok ? "success" : "error")
   }
   const createTask = async () => {
-    const code = (await prompt("New task code"))?.trim()
+    const code = (await prompt(tr("prompt.newTaskCode")))?.trim()
     if (!code) return
-    const title = (await prompt("Task title", code))?.trim() || code
-    const brief = (await prompt("Task brief", title)) ?? title
-    const dependsOn = splitCodes(await prompt("Depends on (comma separated)"))
-    const priority = parseNumber(await prompt("Priority", "50"), 50)
+    const title = (await prompt(tr("prompt.taskTitle"), code))?.trim() || code
+    const brief = (await prompt(tr("prompt.taskBrief"), title)) ?? title
+    const dependsOn = splitCodes(await prompt(tr("prompt.dependsOn")))
+    const priority = parseNumber(await prompt(tr("prompt.priority"), "50"), 50)
     const result = await feed.control({
       action: "add_task",
       code,
@@ -420,21 +433,25 @@ export function WorkloopPage(props: {
       const item = selectedEvaluation()
       if (item === undefined) return
       const loaded = await feed.loadEvaluation(item.name)
-      toast("Evaluation", loaded?.ok ? `Loaded ${item.name}` : loaded?.message ?? "Report unavailable", loaded?.ok ? "info" : "warning")
+      toast(
+        tr("toast.evaluation"),
+        loaded?.ok ? tr("toast.loaded", { name: item.name }) : loaded?.message ?? tr("toast.reportUnavailable"),
+        loaded?.ok ? "info" : "warning",
+      )
       return
     }
     if (tab() === "config") {
       const item = selectedConfig()
       if (item === undefined) return
-      const next = await prompt(`Edit ${item.key}.toml content`, item.view.content)
+      const next = await prompt(tr("prompt.editConfig", { key: item.key }), item.view.content)
       if (next === undefined || next === item.view.content) return
-      if (!(await confirm(`Save ${item.key}.toml?`, "Validates, backs up the previous file and writes audit."))) return
+      if (!(await confirm(tr("confirm.editConfigTitle", { key: item.key }), tr("confirm.editConfigMessage")))) return
       const result = await feed.saveConfig({
         file: item.key,
         content: next,
         expectedHash: item.view.sha256,
       })
-      toast("Config", result.message, result.ok ? "success" : "error")
+      toast(tr("toast.config"), result.message, result.ok ? "success" : "error")
       if (result.ok) await feed.loadConfig()
       return
     }
@@ -442,11 +459,11 @@ export function WorkloopPage(props: {
     const task = selectedTask()
     if (task === undefined) return
     const current = detail()?.code === task.code ? detail() : undefined
-    const title = await prompt("Task title", current?.title ?? task.title)
+    const title = await prompt(tr("prompt.taskTitle"), current?.title ?? task.title)
     if (title === undefined) return
-    const brief = await prompt("Task brief", current?.brief ?? "")
+    const brief = await prompt(tr("prompt.taskBrief"), current?.brief ?? "")
     if (brief === undefined) return
-    if (!(await confirm(`Save ${task.code}?`, "Only pending/blocked tasks can be edited."))) return
+    if (!(await confirm(tr("confirm.saveTaskTitle", { code: task.code }), tr("confirm.saveTaskMessage")))) return
     const result = await feed.control({
       action: "update_task",
       code: task.code,
@@ -477,13 +494,21 @@ export function WorkloopPage(props: {
       }
       setLastRefreshedAt(Date.now())
       if (error() !== undefined) {
-        toast("Workloop 刷新失败", error() ?? "unknown error", "error")
+        toast(tr("toast.refreshFailed"), error() ?? tr("toast.unknownError"), "error")
       } else {
         const suffix = tab() === "tasks" && selectedTask() !== undefined ? ` · ${selectedTask()!.code}` : ""
-        toast("Workloop 已刷新", `${formatTime(lastRefreshedAt())} · ${tasks().length} 个任务${suffix}`, "info")
+        toast(
+          tr("toast.refreshed"),
+          tr("toast.refreshedMessage", {
+            time: formatTime(lastRefreshedAt(), locale),
+            count: tasks().length,
+            suffix,
+          }),
+          "info",
+        )
       }
     } catch (cause) {
-      toast("Workloop 刷新失败", cause instanceof Error ? cause.message : String(cause), "error")
+      toast(tr("toast.refreshFailed"), cause instanceof Error ? cause.message : String(cause), "error")
     } finally {
       setRefreshing(false)
     }
@@ -493,8 +518,8 @@ export function WorkloopPage(props: {
     if (
       mode === "stopped" &&
       !(await confirm(
-        `Stop ${scope === "global" ? "GLOBAL" : "project"} workloop?`,
-        "Running workers in scope will be interrupted and requeued as pending.",
+        tr(scope === "global" ? "confirm.stopGlobal" : "confirm.stopProject"),
+        tr("confirm.stopMessage"),
       ))
     )
       return
@@ -504,58 +529,63 @@ export function WorkloopPage(props: {
 
   const pauseAutonomy = async () => {
     const result = await feed.control({ action: "pause_autonomy" })
-    toast("Autonomy", result.message, result.ok ? "success" : "error")
+    toast(tr("toast.autonomy"), result.message, result.ok ? "success" : "error")
   }
   const resumeAutonomy = async () => {
     const result = await feed.control({ action: "resume_autonomy" })
-    toast("Autonomy", result.message, result.ok ? "success" : "error")
+    toast(tr("toast.autonomy"), result.message, result.ok ? "success" : "error")
   }
   const resetAutonomy = async () => {
-    if (!(await confirm("Reset autonomy state?", "Clears suspension/SAFE/counters; config file is not changed."))) return
+    if (!(await confirm(tr("confirm.resetAutonomyTitle"), tr("confirm.resetAutonomyMessage")))) return
     const result = await feed.control({ action: "reset_autonomy" })
-    toast("Autonomy", result.message, result.ok ? "success" : "error")
+    toast(tr("toast.autonomy"), result.message, result.ok ? "success" : "error")
   }
   const decideSelectedApproval = async (decision: "approve" | "deny") => {
     const item = selectedApprovalItem()
     if (item?.kind !== "approval") return
-    const label = decision === "approve" ? "Approve" : "Deny"
-    if (!(await confirm(`${label} ${item.approval.kind}?`, item.approval.reason ?? item.approval.action ?? item.id))) return
+    if (
+      !(await confirm(
+        tr(decision === "approve" ? "confirm.approve" : "confirm.deny", { target: item.approval.kind }),
+        item.approval.reason ?? item.approval.action ?? item.id,
+      ))
+    )
+      return
     const result = await feed.decideApproval({ id: item.approval.id, decision })
-    toast("Approval", result.message, result.ok ? "success" : "error")
+    toast(tr("toast.approval"), result.message, result.ok ? "success" : "error")
   }
   const ackSelected = async () => {
     const item = selectedApprovalItem()
     if (item?.kind !== "notification") return
     const result = await feed.ack({ id: item.notification.id })
-    toast("Notification", result.message, result.ok ? "success" : "error")
+    toast(tr("toast.notification"), result.message, result.ok ? "success" : "error")
   }
   const ackAll = async () => {
-    if (!(await confirm("Acknowledge all notifications?", "Marks every unread notification as read."))) return
+    if (!(await confirm(tr("confirm.ackAllTitle"), tr("confirm.ackAllMessage")))) return
     const result = await feed.ack({ all: true })
-    toast("Notification", result.message, result.ok ? "success" : "error")
+    toast(tr("toast.notification"), result.message, result.ok ? "success" : "error")
   }
   const loadSelectedLog = async () => {
     const task = detail()
     const latest = task?.evidence.at(-1)
     if (latest === undefined) {
-      toast("Evidence", "No evidence/log recorded for this task yet.", "warning")
+      toast(tr("toast.evidence"), tr("toast.evidenceMissing"), "warning")
       return
     }
     setLogPath(latest.logPath)
-    setLogText(await readEvidenceTail(latest.logPath))
+    setLogText(await readEvidenceTail(latest.logPath, locale))
   }
   const loadOlderMessages = async () => {
     const row = selectedSession()
     if (row === undefined) return
     const messageApi = dataAccess().session?.message
     if (messageApi?.more?.(row.id) === false) {
-      toast("Session", "No older messages to load.", "info")
+      toast(tr("toast.session"), tr("toast.noOlder"), "info")
       return
     }
     try {
       await messageApi?.loadMore?.(row.id)
     } catch (cause) {
-      toast("Session", cause instanceof Error ? cause.message : String(cause), "error")
+      toast(tr("toast.session"), cause instanceof Error ? cause.message : String(cause), "error")
     }
   }
 
@@ -574,22 +604,39 @@ export function WorkloopPage(props: {
 
   props.context.keymap.layer(() => ({
     commands: [
-      { bind: "escape", title: "Back", group: "Workloop", run: props.onClose },
-      { bind: "r", title: "Refresh workloop", group: "Workloop", run: () => void refreshAll() },
-      { bind: "1", title: "Workloop tasks tab", group: "Workloop", run: () => setTab("tasks") },
-      { bind: "2", title: "Workloop live sessions tab", group: "Workloop", run: () => setTab("sessions") },
-      { bind: "3", title: "Workloop approvals tab", group: "Workloop", run: () => setTab("approvals") },
-      { bind: "4", title: "Workloop events tab", group: "Workloop", run: () => setTab("events") },
-      { bind: "5", title: "Workloop config tab", group: "Workloop", run: () => setTab("config") },
+      {
+        bind: "escape",
+        title: tr("keymap.back"),
+        group: "Workloop",
+        run: () => {
+          if (showHelp()) {
+            setShowHelp(false)
+            return
+          }
+          props.onClose()
+        },
+      },
+      {
+        bind: "?,shift+?,shift+/",
+        title: tr("keymap.help"),
+        group: "Workloop",
+        run: () => setShowHelp((value) => !value),
+      },
+      { bind: "r", title: tr("keymap.refresh"), group: "Workloop", run: () => void refreshAll() },
+      { bind: "1", title: tr("keymap.tabTasks"), group: "Workloop", run: () => setTab("tasks") },
+      { bind: "2", title: tr("keymap.tabSessions"), group: "Workloop", run: () => setTab("sessions") },
+      { bind: "3", title: tr("keymap.tabApprovals"), group: "Workloop", run: () => setTab("approvals") },
+      { bind: "4", title: tr("keymap.tabEvents"), group: "Workloop", run: () => setTab("events") },
+      { bind: "5", title: tr("keymap.tabConfig"), group: "Workloop", run: () => setTab("config") },
       {
         bind: "v",
-        title: "Toggle DAG/list view",
+        title: tr("keymap.toggleView"),
         group: "Workloop",
         run: () => setView((current) => (current === "dag" ? "list" : "dag")),
       },
       {
         bind: "j",
-        title: "Next workloop item",
+        title: tr("keymap.nextItem"),
         group: "Workloop",
         run: () => {
           if (tab() === "tasks") moveTask(1)
@@ -601,7 +648,7 @@ export function WorkloopPage(props: {
       },
       {
         bind: "k",
-        title: "Previous workloop item",
+        title: tr("keymap.prevItem"),
         group: "Workloop",
         run: () => {
           if (tab() === "tasks") moveTask(-1)
@@ -611,27 +658,27 @@ export function WorkloopPage(props: {
           else if (tab() === "config") moveConfig(-1)
         },
       },
-      { bind: "t", title: "Retry selected task", group: "Workloop", run: () => void retrySelected() },
-      { bind: "x", title: "Cancel selected task", group: "Workloop", run: () => void cancelSelected() },
-      { bind: "n", title: "New workloop task", group: "Workloop", run: () => void createTask() },
-      { bind: "e", title: "Edit/open selected item", group: "Workloop", run: () => void editSelected() },
-      { bind: "l", title: "Load selected evidence log", group: "Workloop", run: () => void loadSelectedLog() },
-      { bind: "m", title: "Toggle tool call details", group: "Workloop", run: () => setShowToolDetails((value) => !value) },
-      { bind: "g", title: "Load older session messages", group: "Workloop", run: () => void loadOlderMessages() },
-      { bind: "p", title: "Pause autonomy", group: "Workloop", run: () => void pauseAutonomy() },
-      { bind: "u", title: "Resume autonomy", group: "Workloop", run: () => void resumeAutonomy() },
-      { bind: "z", title: "Reset autonomy state", group: "Workloop", run: () => void resetAutonomy() },
-      { bind: "a", title: "Approve selected approval", group: "Workloop", run: () => void decideSelectedApproval("approve") },
-      { bind: "d", title: "Deny selected approval", group: "Workloop", run: () => void decideSelectedApproval("deny") },
-      { bind: "c", title: "Acknowledge selected notification", group: "Workloop", run: () => void ackSelected() },
-      { bind: "b", title: "Acknowledge all notifications", group: "Workloop", run: () => void ackAll() },
-      { bind: "h", title: "Pause project workloop", group: "Workloop", run: () => void setWorkloopMode("project", "paused") },
-      { bind: "s", title: "Stop project workloop", group: "Workloop", run: () => void setWorkloopMode("project", "stopped") },
-      { bind: "y", title: "Enable project workloop", group: "Workloop", run: () => void setWorkloopMode("project", "enabled") },
-      { bind: "shift+h", title: "Pause global workloop", group: "Workloop", run: () => void setWorkloopMode("global", "paused") },
-      { bind: "shift+s", title: "Stop global workloop", group: "Workloop", run: () => void setWorkloopMode("global", "stopped") },
-      { bind: "shift+y", title: "Enable global workloop", group: "Workloop", run: () => void setWorkloopMode("global", "enabled") },
-      { bind: "o", title: "Open workloop web console", group: "Workloop", run: () => void openWeb() },
+      { bind: "t", title: tr("keymap.retry"), group: "Workloop", run: () => void retrySelected() },
+      { bind: "x", title: tr("keymap.cancel"), group: "Workloop", run: () => void cancelSelected() },
+      { bind: "n", title: tr("keymap.newTask"), group: "Workloop", run: () => void createTask() },
+      { bind: "e", title: tr("keymap.edit"), group: "Workloop", run: () => void editSelected() },
+      { bind: "l", title: tr("keymap.loadEvidence"), group: "Workloop", run: () => void loadSelectedLog() },
+      { bind: "m", title: tr("keymap.toggleTools"), group: "Workloop", run: () => setShowToolDetails((value) => !value) },
+      { bind: "g", title: tr("keymap.loadOlder"), group: "Workloop", run: () => void loadOlderMessages() },
+      { bind: "p", title: tr("keymap.pauseAutonomy"), group: "Workloop", run: () => void pauseAutonomy() },
+      { bind: "u", title: tr("keymap.resumeAutonomy"), group: "Workloop", run: () => void resumeAutonomy() },
+      { bind: "z", title: tr("keymap.resetAutonomy"), group: "Workloop", run: () => void resetAutonomy() },
+      { bind: "a", title: tr("keymap.approve"), group: "Workloop", run: () => void decideSelectedApproval("approve") },
+      { bind: "d", title: tr("keymap.deny"), group: "Workloop", run: () => void decideSelectedApproval("deny") },
+      { bind: "c", title: tr("keymap.ack"), group: "Workloop", run: () => void ackSelected() },
+      { bind: "b", title: tr("keymap.ackAll"), group: "Workloop", run: () => void ackAll() },
+      { bind: "h", title: tr("keymap.pauseProject"), group: "Workloop", run: () => void setWorkloopMode("project", "paused") },
+      { bind: "s", title: tr("keymap.stopProject"), group: "Workloop", run: () => void setWorkloopMode("project", "stopped") },
+      { bind: "y", title: tr("keymap.enableProject"), group: "Workloop", run: () => void setWorkloopMode("project", "enabled") },
+      { bind: "shift+h", title: tr("keymap.pauseGlobal"), group: "Workloop", run: () => void setWorkloopMode("global", "paused") },
+      { bind: "shift+s", title: tr("keymap.stopGlobal"), group: "Workloop", run: () => void setWorkloopMode("global", "stopped") },
+      { bind: "shift+y", title: tr("keymap.enableGlobal"), group: "Workloop", run: () => void setWorkloopMode("global", "enabled") },
+      { bind: "o", title: tr("keymap.openWeb"), group: "Workloop", run: () => void openWeb() },
     ],
   }))
 
@@ -648,16 +695,16 @@ export function WorkloopPage(props: {
   const renderTaskList = () => (
     <box flexDirection="column" flexGrow={3} minWidth={0} minHeight={0}>
       <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={0}>
-        Tasks ({tasks().length}) · {view() === "dag" ? "DAG" : "list"}
+        {tr("tasks.heading", { count: tasks().length, view: tr(view() === "dag" ? "view.dag" : "view.list") })}
       </text>
       <Show when={snapshot() === undefined && error() === undefined}>
-        <text fg={theme().text.muted}>Loading workloop tasks…</text>
+        <text fg={theme().text.muted}>{tr("tasks.loading")}</text>
       </Show>
       <Show when={snapshot() !== undefined && tasks().length === 0}>
         <box flexDirection="column" gap={1} paddingTop={1}>
-          <text fg={theme().text.base}>{emptyStateMessage()}</text>
+          <text fg={theme().text.base}>{emptyStateMessage(locale)}</text>
           <text fg={theme().text.muted} wrapMode="word">
-            {EMPTY_STATE_HINT}
+            {emptyStateHint(locale)}
           </text>
         </box>
       </Show>
@@ -682,7 +729,7 @@ export function WorkloopPage(props: {
                       </text>
                       <Show when={task.status === "running" || task.status === "blocked" || task.status === "pending"}>
                         <text fg={theme().text.muted} wrapMode="none">
-                          {formatTaskMeta(task, now())}
+                          {formatTaskMeta(task, now(), locale)}
                         </text>
                       </Show>
                     </box>
@@ -695,13 +742,17 @@ export function WorkloopPage(props: {
           <scrollbox flexGrow={1} contentOptions={{ minHeight: 0 }}>
             <box flexDirection="column">
               <text fg={theme().text.muted} wrapMode="word">
-                DAG by dependency layer · ● executing · ✗ blocked · ○ not started · ✓ done
+                {tr("dag.legend")}
               </text>
               <For each={dag().layers}>
                 {(layer) => (
                   <box flexDirection="column" paddingTop={1}>
                     <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-                      {`L${layer.level} ${layer.level === 0 ? "· roots" : "· depends on earlier"} (${layer.nodes.length})`}
+                      {tr("dag.layer", {
+                        level: layer.level,
+                        label: tr(layer.level === 0 ? "dag.layerRoots" : "dag.layerDepends"),
+                        count: layer.nodes.length,
+                      })}
                     </text>
                     <For each={layer.nodes}>
                       {(node) => {
@@ -724,9 +775,11 @@ export function WorkloopPage(props: {
                               {`${last() ? "└─" : "├─"} ${selected() ? "▶" : statusMarker(task.status)} ${task.code} ${task.title}`}
                             </text>
                             <text fg={theme().text.muted} wrapMode="word">
-                              {`${last() ? "   " : "│  "}${dagNodeStatus(node, now())}${
-                                node.parents.length > 0 ? ` · needs ${node.parents.join(", ")}` : ""
-                              }${node.cycle ? " · CYCLE" : ""}`}
+                              {`${last() ? "   " : "│  "}${dagNodeStatus(node, now(), locale)}${
+                                node.parents.length > 0
+                                  ? ` · ${tr("dag.needs", { parents: node.parents.join(", ") })}`
+                                  : ""
+                              }${node.cycle ? ` · ${tr("dag.cycle")}` : ""}`}
                             </text>
                           </box>
                         )
@@ -737,7 +790,7 @@ export function WorkloopPage(props: {
               </For>
               <Show when={dag().cycles.length > 0}>
                 <text fg={theme().text.feedback.error.base} wrapMode="word">
-                  {`Cycle detected among: ${dag().cycles.join(", ")}`}
+                  {tr("dag.cycles", { codes: dag().cycles.join(", ") })}
                 </text>
               </Show>
             </box>
@@ -760,11 +813,11 @@ export function WorkloopPage(props: {
         borderColor={theme().text.muted}
       >
         <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-          Task detail
+          {tr("detail.title")}
         </text>
         <Show when={current() === undefined}>
           <text fg={theme().text.muted} wrapMode="word">
-            Select a task with j/k to inspect brief, evidence and logs.
+            {tr("detail.selectHint")}
           </text>
         </Show>
         <Show when={current()}>
@@ -775,47 +828,73 @@ export function WorkloopPage(props: {
                   {`${task().code} · ${task().title}`}
                 </text>
                 <text fg={statusColor(theme(), task().status)} wrapMode="word">
-                  {`status ${task().status} · priority ${task().priority} · attempts ${task().attempts}/${task().maxAttempts}`}
+                  {tr("detail.summary", {
+                    status: tr("detail.status"),
+                    value: statusLabel(task().status, locale),
+                    priority: task().priority,
+                    attempts: task().attempts,
+                    maxAttempts: task().maxAttempts,
+                  })}
                 </text>
                 <text fg={theme().text.muted} wrapMode="word">
-                  {`model ${task().model ?? "inherit"} · agent ${task().agent ?? "default"} · session ${task().sessionID ?? "—"}`}
+                  {tr("detail.routing", {
+                    model: task().model ?? tr("detail.inherit"),
+                    agent: task().agent ?? tr("detail.default"),
+                    session: task().sessionID ?? "—",
+                  })}
                 </text>
                 <text fg={theme().text.muted} wrapMode="word">
-                  {`elapsed ${formatElapsed(task().elapsedMs)} · origin ${task().origin ?? "—"}${
-                    task().dependsOn.length > 0 ? ` · depends on ${task().dependsOn.join(", ")}` : ""
-                  }`}
+                  {tr("detail.elapsedOrigin", {
+                    elapsed: formatElapsed(task().elapsedMs),
+                    origin: task().origin ?? "—",
+                    depends:
+                      task().dependsOn.length > 0
+                        ? tr("detail.dependsOn", { codes: task().dependsOn.join(", ") })
+                        : "",
+                  })}
                 </text>
                 <Show when={task().blockedReason !== undefined}>
                   <text fg={theme().text.feedback.error.base} wrapMode="word">
-                    {`blocked${task().blockedKind === undefined ? "" : ` (${task().blockedKind})`}: ${task().blockedReason}${
-                      task().blockedRetryAt === undefined ? "" : ` · retry ${formatRelative(task().blockedRetryAt, now())}`
-                    }`}
+                    {tr("detail.blocked", {
+                      kind: task().blockedKind === undefined ? "" : ` (${task().blockedKind})`,
+                      reason: task().blockedReason,
+                      retry:
+                        task().blockedRetryAt === undefined
+                          ? ""
+                          : tr("detail.blockedRetry", {
+                              relative: formatRelative(task().blockedRetryAt, now(), locale),
+                            }),
+                    })}
                   </text>
                 </Show>
                 <Show when={task().workerPhase !== undefined || task().lastProgressAt !== undefined}>
                   <text fg={theme().text.muted} wrapMode="word">
-                    {`worker ${task().workerPhase ?? "—"} · progress ${formatRelative(task().lastProgressAt, now())} · heartbeat ${formatRelative(task().heartbeatAt, now())}`}
+                    {tr("detail.workerLine", {
+                      phase: task().workerPhase ?? "—",
+                      progress: formatRelative(task().lastProgressAt, now(), locale),
+                      heartbeat: formatRelative(task().heartbeatAt, now(), locale),
+                    })}
                   </text>
                 </Show>
                 <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-                  Brief
+                  {tr("detail.brief")}
                 </text>
                 <text fg={theme().text.base} wrapMode="word">
                   {task().brief}
                 </text>
                 <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-                  {`Evidence (${task().evidence.length})`}
+                  {tr("detail.evidence", { count: task().evidence.length })}
                 </text>
                 <Show when={task().evidence.length === 0}>
                   <text fg={theme().text.muted} wrapMode="word">
-                    No pipeline evidence yet.
+                    {tr("detail.noEvidence")}
                   </text>
                 </Show>
                 <For each={task().evidence}>
                   {(item) => (
                     <box flexDirection="column">
                       <text fg={item.verdict === "pass" ? theme().text.feedback.success.base : theme().text.feedback.error.base} wrapMode="word">
-                        {evidenceLabel(item)}
+                        {evidenceLabel(item, locale)}
                       </text>
                       <text fg={theme().text.muted} wrapMode="word">
                         {item.logPath}
@@ -825,14 +904,14 @@ export function WorkloopPage(props: {
                 </For>
                 <Show when={logText() !== undefined}>
                   <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-                    {`Log tail · ${logPath() ?? ""}`}
+                    {tr("detail.logTail", { path: logPath() ?? "" })}
                   </text>
                   <text fg={theme().text.muted} wrapMode="word">
                     {logText()}
                   </text>
                 </Show>
                 <text fg={theme().text.faint} wrapMode="word">
-                  {`l load latest log · e edit (pending/blocked) · t retry · x cancel`}
+                  {tr("detail.keyHint")}
                 </text>
               </box>
             </scrollbox>
@@ -845,10 +924,10 @@ export function WorkloopPage(props: {
   const renderTimelineMessage = (message: TimelineMessage) => (
     <box flexDirection="column" paddingBottom={1}>
       <text fg={theme().text.muted} wrapMode="word">
-        {`[${message.role}] ${message.type}${message.at === undefined ? "" : ` · ${formatTime(message.at)}`}${
+        {`[${message.role}] ${message.type}${message.at === undefined ? "" : ` · ${formatTime(message.at, locale)}`}${
           message.agent === undefined ? "" : ` · ${message.agent}`
         }${message.model === undefined ? "" : ` · ${message.model}`}${message.status === undefined ? "" : ` · ${message.status}`}${
-          message.truncated ? " · truncated" : ""
+          message.truncated ? tr("timeline.truncated") : ""
         }`}
       </text>
       <Show when={message.text !== undefined}>
@@ -858,12 +937,12 @@ export function WorkloopPage(props: {
       </Show>
       <Show when={message.reasoning !== undefined}>
         <text fg={theme().text.muted} wrapMode="word">
-          {`reasoning: ${message.reasoning}`}
+          {tr("timeline.reasoning", { text: message.reasoning })}
         </text>
       </Show>
       <Show when={message.error !== undefined}>
         <text fg={theme().text.feedback.error.base} wrapMode="word">
-          {`error: ${message.error}`}
+          {tr("timeline.error", { text: message.error })}
         </text>
       </Show>
       <For each={message.tools ?? []}>
@@ -873,22 +952,22 @@ export function WorkloopPage(props: {
               fg={tool.status === "error" ? theme().text.feedback.error.base : theme().text.feedback.info.base}
               wrapMode="word"
             >
-              {`  ${showToolDetails() ? "▾" : "▸"} ${tool.summary}${tool.truncated ? " · truncated" : ""}`}
+              {`  ${showToolDetails() ? "▾" : "▸"} ${tool.summary}${tool.truncated ? tr("timeline.truncated") : ""}`}
             </text>
             <Show when={showToolDetails()}>
               <Show when={tool.input !== undefined}>
                 <text fg={theme().text.muted} wrapMode="word">
-                  {`    input: ${tool.input}`}
+                  {tr("timeline.input", { text: tool.input })}
                 </text>
               </Show>
               <Show when={tool.output !== undefined}>
                 <text fg={theme().text.muted} wrapMode="word">
-                  {`    output: ${tool.output}`}
+                  {tr("timeline.output", { text: tool.output })}
                 </text>
               </Show>
               <Show when={tool.error !== undefined}>
                 <text fg={theme().text.feedback.error.base} wrapMode="word">
-                  {`    error: ${tool.error}`}
+                  {tr("timeline.errorDetail", { text: tool.error })}
                 </text>
               </Show>
             </Show>
@@ -902,7 +981,7 @@ export function WorkloopPage(props: {
     <box flexDirection="row" flexGrow={1} minHeight={0} gap={2}>
       <box flexDirection="column" flexGrow={1} minWidth={0} minHeight={0}>
         <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-          {`Sessions (${sessions().length}) · j/k switch · m tools`}
+          {tr("sessions.heading", { count: sessions().length })}
         </text>
         <Show when={sessionError()}>
           {(message) => (
@@ -913,7 +992,7 @@ export function WorkloopPage(props: {
         </Show>
         <Show when={sessions().length === 0}>
           <text fg={theme().text.muted} wrapMode="word">
-            No sessions available yet (main server offline or no workloop/root sessions).
+            {tr("sessions.empty")}
           </text>
         </Show>
         <scrollbox flexGrow={1} contentOptions={{ minHeight: 0 }}>
@@ -945,27 +1024,27 @@ export function WorkloopPage(props: {
         borderColor={theme().text.muted}
       >
         <Show when={selectedSession() === undefined}>
-          <text fg={theme().text.muted}>Select a session with j/k.</text>
+          <text fg={theme().text.muted}>{tr("sessions.select")}</text>
         </Show>
         <Show when={selectedSession()}>
           {(row) => (
             <box flexDirection="column" flexGrow={1} minHeight={0}>
               <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="word">
-                {`${row().title || row().id} · ${sessionActive() ? "running" : "idle"}`}
+                {`${row().title || row().id} · ${tr(sessionActive() ? "sessions.running" : "sessions.idle")}`}
               </text>
               <text fg={theme().text.muted} wrapMode="word">
-                {`${row().id}${row().model === undefined ? "" : ` · ${row().model}`} · messages ${timeline().length}`}
+                {`${row().id}${row().model === undefined ? "" : ` · ${row().model}`} · ${tr("sessions.messages", { count: timeline().length })}`}
               </text>
               <scrollbox flexGrow={1} contentOptions={{ minHeight: 0 }}>
                 <box flexDirection="column">
                   <For each={timeline()}>{(message) => renderTimelineMessage(message)}</For>
                   <Show when={timeline().length === 0}>
-                    <text fg={theme().text.muted}>No messages loaded yet.</text>
+                    <text fg={theme().text.muted}>{tr("sessions.noMessages")}</text>
                   </Show>
                 </box>
               </scrollbox>
               <text fg={theme().text.faint} wrapMode="none">
-                m toggle tool details · g load older messages
+                {tr("sessions.keyHint")}
               </text>
             </box>
           )}
@@ -978,10 +1057,10 @@ export function WorkloopPage(props: {
     <scrollbox flexGrow={1} contentOptions={{ minHeight: 0 }}>
       <box flexDirection="column" gap={1}>
         <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-          {`Approvals & notifications (${approvalItems().length}) · j/k select · a approve · d deny · c ack · b ack all`}
+          {tr("approvals.heading", { count: approvalItems().length })}
         </text>
         <Show when={approvalItems().length === 0}>
-          <text fg={theme().text.muted}>No pending approvals or notifications.</text>
+          <text fg={theme().text.muted}>{tr("approvals.empty")}</text>
         </Show>
         <For each={approvalItems()}>
           {(item) => {
@@ -993,10 +1072,10 @@ export function WorkloopPage(props: {
                     fg={selected() ? theme().text.feedback.info.base : theme().text.feedback.warning.base}
                     wrapMode="word"
                   >
-                    {`${selected() ? "▶" : "○"} [approval] ${item.approval.kind} · ${item.approval.id} · expires ${formatRelative(item.approval.expiresAt, now())}`}
+                    {`${selected() ? "▶" : "○"} [${tr("approvals.tag")}] ${item.approval.kind} · ${item.approval.id} · ${tr("approvals.expires", { relative: formatRelative(item.approval.expiresAt, now(), locale) })}`}
                   </text>
                   <text fg={theme().text.muted} wrapMode="word">
-                    {`${item.approval.reason ?? item.approval.action ?? ""}${item.approval.taskCode === undefined ? "" : ` · task ${item.approval.taskCode}`}`}
+                    {`${item.approval.reason ?? item.approval.action ?? ""}${item.approval.taskCode === undefined ? "" : tr("approvals.task", { code: item.approval.taskCode })}`}
                   </text>
                 </box>
               )
@@ -1008,10 +1087,10 @@ export function WorkloopPage(props: {
                   fg={selected() ? theme().text.feedback.info.base : notification.readAt === undefined ? theme().text.feedback.warning.base : theme().text.muted}
                   wrapMode="word"
                 >
-                  {`${selected() ? "▶" : notification.readAt === undefined ? "●" : "○"} [${notification.level}] ${notification.title}${notification.readAt === undefined ? " · unread" : ""}`}
+                  {`${selected() ? "▶" : notification.readAt === undefined ? "●" : "○"} [${notification.level}] ${notification.title}${notification.readAt === undefined ? tr("approvals.unread") : ""}`}
                 </text>
                 <text fg={theme().text.muted} wrapMode="word">
-                  {`${notification.body} · ${formatRelative(notification.createdAt, now())}`}
+                  {`${notification.body} · ${formatRelative(notification.createdAt, now(), locale)}`}
                 </text>
               </box>
             )
@@ -1027,55 +1106,60 @@ export function WorkloopPage(props: {
       const list = obs()?.metrics ?? []
       const latest = new Map<string, number>()
       for (const metric of list) latest.set(metric.name, metric.value)
-      return [...latest.entries()].map(([name, value]) => `${name}=${value}`).join(" · ") || "no metric samples"
+      return [...latest.entries()].map(([name, value]) => `${name}=${value}`).join(" · ") || tr("events.noMetrics")
     })
     return (
       <box flexDirection="row" flexGrow={1} minHeight={0} gap={2}>
         <box flexDirection="column" flexGrow={1} minWidth={0} minHeight={0}>
           <box flexDirection="column" flexShrink={0}>
             <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-              Autonomy & events
+              {tr("events.heading")}
             </text>
             <Show when={autonomy()}>
               {(value) => (
                 <text fg={theme().text.muted} wrapMode="word">
-                  {`${autonomyInfo().label} · ${heartbeatLabel(value(), now())} · noCandidateTicks ${value().state.noCandidateTicks} · lastAuto ${value().state.lastAutoCode ?? "—"} · ${metricsSummary()}`}
+                  {`${autonomyInfo().label} · ${heartbeatLabel(value(), now(), locale)} · noCandidateTicks ${value().state.noCandidateTicks} · lastAuto ${value().state.lastAutoCode ?? "—"} · ${metricsSummary()}`}
                 </text>
               )}
             </Show>
             <Show when={control()}>
               {(ctrl) => (
                 <text fg={ctrl().effective === "stopped" ? theme().text.feedback.error.base : ctrl().effective === "paused" ? theme().text.feedback.warning.base : theme().text.muted} wrapMode="word">
-                  {`control: effective=${ctrl().effective} · global=${ctrl().global.mode} · project=${ctrl().project.mode} · ${ctrl().reason}`}
+                  {tr("events.control", {
+                    effective: ctrl().effective,
+                    global: ctrl().global.mode,
+                    project: ctrl().project.mode,
+                    reason: ctrl().reason,
+                  })}
                 </text>
               )}
             </Show>
             <text fg={theme().text.faint} wrapMode="word">
-              h pause / s stop / y enable (project) · shift+h/s/y (global) · p/u/z autonomy
+              {tr("events.keyHint")}
             </text>
           </box>
           <scrollbox flexGrow={1} contentOptions={{ minHeight: 0 }}>
             <box flexDirection="column" gap={1}>
               <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-                {`Events (${obs()?.events.length ?? 0})`}
+                {tr("events.events", { count: obs()?.events.length ?? 0 })}
               </text>
               <Show when={obs() === undefined}>
-                <text fg={theme().text.muted}>Loading observability…</text>
+                <text fg={theme().text.muted}>{tr("events.loading")}</text>
               </Show>
               <For each={obs()?.events ?? []}>
                 {(event) => (
                   <text fg={event.level === "error" ? theme().text.feedback.error.base : event.level === "warning" ? theme().text.feedback.warning.base : theme().text.muted} wrapMode="word">
-                    {`${formatTime(event.at)} [${event.kind}]${event.taskCode === undefined ? "" : ` ${event.taskCode}`} ${event.message}`}
+                    {`${formatTime(event.at, locale)} [${event.kind}]${event.taskCode === undefined ? "" : ` ${event.taskCode}`} ${event.message}`}
                   </text>
                 )}
               </For>
               <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-                {`Audits (${obs()?.audits.length ?? 0})`}
+                {tr("events.audits", { count: obs()?.audits.length ?? 0 })}
               </text>
               <For each={obs()?.audits ?? []}>
                 {(audit) => (
                   <text fg={theme().text.muted} wrapMode="word">
-                    {`${formatTime(audit.at)} ${audit.actor} ${audit.action} ${audit.result}${audit.target === undefined ? "" : ` · ${audit.target}`}`}
+                    {`${formatTime(audit.at, locale)} ${audit.actor} ${audit.action} ${audit.result}${audit.target === undefined ? "" : ` · ${audit.target}`}`}
                   </text>
                 )}
               </For>
@@ -1092,7 +1176,7 @@ export function WorkloopPage(props: {
           borderColor={theme().text.muted}
         >
           <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-            {`Evaluations (${evaluations().length}) · j/k select · e view`}
+            {tr("events.evaluations", { count: evaluations().length })}
           </text>
           <For each={evaluations()}>
             {(report) => (
@@ -1100,20 +1184,20 @@ export function WorkloopPage(props: {
                 fg={selectedEvaluation()?.name === report.name ? theme().text.feedback.info.base : theme().text.base}
                 wrapMode="word"
               >
-                {`${selectedEvaluation()?.name === report.name ? "▶" : "○"} ${report.name} · ${formatRelative(report.generatedAt, now())}`}
+                {`${selectedEvaluation()?.name === report.name ? "▶" : "○"} ${report.name} · ${formatRelative(report.generatedAt, now(), locale)}`}
               </text>
             )}
           </For>
           <Show when={evaluations().length === 0}>
             <text fg={theme().text.muted} wrapMode="word">
-              No evaluation reports yet.
+              {tr("events.noEvaluations")}
             </text>
           </Show>
           <Show when={evaluation()}>
             {(report) => (
               <scrollbox flexGrow={1} contentOptions={{ minHeight: 0 }}>
                 <text fg={theme().text.base} wrapMode="word">
-                  {`${report().name ?? ""}${report().ok ? "" : ` · ${report().message ?? "unavailable"}`}`}
+                  {`${report().name ?? ""}${report().ok ? "" : ` · ${report().message ?? tr("events.unavailable")}`}`}
                 </text>
                 <text fg={theme().text.muted} wrapMode="word">
                   {report().markdown ?? JSON.stringify(report().json ?? null, null, 2)}
@@ -1130,10 +1214,10 @@ export function WorkloopPage(props: {
     <box flexDirection="row" flexGrow={1} minHeight={0} gap={2}>
       <box flexDirection="column" flexGrow={1} minWidth={0} minHeight={0}>
         <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-          {`Configuration (${configViews().length}) · j/k select · e edit/save`}
+          {tr("config.heading", { count: configViews().length })}
         </text>
         <Show when={config() === undefined}>
-          <text fg={theme().text.muted}>Loading configuration…</text>
+          <text fg={theme().text.muted}>{tr("config.loading")}</text>
         </Show>
         <For each={configViews()}>
           {(item) => {
@@ -1145,16 +1229,16 @@ export function WorkloopPage(props: {
                   attributes={TextAttributes.BOLD}
                   wrapMode="word"
                 >
-                  {`${selected() ? "▶" : "○"} ${item.key}.toml · ${item.view.valid ? "valid" : "invalid"}${
-                    item.view.legacySource ? " · legacy .ai read-only" : ""
+                  {`${selected() ? "▶" : "○"} ${item.key}.toml · ${tr(item.view.valid ? "config.valid" : "config.invalid")}${
+                    item.view.legacySource ? tr("config.legacy") : ""
                   }`}
                 </text>
                 <text fg={theme().text.muted} wrapMode="word">
-                  {`source ${item.view.sourcePath} · target ${item.view.targetPath}`}
+                  {tr("config.paths", { source: item.view.sourcePath, target: item.view.targetPath })}
                 </text>
                 <Show when={!item.view.valid}>
                   <text fg={theme().text.feedback.error.base} wrapMode="word">
-                    {item.view.validationError ?? "validation failed"}
+                    {item.view.validationError ?? tr("config.validationFailed")}
                   </text>
                 </Show>
               </box>
@@ -1169,7 +1253,7 @@ export function WorkloopPage(props: {
                   {`${item().key}.toml`}
                 </text>
                 <text fg={theme().text.muted} wrapMode="word">
-                  {item().view.content || "(file does not exist yet)"}
+                  {item().view.content || tr("config.missingFile")}
                 </text>
               </box>
             )}
@@ -1200,28 +1284,41 @@ export function WorkloopPage(props: {
             </text>
           </Show>
           <text fg={theme().text.muted} wrapMode="none">
-            {`tick ${refreshing() || loading() ? "refreshing…" : "ready"} · ${directory()}`}
+            {`${tr("header.tick", { state: tr(refreshing() || loading() ? "header.refreshing" : "header.ready") })} · ${directory()}`}
           </text>
         </box>
         <text fg={theme().text.muted} wrapMode="none">
           {refreshing()
-            ? "refreshing…"
-            : `${control()?.effective === "stopped" ? "■" : control()?.effective === "paused" ? "⏸" : "▶"} workloop:${control()?.effective ?? "enabled"} · updated ${formatTime(lastRefreshedAt())} · o web · esc back`}
+            ? tr("header.refreshing")
+            : tr("header.status", {
+                marker: control()?.effective === "stopped" ? "■" : control()?.effective === "paused" ? "⏸" : "▶",
+                effective: control()?.effective ?? "enabled",
+                time: formatTime(lastRefreshedAt(), locale),
+              })}
         </text>
       </box>
 
       <Show when={autonomy()}>
         {(value) => (
           <text fg={theme().text.muted} wrapMode="none" flexShrink={0}>
-            {`${autonomyInfo().label} · ${heartbeatLabel(value(), now())}${
-              value().configError === undefined ? "" : ` · config error: ${value().configError}`
-            }${value().state.suspendedReason === undefined ? "" : ` · suspended: ${value().state.suspendedReason}`}`}
+            {tr("header.autonomy", {
+              label: autonomyInfo().label,
+              heartbeat: heartbeatLabel(value(), now(), locale),
+              configError:
+                value().configError === undefined
+                  ? ""
+                  : tr("header.configError", { error: value().configError }),
+              suspended:
+                value().state.suspendedReason === undefined
+                  ? ""
+                  : tr("header.suspended", { reason: value().state.suspendedReason }),
+            })}
           </text>
         )}
       </Show>
 
       <box flexDirection="row" gap={2} flexShrink={0} paddingTop={1}>
-        <For each={statsEntries(snapshot()?.stats ?? emptyStats())}>
+        <For each={statsEntries(snapshot()?.stats ?? emptyStats(), locale)}>
           {(entry) => (
             <text fg={statusColor(theme(), entry.status)} wrapMode="none">
               <span style={{ fg: theme().text.muted }}>{entry.label} </span>
@@ -1230,45 +1327,76 @@ export function WorkloopPage(props: {
           )}
         </For>
         <Show when={unread().length > 0}>
-          <text fg={theme().text.feedback.warning.base} wrapMode="none">{`unread ${unread().length}`}</text>
+          <text fg={theme().text.feedback.warning.base} wrapMode="none">{tr("header.unread", { count: unread().length })}</text>
         </Show>
         <Show when={approvals().length > 0}>
-          <text fg={theme().text.feedback.warning.base} wrapMode="none">{`approvals ${approvals().length}`}</text>
+          <text fg={theme().text.feedback.warning.base} wrapMode="none">{tr("header.approvals", { count: approvals().length })}</text>
         </Show>
       </box>
 
       <box flexDirection="row" gap={2} flexShrink={0} paddingTop={1}>
-        <box onMouseUp={() => setTab("tasks")}>{tabLabel("tasks", `[1] Tasks`)}</box>
-        <box onMouseUp={() => setTab("sessions")}>{tabLabel("sessions", `[2] Live`)}</box>
-        <box onMouseUp={() => setTab("approvals")}>{tabLabel("approvals", `[3] Approvals`)}</box>
-        <box onMouseUp={() => setTab("events")}>{tabLabel("events", `[4] Events`)}</box>
-        <box onMouseUp={() => setTab("config")}>{tabLabel("config", `[5] Config`)}</box>
+        <box onMouseUp={() => setTab("tasks")}>{tabLabel("tasks", tr("header.tabTasks"))}</box>
+        <box onMouseUp={() => setTab("sessions")}>{tabLabel("sessions", tr("header.tabSessions"))}</box>
+        <box onMouseUp={() => setTab("approvals")}>{tabLabel("approvals", tr("header.tabApprovals"))}</box>
+        <box onMouseUp={() => setTab("events")}>{tabLabel("events", tr("header.tabEvents"))}</box>
+        <box onMouseUp={() => setTab("config")}>{tabLabel("config", tr("header.tabConfig"))}</box>
       </box>
 
       <Show when={error()}>
         {(message) => (
           <text fg={theme().text.feedback.error.base} flexShrink={0} wrapMode="word">
-            Could not load workloop: {message()}
+            {tr("header.loadError", { message: message() })}
           </text>
         )}
       </Show>
 
-      <box flexDirection="column" flexGrow={1} paddingTop={1} minHeight={0}>
-        <Show when={tab() === "tasks"}>
-          <box flexDirection="row" flexGrow={1} minHeight={0} gap={2}>
-            {renderTaskList()}
-            {renderTaskDetail()}
-          </box>
-        </Show>
-        <Show when={tab() === "sessions"}>{renderSessionsTab()}</Show>
-        <Show when={tab() === "approvals"}>{renderApprovalsTab()}</Show>
-        <Show when={tab() === "events"}>{renderEventsTab()}</Show>
-        <Show when={tab() === "config"}>{renderConfigTab()}</Show>
-      </box>
+      <Show when={showHelp()}>
+        <box flexDirection="column" flexGrow={1} paddingTop={1} minHeight={0}>
+          <text fg={theme().text.base} attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={0}>
+            {workloopGuideTitle(locale)}
+          </text>
+          <scrollbox flexGrow={1} minHeight={0} paddingTop={1}>
+            <For each={workloopGuide(locale)}>
+              {(section) => (
+                <box flexDirection="column" marginBottom={1}>
+                  <text fg={theme().text.feedback.info.base} attributes={TextAttributes.BOLD} wrapMode="word">
+                    {section.title}
+                  </text>
+                  <For each={section.lines}>
+                    {(line) => (
+                      <text fg={theme().text.base} wrapMode="word">
+                        {`  · ${line}`}
+                      </text>
+                    )}
+                  </For>
+                </box>
+              )}
+            </For>
+            <text fg={theme().text.muted} wrapMode="none">
+              {workloopGuideCloseHint(locale)}
+            </text>
+          </scrollbox>
+        </box>
+      </Show>
+
+      <Show when={!showHelp()}>
+        <box flexDirection="column" flexGrow={1} paddingTop={1} minHeight={0}>
+          <Show when={tab() === "tasks"}>
+            <box flexDirection="row" flexGrow={1} minHeight={0} gap={2}>
+              {renderTaskList()}
+              {renderTaskDetail()}
+            </box>
+          </Show>
+          <Show when={tab() === "sessions"}>{renderSessionsTab()}</Show>
+          <Show when={tab() === "approvals"}>{renderApprovalsTab()}</Show>
+          <Show when={tab() === "events"}>{renderEventsTab()}</Show>
+          <Show when={tab() === "config"}>{renderConfigTab()}</Show>
+        </box>
+      </Show>
 
       <box flexShrink={0} paddingTop={1}>
         <text fg={theme().text.muted} wrapMode="none">
-          {`1 tasks · 2 live · 3 approvals · 4 events · 5 config · r refresh · h/s/y project switch · shift+h/s/y global · o web · esc back`}
+          {tr("header.keyHint")}
         </text>
       </box>
     </box>
@@ -1276,12 +1404,15 @@ export function WorkloopPage(props: {
 }
 
 /** 侧边栏 Workloop 摘要：保留活动计数/当前运行/阻塞与未读/审批数量。 */
-export function WorkloopSidebar(props: { context: Plugin.Context; feed: WorkloopFeed }) {
+export function WorkloopSidebar(props: { context: Plugin.Context; feed: WorkloopFeed; locale?: Locale }) {
+  const locale = currentWorkloopLocale(props.locale)
+  const tr = (key: WorkloopTuiKey, params?: Parameters<typeof workloopTuiText>[2]) =>
+    workloopTuiText(locale, key, params)
   const theme = () => props.context.theme
   const snapshot = props.feed.snapshot
   const [now, setNow] = createSignal(Date.now())
   const autonomy = createMemo(() => snapshot()?.autonomy)
-  const info = createMemo(() => autonomySummary(autonomy()))
+  const info = createMemo(() => autonomySummary(autonomy(), locale))
   const tasks = createMemo(() => sortTasks(snapshot()?.tasks ?? []))
   const running = createMemo(() => tasks().filter((task) => task.status === "running"))
   const blocked = createMemo(() => tasks().filter((task) => task.status === "blocked"))
@@ -1312,36 +1443,41 @@ export function WorkloopSidebar(props: { context: Plugin.Context; feed: Workloop
         <Show when={autonomy()}>
           {(value) => (
             <text fg={theme().text.muted} wrapMode="none">
-              {heartbeatLabel(value(), now())}
+              {heartbeatLabel(value(), now(), locale)}
             </text>
           )}
         </Show>
         <For each={running().slice(0, 1)}>
           {(task) => (
             <text fg={theme().text.feedback.warning.base} wrapMode="word">
-              {`● ${task.code} ${task.title} · ${formatTaskMeta(task, now())}`}
+              {`● ${task.code} ${task.title} · ${formatTaskMeta(task, now(), locale)}`}
             </text>
           )}
         </For>
         <For each={blocked().slice(0, 2)}>
           {(task) => (
             <text fg={theme().text.feedback.error.base} wrapMode="word">
-              {`✗ ${task.code} ${task.blockedKind ? `[${task.blockedKind}] ` : ""}${task.blockedReason ?? "blocked"}${
-                task.blockedRetryAt !== undefined ? ` · retry ${formatRelative(task.blockedRetryAt, now())}` : ""
+              {`✗ ${task.code} ${task.blockedKind ? `[${task.blockedKind}] ` : ""}${task.blockedReason ?? tr("sidebar.blocked")}${
+                task.blockedRetryAt !== undefined
+                  ? tr("sidebar.retry", { relative: formatRelative(task.blockedRetryAt, now(), locale) })
+                  : ""
               }`}
             </text>
           )}
         </For>
         <text fg={theme().text.muted} wrapMode="word">
-          {`running ${running().length} · blocked ${blocked().length} · pending ${snapshot()?.stats.pending ?? 0} · done ${
-            snapshot()?.stats.done ?? 0
-          }`}
+          {tr("sidebar.summary", {
+            running: running().length,
+            blocked: blocked().length,
+            pending: snapshot()?.stats.pending ?? 0,
+            done: snapshot()?.stats.done ?? 0,
+          })}
         </text>
         <Show when={unread().length > 0 || approvals().length > 0}>
           <text fg={theme().text.feedback.warning.base} wrapMode="word">
             {[
-              unread().length > 0 ? `${unread().length} unread` : undefined,
-              approvals().length > 0 ? `${approvals().length} approvals` : undefined,
+              unread().length > 0 ? tr("sidebar.unread", { count: unread().length }) : undefined,
+              approvals().length > 0 ? tr("sidebar.approvals", { count: approvals().length }) : undefined,
             ]
               .filter(Boolean)
               .join(" · ")}
@@ -1356,11 +1492,14 @@ export function WorkloopSidebar(props: { context: Plugin.Context; feed: Workloop
 }
 
 /** Prompt 底部状态栏轻量指示：有活动才出现，点击打开 `/workloop`。 */
-export function WorkloopFooterStatus(props: { context: Plugin.Context; feed: WorkloopFeed }) {
+export function WorkloopFooterStatus(props: { context: Plugin.Context; feed: WorkloopFeed; locale?: Locale }) {
+  const locale = currentWorkloopLocale(props.locale)
+  const tr = (key: WorkloopTuiKey, params?: Parameters<typeof workloopTuiText>[2]) =>
+    workloopTuiText(locale, key, params)
   const theme = () => props.context.theme
   const snapshot = props.feed.snapshot
   const autonomy = createMemo(() => snapshot()?.autonomy)
-  const info = createMemo(() => autonomySummary(autonomy()))
+  const info = createMemo(() => autonomySummary(autonomy(), locale))
   const tasks = createMemo(() => snapshot()?.tasks ?? [])
   const running = createMemo(() => tasks().filter((task) => task.status === "running"))
   const blocked = createMemo(() => tasks().filter((task) => task.status === "blocked"))
@@ -1376,17 +1515,17 @@ export function WorkloopFooterStatus(props: { context: Plugin.Context; feed: Wor
 
   const summary = createMemo(() => {
     const parts: string[] = []
-    if (autonomy()?.status === "config_error") parts.push("config error")
+    if (autonomy()?.status === "config_error") parts.push(tr("footer.configError"))
     else if (info().tone === "warning" || info().tone === "error") parts.push(info().label)
     if (running().length > 0) {
       const task = running()[0]!
-      parts.push(`${task.code} ${formatTaskMeta(task)}`)
+      parts.push(`${task.code} ${formatTaskMeta(task, Date.now(), locale)}`)
     }
-    if (blocked().length > 0) parts.push(`${blocked().length} blocked`)
-    if (pending().length > 0 && running().length === 0) parts.push(`${pending().length} queued`)
+    if (blocked().length > 0) parts.push(tr("footer.blocked", { count: blocked().length }))
+    if (pending().length > 0 && running().length === 0) parts.push(tr("footer.queued", { count: pending().length }))
     if (unread().length > 0 || approvals().length > 0)
-      parts.push(`${unread().length + approvals().length} attention`)
-    if (parts.length === 0) parts.push("idle")
+      parts.push(tr("footer.attention", { count: unread().length + approvals().length }))
+    if (parts.length === 0) parts.push(tr("footer.idle"))
     const marker =
       autonomy()?.status === "config_error"
         ? "⚠"
@@ -1424,6 +1563,9 @@ export function WorkloopFooterStatus(props: { context: Plugin.Context; feed: Wor
 export default Plugin.define({
   id: "opencode.workloop",
   setup(context) {
+    const locale = currentWorkloopLocale()
+    const tr = (key: WorkloopTuiKey, params?: Readonly<Record<string, string | number>>) =>
+      workloopTuiText(locale, key, params)
     const feed = createWorkloopFeed(context)
     const [previous, setPrevious] = createSignal({ ...context.ui.router.current() })
     context.ui.router.register({
@@ -1448,7 +1590,7 @@ export default Plugin.define({
           commands: [
             {
               id: "workloop.open",
-              title: "Workloop tasks",
+              title: tr("command.tasks"),
               group: "System",
               slash: { name: "workloop" },
               palette: true,
@@ -1462,14 +1604,14 @@ export default Plugin.define({
             },
             {
               id: "workloop.web",
-              title: "Workloop web console",
+              title: tr("command.web"),
               group: "System",
               slash: { name: "workloop-web" },
               palette: true,
               async run() {
-                const result = await openWorkloopWeb()
+                const result = await openWorkloopWeb({ locale })
                 context.ui.toast.show({
-                  title: "Workloop Web 管理台",
+                  title: tr("toast.webTitle"),
                   message: result.message,
                   variant: result.ok ? "info" : "warning",
                 })

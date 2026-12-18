@@ -163,6 +163,9 @@ describe("workloop service HTTP API", () => {
       const html = await fetch(server.url + "/").then((r) => r.text())
       expect(html).toContain("Workloop 管理台")
       expect(html).toContain(server.csrfToken)
+      expect(html).toContain("使用说明")
+      expect(html).toContain("Workloop 使用说明")
+      expect(html).toContain("TUI 快捷键")
 
       const health = await fetch(server.url + "/api/health").then((r) => r.json())
       expect(health).toMatchObject({ ok: true, service: "workloop-service" })

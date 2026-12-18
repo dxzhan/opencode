@@ -1,4 +1,6 @@
 import type { AutonomyView, TaskDetail, TaskStats, TaskSummary, WorkloopSnapshot } from "@opencode/harness/workloop/api"
+import type { Locale } from "@opencode/harness/i18n"
+import { currentWorkloopLocale, workloopTuiText } from "./workloop-i18n"
 
 type WorkloopTaskStatus = TaskSummary["status"]
 type Evidence = TaskDetail["evidence"][number]
@@ -6,15 +8,6 @@ type Notification = NonNullable<WorkloopSnapshot["notifications"]>[number]
 type PendingApproval = NonNullable<WorkloopSnapshot["pendingApprovals"]>[number]
 
 export const STATS_ORDER: readonly WorkloopTaskStatus[] = ["running", "pending", "blocked", "done", "skipped", "cancelled"]
-
-const STATUS_LABEL: Record<WorkloopTaskStatus, string> = {
-  pending: "pending",
-  running: "running",
-  done: "done",
-  blocked: "blocked",
-  cancelled: "cancelled",
-  skipped: "skipped",
-}
 
 const STATUS_RANK: Record<WorkloopTaskStatus, number> = {
   running: 0,
@@ -25,8 +18,8 @@ const STATUS_RANK: Record<WorkloopTaskStatus, number> = {
   cancelled: 5,
 }
 
-export function statusLabel(status: WorkloopTaskStatus): string {
-  return STATUS_LABEL[status]
+export function statusLabel(status: WorkloopTaskStatus, locale: Locale = currentWorkloopLocale()): string {
+  return workloopTuiText(locale, `status.${status}`)
 }
 
 export function statusMarker(status: WorkloopTaskStatus): string {
@@ -42,16 +35,16 @@ export function emptyStats(): TaskStats {
   return { pending: 0, running: 0, done: 0, blocked: 0, cancelled: 0, skipped: 0 }
 }
 
-export function statsEntries(stats: TaskStats) {
+export function statsEntries(stats: TaskStats, locale: Locale = currentWorkloopLocale()) {
   return STATS_ORDER.map((status) => ({
     status,
-    label: statusLabel(status),
+    label: statusLabel(status, locale),
     count: stats[status],
   }))
 }
 
-export function formatStats(stats: TaskStats): string {
-  return statsEntries(stats)
+export function formatStats(stats: TaskStats, locale: Locale = currentWorkloopLocale()): string {
+  return statsEntries(stats, locale)
     .map((entry) => `${entry.label} ${entry.count}`)
     .join(" · ")
 }
@@ -71,22 +64,26 @@ export function defaultSelection(tasks: ReadonlyArray<TaskSummary>): string | un
 }
 
 /** 相对时间：用于 heartbeat/进度/下次重试的“多久之前/之后”，避免只显示难读的 epoch 毫秒。 */
-export function formatRelative(target: number | undefined, now = Date.now()): string {
+export function formatRelative(target: number | undefined, now = Date.now(), locale: Locale = currentWorkloopLocale()): string {
   if (target === undefined || !Number.isFinite(target)) return "—"
   const diff = target - now
   const span = formatElapsed(Math.abs(diff))
   if (span === "—") return "—"
-  if (span === "0ms") return "now"
-  return diff >= 0 ? `in ${span}` : `${span} ago`
+  if (span === "0ms") return workloopTuiText(locale, "relative.now")
+  return workloopTuiText(locale, diff >= 0 ? "relative.in" : "relative.ago", { span })
 }
 
 /** Running tasks sort first, so the default selection is the active worker when one exists. */
-export function formatTaskMeta(task: TaskSummary, now = Date.now()): string {
-  const parts = [`p${task.priority}`, `attempt ${task.attempts}/${task.maxAttempts}`]
+export function formatTaskMeta(task: TaskSummary, now = Date.now(), locale: Locale = currentWorkloopLocale()): string {
+  const parts = [
+    `p${task.priority}`,
+    workloopTuiText(locale, "meta.attempt", { attempts: task.attempts, maxAttempts: task.maxAttempts }),
+  ]
   if (task.status === "running") {
     if (task.workerPhase) parts.push(task.workerPhase)
-    if (task.recoveryAttempts) parts.push(`recover ${task.recoveryAttempts}`)
-    if (task.lastProgressAt !== undefined) parts.push(`progress ${formatRelative(task.lastProgressAt, now)}`)
+    if (task.recoveryAttempts) parts.push(workloopTuiText(locale, "meta.recover", { count: task.recoveryAttempts }))
+    if (task.lastProgressAt !== undefined)
+      parts.push(workloopTuiText(locale, "meta.progress", { relative: formatRelative(task.lastProgressAt, now, locale) }))
     if (task.sessionID) parts.push(task.sessionID)
     parts.push(formatElapsed(task.elapsedMs))
   }
@@ -94,10 +91,14 @@ export function formatTaskMeta(task: TaskSummary, now = Date.now()): string {
     if (task.blockedKind) parts.push(task.blockedKind)
     if (task.blockedReason) parts.push(task.blockedReason)
     if (task.blockedRetryAt !== undefined)
-      parts.push(task.blockedRetryAt > now ? `auto retry ${formatRelative(task.blockedRetryAt, now)}` : "auto retry due")
+      parts.push(
+        task.blockedRetryAt > now
+          ? workloopTuiText(locale, "meta.autoRetryIn", { relative: formatRelative(task.blockedRetryAt, now, locale) })
+          : workloopTuiText(locale, "meta.autoRetryDue"),
+      )
   }
   if (task.status === "pending" && task.nextAutoAt !== undefined && task.nextAutoAt > now) {
-    parts.push(`ready ${formatRelative(task.nextAutoAt, now)}`)
+    parts.push(workloopTuiText(locale, "meta.ready", { relative: formatRelative(task.nextAutoAt, now, locale) }))
   }
   return parts.join(" · ")
 }
@@ -113,55 +114,81 @@ export function formatElapsed(ms: number | undefined): string {
   return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`
 }
 
-export function emptyStateMessage(): string {
-  return "No workloop tasks in this project yet."
+export function emptyStateMessage(locale: Locale = currentWorkloopLocale()): string {
+  return workloopTuiText(locale, "empty.message")
 }
 
-export const EMPTY_STATE_HINT = "Add work with the workloop tool (action: add) or let the agent plan the pool."
+export function emptyStateHint(locale: Locale = currentWorkloopLocale()): string {
+  return workloopTuiText(locale, "empty.hint")
+}
 
-export function evidenceLabel(evidence: Evidence): string {
-  return `${evidence.stage} #${evidence.attempt} · ${evidence.verdict} · exit ${evidence.exitCode}`
+export function evidenceLabel(evidence: Evidence, locale: Locale = currentWorkloopLocale()): string {
+  return workloopTuiText(locale, "evidence.label", {
+    stage: evidence.stage,
+    attempt: evidence.attempt,
+    verdict: evidence.verdict,
+    exitCode: evidence.exitCode,
+  })
 }
 
 export function latestEvidence(detail: TaskDetail | undefined): Evidence | undefined {
   return detail?.evidence.at(-1)
 }
 
-export function detailSummaryItems(detail: TaskDetail, now = Date.now()) {
+export function detailSummaryItems(detail: TaskDetail, now = Date.now(), locale: Locale = currentWorkloopLocale()) {
   return [
-    { label: "status", value: statusLabel(detail.status) },
-    { label: "priority", value: String(detail.priority) },
-    { label: "attempts", value: `${detail.attempts}/${detail.maxAttempts}` },
-    { label: "session", value: detail.sessionID ?? "—" },
-    { label: "elapsed", value: formatElapsed(detail.elapsedMs) },
-    { label: "origin", value: detail.origin ?? "—" },
-    ...(detail.workerPhase === undefined ? [] : [{ label: "worker", value: detail.workerPhase }]),
+    { label: workloopTuiText(locale, "detail.status"), value: statusLabel(detail.status, locale) },
+    { label: workloopTuiText(locale, "detail.priority"), value: String(detail.priority) },
+    { label: workloopTuiText(locale, "detail.attempts"), value: `${detail.attempts}/${detail.maxAttempts}` },
+    { label: workloopTuiText(locale, "detail.session"), value: detail.sessionID ?? "—" },
+    { label: workloopTuiText(locale, "detail.elapsed"), value: formatElapsed(detail.elapsedMs) },
+    { label: workloopTuiText(locale, "detail.origin"), value: detail.origin ?? "—" },
+    ...(detail.workerPhase === undefined
+      ? []
+      : [{ label: workloopTuiText(locale, "detail.worker"), value: detail.workerPhase }]),
     ...(detail.recoveryAttempts === undefined
       ? []
       : [
           {
-            label: "recovery",
+            label: workloopTuiText(locale, "detail.recovery"),
             value: `${detail.recoveryAttempts}${detail.lastRecoveryAction === undefined ? "" : ` (${detail.lastRecoveryAction})`}`,
           },
         ]),
     ...(detail.probeFailures === undefined || detail.probeFailures === 0
       ? []
-      : [{ label: "probe failures", value: String(detail.probeFailures) }]),
-    ...(detail.agent === undefined ? [] : [{ label: "agent", value: detail.agent }]),
-    ...(detail.model === undefined ? [] : [{ label: "model", value: detail.model }]),
-    ...(detail.blockedKind === undefined ? [] : [{ label: "blocked kind", value: detail.blockedKind }]),
+      : [{ label: workloopTuiText(locale, "detail.probeFailures"), value: String(detail.probeFailures) }]),
+    ...(detail.agent === undefined ? [] : [{ label: workloopTuiText(locale, "detail.agent"), value: detail.agent }]),
+    ...(detail.model === undefined ? [] : [{ label: workloopTuiText(locale, "detail.model"), value: detail.model }]),
+    ...(detail.blockedKind === undefined
+      ? []
+      : [{ label: workloopTuiText(locale, "detail.blockedKind"), value: detail.blockedKind }]),
     ...(detail.infraFailures === undefined || detail.infraFailures === 0
       ? []
-      : [{ label: "infra failures", value: String(detail.infraFailures) }]),
+      : [{ label: workloopTuiText(locale, "detail.infraFailures"), value: String(detail.infraFailures) }]),
     ...(detail.blockedRetryAt === undefined
       ? []
-      : [{ label: "auto retry", value: formatRelative(detail.blockedRetryAt, now) }]),
+      : [
+          {
+            label: workloopTuiText(locale, "detail.autoRetry"),
+            value: formatRelative(detail.blockedRetryAt, now, locale),
+          },
+        ]),
     ...(detail.lastProgressAt === undefined
       ? []
-      : [{ label: "last progress", value: formatRelative(detail.lastProgressAt, now) }]),
+      : [
+          {
+            label: workloopTuiText(locale, "detail.lastProgress"),
+            value: formatRelative(detail.lastProgressAt, now, locale),
+          },
+        ]),
     ...(detail.heartbeatAt === undefined
       ? []
-      : [{ label: "heartbeat", value: formatRelative(detail.heartbeatAt, now) }]),
+      : [
+          {
+            label: workloopTuiText(locale, "detail.heartbeat"),
+            value: formatRelative(detail.heartbeatAt, now, locale),
+          },
+        ]),
   ]
 }
 
@@ -173,46 +200,68 @@ export interface AutonomySummary {
 }
 
 /** 把 autonomy 投影转成紧凑展示：状态 + 色调 + 原因（挂起原因/配置错误/人工暂停）。 */
-export function autonomySummary(autonomy: AutonomyView | undefined): AutonomySummary {
-  if (autonomy === undefined) return { status: "not_configured", label: "not configured", tone: "muted" }
+export function autonomySummary(
+  autonomy: AutonomyView | undefined,
+  locale: Locale = currentWorkloopLocale(),
+): AutonomySummary {
+  if (autonomy === undefined)
+    return { status: "not_configured", label: workloopTuiText(locale, "autonomy.notConfigured"), tone: "muted" }
   const corrupt = autonomy.state.stateCorrupt === true
   const reason =
     autonomy.configError ??
     autonomy.state.suspendedReason ??
-    (corrupt ? "autonomy state corrupt" : undefined) ??
-    (autonomy.state.manualPaused === true ? "paused manually" : undefined)
+    (corrupt ? workloopTuiText(locale, "autonomy.reasonCorrupt") : undefined) ??
+    (autonomy.state.manualPaused === true ? workloopTuiText(locale, "autonomy.reasonManualPaused") : undefined)
   switch (autonomy.status) {
     case "active":
       return {
         status: "active",
-        label: "active",
+        label: workloopTuiText(locale, "autonomy.active"),
         tone: "success",
-        ...(autonomy.state.safeMode === true ? { reason: "SAFE mode" } : {}),
+        ...(autonomy.state.safeMode === true ? { reason: workloopTuiText(locale, "autonomy.reasonSafe") } : {}),
       }
     case "safe_mode":
-      return { status: "safe_mode", label: "safe mode", tone: "warning", ...(reason === undefined ? {} : { reason }) }
+      return {
+        status: "safe_mode",
+        label: workloopTuiText(locale, "autonomy.safeMode"),
+        tone: "warning",
+        ...(reason === undefined ? {} : { reason }),
+      }
     case "paused":
       return {
         status: "paused",
-        label: autonomy.state.manualPaused === true ? "paused (manual)" : "paused",
+        label: workloopTuiText(locale, autonomy.state.manualPaused === true ? "autonomy.pausedManual" : "autonomy.paused"),
         tone: "warning",
         ...(reason === undefined ? {} : { reason }),
       }
     case "suspended":
       return {
         status: "suspended",
-        label: corrupt ? "suspended (state corrupt)" : "suspended",
+        label: workloopTuiText(locale, corrupt ? "autonomy.suspendedCorrupt" : "autonomy.suspended"),
         tone: "error",
         ...(reason === undefined ? {} : { reason }),
       }
     case "config_error":
-      return { status: "config_error", label: "config error", tone: "error", ...(reason === undefined ? {} : { reason }) }
+      return {
+        status: "config_error",
+        label: workloopTuiText(locale, "autonomy.configError"),
+        tone: "error",
+        ...(reason === undefined ? {} : { reason }),
+      }
     case "draft":
-      return { status: "draft", label: "draft", tone: "muted", ...(reason === undefined ? {} : { reason }) }
+      return {
+        status: "draft",
+        label: workloopTuiText(locale, "autonomy.draft"),
+        tone: "muted",
+        ...(reason === undefined ? {} : { reason }),
+      }
     default:
       return {
         status: autonomy.status,
-        label: autonomy.status === "not_configured" ? "not configured" : autonomy.status,
+        label:
+          autonomy.status === "not_configured"
+            ? workloopTuiText(locale, "autonomy.notConfigured")
+            : autonomy.status,
         tone: "muted",
         ...(reason === undefined ? {} : { reason }),
       }
@@ -220,12 +269,20 @@ export function autonomySummary(autonomy: AutonomyView | undefined): AutonomySum
 }
 
 /** 心跳新鲜度：超过 60s 未刷新视为 stale（tick 是 15s 节拍，可快速暴露循环卡死）。 */
-export function heartbeatLabel(autonomy: AutonomyView | undefined, now = Date.now()): string {
+export function heartbeatLabel(
+  autonomy: AutonomyView | undefined,
+  now = Date.now(),
+  locale: Locale = currentWorkloopLocale(),
+): string {
   const heartbeat = autonomy?.heartbeat
-  if (heartbeat === undefined) return "no heartbeat"
+  if (heartbeat === undefined) return workloopTuiText(locale, "heartbeat.none")
   const age = now - heartbeat.at
-  const stale = age > 60_000 ? " · STALE" : ""
-  return `tick #${heartbeat.tick} · ${formatRelative(heartbeat.at, now)}${stale}`
+  const stale = age > 60_000 ? workloopTuiText(locale, "heartbeat.stale") : ""
+  return workloopTuiText(locale, "heartbeat.tick", {
+    tick: heartbeat.tick,
+    relative: formatRelative(heartbeat.at, now, locale),
+    stale,
+  })
 }
 
 export function unreadNotifications(snapshot: WorkloopSnapshot | undefined): Notification[] {
@@ -246,10 +303,11 @@ export function hasWorkloopActivity(snapshot: WorkloopSnapshot | undefined): boo
   return false
 }
 
-export function taskActionHint(task: TaskSummary | undefined): string {
+export function taskActionHint(task: TaskSummary | undefined, locale: Locale = currentWorkloopLocale()): string {
   if (task === undefined) return ""
-  if (task.status === "blocked" || task.status === "cancelled" || task.status === "skipped") return "t retry"
-  if (task.status === "pending" || task.status === "running") return "x cancel"
+  if (task.status === "blocked" || task.status === "cancelled" || task.status === "skipped")
+    return workloopTuiText(locale, "hint.retry")
+  if (task.status === "pending" || task.status === "running") return workloopTuiText(locale, "hint.cancel")
   return ""
 }
 
@@ -361,34 +419,61 @@ export function buildWorkloopDag(tasks: ReadonlyArray<TaskSummary>): WorkloopDag
 }
 
 /** DAG 节点的人类可读状态：明确区分 executing / blocked / not started（ready 或等待上游）/ 终态。 */
-export function dagNodeStatus(node: WorkloopDagNode, now = Date.now()): string {
+export function dagNodeStatus(
+  node: WorkloopDagNode,
+  now = Date.now(),
+  locale: Locale = currentWorkloopLocale(),
+): string {
   const task = node.task
   if (task.status === "running") {
-    const phase = task.workerPhase ?? "running"
-    return `executing · ${phase}${task.elapsedMs === undefined ? "" : ` · ${formatElapsed(task.elapsedMs)}`}`
+    const phase = task.workerPhase ?? statusLabel("running", locale)
+    const elapsed = task.elapsedMs === undefined ? "" : ` · ${formatElapsed(task.elapsedMs)}`
+    return `${workloopTuiText(locale, "dag.executing", { phase })}${elapsed}`
   }
   if (task.status === "blocked") {
-    return `blocked${task.blockedKind === undefined ? "" : ` (${task.blockedKind})`}${
-      task.blockedReason === undefined ? "" : ` · ${task.blockedReason}`
-    }${task.blockedRetryAt === undefined ? "" : ` · retry ${formatRelative(task.blockedRetryAt, now)}`}`
+    const kind = task.blockedKind === undefined ? "" : ` (${task.blockedKind})`
+    const reason =
+      task.blockedReason === undefined
+        ? ""
+        : workloopTuiText(locale, "dag.blockedReason", { reason: task.blockedReason })
+    const retry =
+      task.blockedRetryAt === undefined
+        ? ""
+        : workloopTuiText(locale, "dag.retry", { relative: formatRelative(task.blockedRetryAt, now, locale) })
+    return workloopTuiText(locale, "dag.blocked", { kind, reason, retry })
   }
   if (task.status === "pending") {
-    if (node.waitingOn.length > 0) return `not started · waiting on ${node.waitingOn.join(", ")}`
+    if (node.waitingOn.length > 0)
+      return workloopTuiText(locale, "dag.waitingOn", { codes: node.waitingOn.join(", ") })
     if (task.nextAutoAt !== undefined && task.nextAutoAt > now)
-      return `not started · queued ${formatRelative(task.nextAutoAt, now)}`
-    return "not started · ready"
+      return workloopTuiText(locale, "dag.queued", { relative: formatRelative(task.nextAutoAt, now, locale) })
+    return workloopTuiText(locale, "dag.ready")
   }
-  if (task.status === "done") return `done${task.finishedAt === undefined ? "" : ` · ${formatElapsed(task.elapsedMs)}`}`
-  if (task.status === "skipped") return `skipped${task.blockedReason === undefined ? "" : ` · ${task.blockedReason}`}`
-  return task.status
+  if (task.status === "done") {
+    return task.finishedAt === undefined
+      ? workloopTuiText(locale, "dag.done")
+      : `${workloopTuiText(locale, "dag.done")} · ${formatElapsed(task.elapsedMs)}`
+  }
+  if (task.status === "skipped") {
+    return task.blockedReason === undefined
+      ? workloopTuiText(locale, "dag.skipped")
+      : `${workloopTuiText(locale, "dag.skipped")} · ${task.blockedReason}`
+  }
+  return statusLabel(task.status, locale)
 }
 
-export function dagDependencyLabel(node: WorkloopDagNode, byCode: ReadonlyMap<string, WorkloopDagNode>): string {
-  if (node.parents.length === 0) return "root (no dependencies)"
+export function dagDependencyLabel(
+  node: WorkloopDagNode,
+  byCode: ReadonlyMap<string, WorkloopDagNode>,
+  locale: Locale = currentWorkloopLocale(),
+): string {
+  if (node.parents.length === 0) return workloopTuiText(locale, "dag.rootNoDeps")
   return node.parents
     .map((dep) => {
       const parent = byCode.get(dep)
-      return parent === undefined ? `${dep} (missing)` : `${dep} [${parent.task.status}]`
+      return parent === undefined
+        ? workloopTuiText(locale, "dag.missing", { dep })
+        : `${dep} [${parent.task.status}]`
     })
     .join(", ")
 }

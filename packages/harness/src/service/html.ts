@@ -1,3 +1,6 @@
+import { localeFromEnv } from "../i18n.js"
+import { workloopGuide, workloopGuideCloseHint, workloopGuideTitle } from "../workloop/guide.js"
+
 /**
  * workloop Web 管理台内嵌静态页面（无第三方依赖、无前端构建步骤，随独立 service 二进制分发）。
  *
@@ -11,6 +14,14 @@
 export function renderWorkloopHtml(input: { csrfToken: string; version: string }): string {
   const csrf = input.csrfToken.replace(/[^A-Za-z0-9_-]/g, "")
   const version = input.version.replace(/[^A-Za-z0-9.+_-]/g, "")
+  const locale = localeFromEnv()
+  const helpLabel = locale === "en" ? "Help" : "使用说明"
+  const guideJson = JSON.stringify({
+    title: workloopGuideTitle(locale),
+    close: workloopGuideCloseHint(locale),
+    closeLabel: locale === "en" ? "Close" : "关闭",
+    sections: workloopGuide(locale),
+  }).replace(/</g, "\\u003c")
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -68,6 +79,7 @@ textarea.editor { width:100%; min-height:300px; resize:vertical; font:12px/1.5 u
 .dialog-card { width:min(620px,92vw); background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:14px; max-height:88vh; overflow:auto; }
 .dialog-card label { display:block; margin:8px 0 3px; color:var(--muted); font-size:12px; }
 .dialog-card input, .dialog-card textarea, .dialog-card select { width:100%; }
+.help-section { margin:8px 0; } .help-section .small { margin:2px 0 2px 8px; }
 .toast { position:fixed; right:14px; bottom:14px; z-index:60; display:flex; flex-direction:column; gap:6px; max-width:420px; }
 .toast-item { background:var(--panel2); border:1px solid var(--border); border-radius:6px; padding:8px 10px; }
 .chart { width:100%; height:140px; background:#0c1014; border:1px solid var(--border); border-radius:6px; }
@@ -104,6 +116,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
   <span class="badge">v${version}</span>
   <button id="btn-refresh">刷新</button>
   <button id="btn-new-task" class="primary">新建任务</button>
+  <button id="btn-help">${helpLabel}</button>
 </header>
 <nav class="tabs" id="tabs">
   <button data-tab="dag" class="active">DAG 总览</button>
@@ -133,6 +146,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     autoScroll: true, pausedScroll: false, expanded: {}, live: {}, liveOrder: []
   };
   var $ = function (id) { return document.getElementById(id); };
+  var GUIDE = ${guideJson};
   function esc(v) {
     return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) {
       return c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : c === '"' ? "&quot;" : "&#39;";
@@ -776,8 +790,20 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
       });
     });
   }
-  function openDialog(html) { $("dialog-card").innerHTML = html; $("dialog").classList.add("open"); }
-  function closeDialog() { $("dialog").classList.remove("open"); }
+  function openDialog(html) { $("dialog-card").innerHTML = html; $("dialog").removeAttribute("data-kind"); $("dialog").classList.add("open"); }
+  function closeDialog() { $("dialog").classList.remove("open"); $("dialog").removeAttribute("data-kind"); }
+  function openHelpDialog() {
+    var html = '<h3>' + esc(GUIDE.title) + '</h3>' +
+      GUIDE.sections.map(function (s) {
+        return '<div class="help-section"><b>' + esc(s.title) + '</b>' +
+          s.lines.map(function (line) { return '<div class="small">· ' + esc(line) + '</div>'; }).join("") + '</div>';
+      }).join("") +
+      '<div class="small muted">' + esc(GUIDE.close) + '</div>' +
+      '<div class="row" style="margin-top:10px"><button id="help-close" class="primary">' + esc(GUIDE.closeLabel) + '</button></div>';
+    openDialog(html);
+    $("dialog").setAttribute("data-kind", "help");
+    $("help-close").onclick = closeDialog;
+  }
   function openNewTaskDialog() {
     if (state.health && state.health.mainServer && state.health.mainServer.online === false) return toast("主服务离线，当前只读", "err");
     openDialog('<h3>新建任务</h3>' +
@@ -1020,6 +1046,7 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
     else reloadAll(true);
   });
   $("btn-new-task").addEventListener("click", openNewTaskDialog);
+  $("btn-help").addEventListener("click", openHelpDialog);
   Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) {
     b.addEventListener("click", function () {
       var next = b.getAttribute("data-tab");
@@ -1030,7 +1057,14 @@ details.tool-call pre { max-height:320px; overflow:auto; background:#0b0f13; bor
       else render();
     });
   });
-  document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeDialog(); });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") { closeDialog(); return; }
+    if (e.key === "?") {
+      var dlg = $("dialog");
+      if (dlg.classList.contains("open") && dlg.getAttribute("data-kind") === "help") { closeDialog(); return; }
+      if (!dlg.classList.contains("open")) { e.preventDefault(); openHelpDialog(); }
+    }
+  });
   loadProjects().then(function () { return reloadAll(); });
   setInterval(function () {
     if (document.hidden) return;
