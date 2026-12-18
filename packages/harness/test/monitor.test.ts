@@ -134,10 +134,19 @@ describe("worker monitor decisions", () => {
         sessionID: "ses_worker",
       }),
     ).toBe(true)
+    // 旧版本会把租约过期误归因 task，同样必须可自动拉起；environment 走既有环境自愈路径。
     expect(
       isLeaseExpiredWorkerBlock({
         status: "blocked",
         blockedKind: "task",
+        blockedReason: "worker 租约过期",
+        sessionID: "ses_worker",
+      }),
+    ).toBe(true)
+    expect(
+      isLeaseExpiredWorkerBlock({
+        status: "blocked",
+        blockedKind: "environment",
         blockedReason: "worker 租约过期",
         sessionID: "ses_worker",
       }),

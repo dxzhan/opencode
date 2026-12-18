@@ -43,13 +43,16 @@ export function needsReentryRecovery(task: Pick<Task, "status" | "monitorOwner">
   return task.status === "running" && task.monitorOwner !== owner
 }
 
-/** worker 租约过期导致的历史 blocked（多为服务重启/监控中断）：允许 blocked monitor 自动拉起断点续作。 */
+/**
+ * worker 租约过期导致的历史 blocked（多为服务重启/监控中断）：允许 blocked monitor 自动拉起断点续作。
+ * 兼容旧版本把租约过期归因为 blockedKind=task 的记录（历史数据教训），只要不是 environment 且原因明确为租约过期即可。
+ */
 export function isLeaseExpiredWorkerBlock(
   task: Pick<Task, "status" | "blockedKind" | "blockedReason" | "sessionID">,
 ): boolean {
   return (
     task.status === "blocked" &&
-    task.blockedKind === "worker" &&
+    task.blockedKind !== "environment" &&
     task.sessionID !== undefined &&
     /租约过期|lease expired/i.test(task.blockedReason ?? "")
   )
